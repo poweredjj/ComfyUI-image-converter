@@ -3,6 +3,7 @@ import {
   convertComfyImageCore,
   detectComputeCapabilitiesCore,
   generateThumbnailCore,
+  generateThumbnailFromBitmapCore,
   measureSampleBytesPerPixelCore,
 } from '../lib/encodeCore';
 import type {
@@ -71,6 +72,8 @@ export type WorkerResponse =
         metadata: ComfyMetadata;
         width: number;
         height: number;
+        thumbnailBuffer?: ArrayBuffer;
+        thumbnailMimeType?: string;
       };
     }
   | {
@@ -132,12 +135,23 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const { format, metadata } = extractComfyMetadata(bytes, msg.file.name);
       let width = 1024;
       let height = 1024;
+      let thumbnailBuffer: ArrayBuffer | undefined;
+      let thumbnailMimeType: string | undefined;
+
       if (typeof createImageBitmap === 'function') {
         try {
           const bmp = await createImageBitmap(msg.file);
           width = bmp.width;
           height = bmp.height;
-          bmp.close();
+          try {
+            const thumb = await generateThumbnailFromBitmapCore(bmp, 224);
+            thumbnailBuffer = thumb.buffer;
+            thumbnailMimeType = thumb.mimeType;
+          } catch {
+            // ignore thumbnail error
+          } finally {
+            bmp.close();
+          }
         } catch {
           // fallback dimensions if bitmap decode fails
         }
@@ -146,9 +160,17 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         id: msg.id,
         type: 'inspect',
         ok: true,
-        payload: { format, metadata, width, height },
+        payload: {
+          format,
+          metadata,
+          width,
+          height,
+          thumbnailBuffer,
+          thumbnailMimeType,
+        },
       };
-      (self as unknown as Worker).postMessage(response);
+      const transfer = thumbnailBuffer ? [thumbnailBuffer] : [];
+      (self as unknown as Worker).postMessage(response, transfer);
       return;
     }
 

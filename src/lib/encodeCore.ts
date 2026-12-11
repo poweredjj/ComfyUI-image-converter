@@ -1000,11 +1000,10 @@ export async function measureSampleBytesPerPixelCore(
   return bpp;
 }
 
-export async function generateThumbnailCore(
-  file: File,
+export async function generateThumbnailFromBitmapCore(
+  bitmap: ImageBitmap,
   maxDim = 224
 ): Promise<{ buffer: ArrayBuffer; mimeType: string }> {
-  const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -1013,13 +1012,11 @@ export async function generateThumbnailCore(
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      bitmap.close();
       throw new Error('OffscreenCanvas unavailable for thumbnail');
     }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'medium';
     ctx.drawImage(bitmap, 0, 0, width, height);
-    bitmap.close();
 
     try {
       const blob = await canvas.convertToBlob({
@@ -1041,11 +1038,9 @@ export async function generateThumbnailCore(
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    bitmap.close();
     throw new Error('Canvas unavailable for thumbnail');
   }
   ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
 
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
@@ -1055,4 +1050,16 @@ export async function generateThumbnailCore(
     );
   });
   return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/jpeg' };
+}
+
+export async function generateThumbnailCore(
+  file: File,
+  maxDim = 224
+): Promise<{ buffer: ArrayBuffer; mimeType: string }> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    return await generateThumbnailFromBitmapCore(bitmap, maxDim);
+  } finally {
+    bitmap.close();
+  }
 }

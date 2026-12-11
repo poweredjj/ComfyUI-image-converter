@@ -5,7 +5,9 @@ import {
   FileCode2,
   Grid,
   Loader2,
+  Maximize,
   Maximize2,
+  Minimize,
   Play,
   Rows2,
   ZoomIn,
@@ -31,12 +33,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   onConvertSingle,
   onOpenMetadata,
 }) => {
+  const containerRef = useRef<HTMLElement>(null);
   const leftPaneRef = useRef<HTMLDivElement>(null);
   const [paneSize, setPaneSize] = useState({ width: 400, height: 400 });
   const [zoomMode, setZoomMode] = useState<'fit' | 'custom'>('fit');
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [checkerboard, setCheckerboard] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const dragRef = useRef<{
     active: boolean;
@@ -82,7 +86,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     return () => observer.disconnect();
   }, [hasItem]);
 
-  // Re-fit when switching selected image, toggling split direction, or resizing while in fit mode
+  // Re-fit when switching selected image, toggling split/fullscreen, or resizing while in fit mode
   useEffect(() => {
     if (!item) return;
     if (zoomMode === 'fit') {
@@ -100,6 +104,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     paneSize.width,
     paneSize.height,
     splitDirection,
+    isFullscreen,
     zoomMode,
     computeFitTransform,
   ]);
@@ -108,6 +113,67 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   useEffect(() => {
     setZoomMode('fit');
   }, [item?.id]);
+
+  const enteredNativeFsRef = useRef(false);
+
+  // Exit fullscreen if queue becomes empty
+  useEffect(() => {
+    if (!item && isFullscreen) {
+      setIsFullscreen(false);
+    }
+  }, [item, isFullscreen]);
+
+  // Support Escape key and browser fullscreen exit events
+  useEffect(() => {
+    if (!isFullscreen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        enteredNativeFsRef.current = false;
+        setIsFullscreen(false);
+        if (document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => {});
+        }
+      }
+    };
+
+    const handleFsChange = () => {
+      if (!document.fullscreenElement && enteredNativeFsRef.current) {
+        enteredNativeFsRef.current = false;
+        setIsFullscreen(false);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('fullscreenchange', handleFsChange);
+    };
+  }, [isFullscreen]);
+
+  const handleToggleFullscreen = () => {
+    const next = !isFullscreen;
+    setIsFullscreen(next);
+    if (next) {
+      const el = containerRef.current;
+      if (el && typeof el.requestFullscreen === 'function' && document.fullscreenEnabled) {
+        void el
+          .requestFullscreen()
+          .then(() => {
+            enteredNativeFsRef.current = true;
+          })
+          .catch(() => {
+            enteredNativeFsRef.current = false;
+          });
+      }
+    } else {
+      enteredNativeFsRef.current = false;
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    }
+  };
 
   const applyZoomAtCenter = (targetScale: number) => {
     const clamped = Math.max(0.05, Math.min(16, targetScale));
@@ -235,7 +301,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const pixelated = scale >= 2;
 
   return (
-    <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0">
+    <main
+      ref={containerRef}
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 bg-[#0C0E12] flex flex-col min-h-0'
+          : 'flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0'
+      }
+    >
       {/* Fixed-Height Comparator Header (Reserved Message Bar + Controls Bar) */}
       <div className="shrink-0 bg-[#101318] border-b border-[#262C36]">
         {/* Row 1: Fixed-height File Info & Reserved Status/Message Slot */}
@@ -274,14 +347,16 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   {Math.abs(sizeDiffPct).toFixed(1)}%)
                 </span>
               </span>
-            ) : isUpdatingPreview ? (
+            ) : isUpdatingPreview || !hasConverted ? (
               <span className="inline-flex items-center gap-1.5 text-[#93C5FD]">
                 <Loader2 className="w-3 h-3 text-[#4A9EFF] animate-spin shrink-0" />
-                <span>Generating preview...</span>
+                <span>
+                  {isBusy && !isUpdatingPreview
+                    ? 'Waiting in queue...'
+                    : 'Generating preview...'}
+                </span>
               </span>
-            ) : (
-              <span className="text-[#6B7482]">Ready for preview</span>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -343,6 +418,24 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 <Rows2 className="w-3.5 h-3.5" />
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                isFullscreen
+                  ? 'bg-[#4A9EFF] border-[#4A9EFF] text-[#0B0E14]'
+                  : 'bg-[#1A1E26] border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen comparison'}
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen comparison'}
+            >
+              {isFullscreen ? (
+                <Minimize className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize className="w-3.5 h-3.5" />
+              )}
+            </button>
 
             <div className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5">
               <button
@@ -518,27 +611,15 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 </div>
               )}
             </div>
-          ) : isUpdatingPreview || item.status === 'queued' ? (
-            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
-              <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
-              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                Generating preview...
-              </p>
-              <p className="text-xs text-[#8E97A4] max-w-[260px]">
-                Encoding compressed image and verifying ComfyUI workflow metadata.
-              </p>
-            </div>
-          ) : (
+          ) : item.previewError || item.status === 'error' ? (
             <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
               <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                {item.previewError || item.status === 'error'
-                  ? 'Preview generation failed'
-                  : 'Preparing preview'}
+                Preview generation failed
               </p>
               <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                {item.previewError || item.statusMessage
-                  ? item.previewError || item.statusMessage
-                  : 'Convert this image to inspect compressed output pixel-for-pixel against the original at 1:1 zoom.'}
+                {item.previewError ||
+                  item.statusMessage ||
+                  'Unable to encode this image with the selected settings.'}
               </p>
               <button
                 type="button"
@@ -547,10 +628,20 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                {item.previewError || item.status === 'error'
-                  ? 'Retry Preview'
-                  : 'Convert Preview'}
+                Retry Preview
               </button>
+            </div>
+          ) : (
+            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+              <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
+              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                {isBusy && !isUpdatingPreview
+                  ? 'Waiting in queue...'
+                  : 'Generating preview...'}
+              </p>
+              <p className="text-xs text-[#8E97A4] max-w-[260px]">
+                Encoding compressed image and verifying ComfyUI workflow metadata.
+              </p>
             </div>
           )}
         </div>

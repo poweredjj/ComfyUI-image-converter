@@ -29,6 +29,8 @@ export interface BackgroundInspectResult {
   metadata: ComfyMetadata;
   width: number;
   height: number;
+  thumbnailBuffer?: ArrayBuffer;
+  thumbnailMimeType?: string;
 }
 
 interface PendingTask {
@@ -313,28 +315,20 @@ export async function inspectImageInWorker(
   file: File,
   poolSize = 2
 ): Promise<BackgroundInspectResult> {
-  activeHighPriorityTasks++;
-  try {
-    if (!supportsWorkers()) {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const { format, metadata } = extractComfyMetadata(bytes, file.name);
-      const dims = await readImageDimensions(file).catch(() => ({
-        width: 1024,
-        height: 1024,
-      }));
-      return { format, metadata, width: dims.width, height: dims.height };
-    }
-
-    const worker = getLeastBusyBatchWorker(poolSize);
-    const res = await worker.run({ type: 'inspect', file }, nextRequestId++);
-    if (res.type !== 'inspect' || !res.ok) {
-      throw new Error('Unexpected worker inspect response');
-    }
-    return res.payload;
-  } finally {
-    activeHighPriorityTasks = Math.max(0, activeHighPriorityTasks - 1);
-    if (!hasConversionPriorityBlock()) {
-      setTimeout(pumpThumbnailQueue, 16);
-    }
+  if (!supportsWorkers()) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const { format, metadata } = extractComfyMetadata(bytes, file.name);
+    const dims = await readImageDimensions(file).catch(() => ({
+      width: 1024,
+      height: 1024,
+    }));
+    return { format, metadata, width: dims.width, height: dims.height };
   }
+
+  const worker = getLeastBusyBatchWorker(poolSize);
+  const res = await worker.run({ type: 'inspect', file }, nextRequestId++);
+  if (res.type !== 'inspect' || !res.ok) {
+    throw new Error('Unexpected worker inspect response');
+  }
+  return res.payload;
 }

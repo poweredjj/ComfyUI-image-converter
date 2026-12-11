@@ -233,20 +233,22 @@ export default function App() {
           setSelectedId((prev) => prev ?? batch[0].id);
 
           for (const newItem of batch) {
-            enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
-              const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
-              if (!stillExists) {
-                URL.revokeObjectURL(thumbUrl);
-                return;
-              }
-              setItems((prev) =>
-                prev.map((it) => {
-                  if (it.id !== newItem.id) return it;
-                  if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
-                  return { ...it, thumbnailUrl: thumbUrl };
-                })
-              );
-            });
+            if (!newItem.thumbnailUrl) {
+              enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
+                const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
+                if (!stillExists) {
+                  URL.revokeObjectURL(thumbUrl);
+                  return;
+                }
+                setItems((prev) =>
+                  prev.map((it) => {
+                    if (it.id !== newItem.id) return it;
+                    if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+                    return { ...it, thumbnailUrl: thumbUrl };
+                  })
+                );
+              });
+            }
           }
         }
 
@@ -276,17 +278,32 @@ export default function App() {
 
           void (async () => {
             try {
-              const { format, metadata, width, height } =
-                await inspectImageInWorker(entry.file, settings.concurrency);
+              const {
+                format,
+                metadata,
+                width,
+                height,
+                thumbnailBuffer,
+                thumbnailMimeType,
+              } = await inspectImageInWorker(entry.file, settings.concurrency);
               if (abortController.signal.aborted) return;
 
               const sourceUrl = URL.createObjectURL(entry.file);
+              const thumbnailUrl = thumbnailBuffer
+                ? URL.createObjectURL(
+                    new Blob([thumbnailBuffer], {
+                      type: thumbnailMimeType || 'image/webp',
+                    })
+                  )
+                : undefined;
+
               const item: ImageQueueItem = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
                 name: entry.file.name,
                 relativePath: entry.relativePath.replace(/^\/+/, ''),
                 sourceFile: entry.file,
                 sourceUrl,
+                thumbnailUrl,
                 sourceFormat: format,
                 sourceSize: entry.file.size,
                 width,

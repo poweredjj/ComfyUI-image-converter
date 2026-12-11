@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, Download, X } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
 import type { ImageQueueItem } from '../types/converter';
 
@@ -30,6 +30,17 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
     }
   };
 
+  const hasExtraData = Boolean(
+    metadata.parameters || Object.keys(metadata.extraTextChunks).length
+  );
+
+  const hasActiveContent =
+    activeTab === 'workflow'
+      ? Boolean(metadata.workflowJson)
+      : activeTab === 'prompt'
+        ? Boolean(metadata.promptJson)
+        : hasExtraData;
+
   const currentContent =
     activeTab === 'workflow'
       ? formatPrettyJson(metadata.workflowJson)
@@ -52,6 +63,23 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
     } catch {
       // ignore
     }
+  };
+
+  const handleDownloadJson = () => {
+    if (!hasActiveContent) return;
+    const baseName = item.name.replace(/\.[^/.]+$/, '') || item.name;
+    const fileName = `${baseName}.json`;
+    const blob = new Blob([currentContent], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -89,7 +117,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
               [
                 ['workflow', 'Workflow JSON', metadata.hasWorkflow],
                 ['prompt', 'Prompt API JSON', metadata.hasPrompt],
-                ['extra', 'Parameters & Extra', Boolean(metadata.parameters || Object.keys(metadata.extraTextChunks).length)],
+                ['extra', 'Parameters & Extra', hasExtraData],
               ] as const
             ).map(([key, label, present]) => (
               <button
@@ -108,23 +136,35 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2A303C] rounded-md transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            {copied ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-[#22C55E]" />
-                Copied
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5" />
-                Copy
-              </>
-            )}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleDownloadJson}
+              disabled={!hasActiveContent}
+              className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2A303C] rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2A303C] rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#22C55E]" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         <pre className="flex-1 overflow-auto p-5 bg-[#0B0D11] text-xs font-mono text-[#CBD5E1] leading-relaxed">
