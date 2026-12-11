@@ -74,6 +74,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const cancelBatchRef = useRef<boolean>(false);
+  const scanAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef<number>(0);
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
@@ -137,6 +138,7 @@ export default function App() {
         URL.revokeObjectURL(item.sourceUrl);
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
     };
   }, []);
@@ -160,93 +162,169 @@ export default function App() {
     };
   }, []);
 
-  const ingestDiscoveredFiles = useCallback(
-    async (discovered: DiscoveredFile[]) => {
-      if (discovered.length === 0) {
-        setOperation(IDLE_OPERATION);
-        return;
-      }
+  const streamIngest = useCallback(
+    async (
+      driveScan: (
+        pushFile: (discovered: DiscoveredFile) => void,
+        signal: AbortSignal
+      ) => Promise<unknown>
+    ) => {
+      const abortController = new AbortController();
+      scanAbortRef.current = abortController;
 
       setOperation({
         active: true,
         kind: 'scanning',
-        label: 'Reading image metadata',
+        label: 'Scanning & reading images',
         completed: 0,
-        total: discovered.length,
-        currentFileName: discovered[0].file.name,
+        total: 0,
+        currentFileName: '',
       });
 
-      const newItems: ImageQueueItem[] = [];
-      const chunkSize = 6;
+      const pendingQueue: DiscoveredFile[] = [];
+      const readyBuffer: ImageQueueItem[] = [];
+      let discoveredCount = 0;
+      let inspectedCount = 0;
+      let lastFileName = '';
+      let scanFinished = false;
+      let activeWorkers = 0;
+      const maxInspectWorkers = Math.max(4, settings.concurrency);
 
-      for (let i = 0; i < discovered.length; i += chunkSize) {
-        const slice = discovered.slice(i, i + chunkSize);
-        const batchResults = await Promise.all(
-          slice.map(async ({ file, relativePath }) => {
+      let resolveAllDone: (() => void) | null = null;
+      const allDonePromise = new Promise<void>((resolve) => {
+        resolveAllDone = resolve;
+      });
+
+      const checkDone = () => {
+        if (
+          (scanFinished || abortController.signal.aborted) &&
+          activeWorkers === 0 &&
+          (pendingQueue.length === 0 || abortController.signal.aborted)
+        ) {
+          resolveAllDone?.();
+        }
+      };
+
+      const flushUi = () => {
+        if (readyBuffer.length > 0) {
+          const batch = readyBuffer.splice(0, readyBuffer.length);
+          setItems((prev) => [...prev, ...batch]);
+          setSelectedId((prev) => prev ?? batch[0].id);
+
+          for (const newItem of batch) {
+            enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
+              const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
+              if (!stillExists) {
+                URL.revokeObjectURL(thumbUrl);
+                return;
+              }
+              setItems((prev) =>
+                prev.map((it) => {
+                  if (it.id !== newItem.id) return it;
+                  if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+                  return { ...it, thumbnailUrl: thumbUrl };
+                })
+              );
+            });
+          }
+        }
+
+        if (!abortController.signal.aborted) {
+          setOperation({
+            active: true,
+            kind: 'scanning',
+            label: scanFinished
+              ? 'Reading image metadata'
+              : 'Scanning & reading images',
+            completed: inspectedCount,
+            total: discoveredCount,
+            currentFileName: lastFileName,
+          });
+        }
+      };
+
+      const pumpInspectors = () => {
+        while (
+          activeWorkers < maxInspectWorkers &&
+          pendingQueue.length > 0 &&
+          !abortController.signal.aborted
+        ) {
+          const entry = pendingQueue.shift();
+          if (!entry) break;
+          activeWorkers++;
+
+          void (async () => {
             try {
               const { format, metadata, width, height } =
-                await inspectImageInWorker(file, settings.concurrency);
-              const sourceUrl = URL.createObjectURL(file);
+                await inspectImageInWorker(entry.file, settings.concurrency);
+              if (abortController.signal.aborted) return;
+
+              const sourceUrl = URL.createObjectURL(entry.file);
               const item: ImageQueueItem = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-                name: file.name,
-                relativePath: relativePath.replace(/^\/+/, ''),
-                sourceFile: file,
+                name: entry.file.name,
+                relativePath: entry.relativePath.replace(/^\/+/, ''),
+                sourceFile: entry.file,
                 sourceUrl,
                 sourceFormat: format,
-                sourceSize: file.size,
+                sourceSize: entry.file.size,
                 width,
                 height,
                 metadata,
                 status: 'idle',
                 metadataVerified: false,
               };
-              return item;
+              readyBuffer.push(item);
+              lastFileName = entry.file.name;
+
+              // Immediately flush the very first item so the list updates without delay
+              if (readyBuffer.length === 1 && itemsRef.current.length === 0) {
+                flushUi();
+              }
             } catch {
-              return null;
+              // Skip unreadable/cancelled file
+            } finally {
+              inspectedCount++;
+              activeWorkers--;
+              if (!abortController.signal.aborted) {
+                pumpInspectors();
+              }
+              checkDone();
             }
-          })
-        );
-
-        for (const res of batchResults) {
-          if (res) newItems.push(res);
+          })();
         }
+        checkDone();
+      };
 
-        const doneCount = Math.min(discovered.length, i + slice.length);
-        setOperation({
-          active: true,
-          kind: 'scanning',
-          label: 'Reading image metadata',
-          completed: doneCount,
-          total: discovered.length,
-          currentFileName: slice[slice.length - 1]?.file.name || '',
-        });
-      }
+      const onAbort = () => {
+        pendingQueue.length = 0;
+        checkDone();
+      };
+      abortController.signal.addEventListener('abort', onAbort, { once: true });
 
-      if (newItems.length > 0) {
-        setItems((prev) => [...prev, ...newItems]);
-        setSelectedId((prev) => prev ?? newItems[0].id);
+      const flushTimer = window.setInterval(flushUi, 60);
 
-        // Immediately schedule background thumbnail generation (lowest priority, yields to conversions)
-        for (const newItem of newItems) {
-          enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
-            const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
-            if (!stillExists) {
-              URL.revokeObjectURL(thumbUrl);
-              return;
-            }
-            setItems((prev) =>
-              prev.map((it) => {
-                if (it.id !== newItem.id) return it;
-                if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
-                return { ...it, thumbnailUrl: thumbUrl };
-              })
-            );
-          });
+      try {
+        await driveScan((discovered) => {
+          if (abortController.signal.aborted) return;
+          discoveredCount++;
+          pendingQueue.push(discovered);
+          if (!lastFileName) lastFileName = discovered.file.name;
+          pumpInspectors();
+        }, abortController.signal);
+
+        scanFinished = true;
+        checkDone();
+        await allDonePromise;
+      } finally {
+        window.clearInterval(flushTimer);
+        abortController.signal.removeEventListener('abort', onAbort);
+        flushUi();
+        if (scanAbortRef.current === abortController) {
+          scanAbortRef.current = null;
         }
+        setOperation(IDLE_OPERATION);
       }
-
-      setOperation(IDLE_OPERATION);
     },
     [settings.concurrency]
   );
@@ -254,36 +332,29 @@ export default function App() {
   const handleDropDataTransfer = useCallback(
     async (dt: DataTransfer) => {
       if (operation.active) return;
-      setOperation({
-        active: true,
-        kind: 'scanning',
-        label: 'Scanning dropped files & folders',
-        completed: 0,
-        total: 0,
-        currentFileName: '',
-      });
-      const discovered = await scanDataTransfer(dt, (count, currentName) => {
-        setOperation({
-          active: true,
-          kind: 'scanning',
-          label: 'Scanning dropped files & folders',
-          completed: count,
-          total: 0,
-          currentFileName: currentName,
-        });
-      });
-      await ingestDiscoveredFiles(discovered);
+      await streamIngest((pushFile, signal) =>
+        scanDataTransfer(dt, { onFile: pushFile, signal })
+      );
     },
-    [ingestDiscoveredFiles, operation.active]
+    [streamIngest, operation.active]
   );
 
   const handleFileInputChange = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = e.target.files;
-    if (files && files.length > 0) {
+    if (files && files.length > 0 && !operation.active) {
       const discovered = scanFileList(files);
-      await ingestDiscoveredFiles(discovered);
+      e.target.value = '';
+      if (discovered.length > 0) {
+        await streamIngest(async (pushFile, signal) => {
+          for (const entry of discovered) {
+            if (signal.aborted) break;
+            pushFile(entry);
+          }
+        });
+      }
+      return;
     }
     e.target.value = '';
   };
@@ -296,6 +367,7 @@ export default function App() {
         URL.revokeObjectURL(target.sourceUrl);
         if (target.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
         if (target.convertedUrl) URL.revokeObjectURL(target.convertedUrl);
+        if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
       }
       const next = prev.filter((it) => it.id !== id);
       if (selectedId === id) {
@@ -311,10 +383,49 @@ export default function App() {
       URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     }
     setItems([]);
     setSelectedId(null);
   };
+
+  const discardAllConverted = useCallback(() => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+        return {
+          ...it,
+          status: 'idle',
+          statusMessage: undefined,
+          convertedBlob: undefined,
+          convertedUrl: undefined,
+          convertedFormat: undefined,
+          convertedSize: undefined,
+          convertedWidth: undefined,
+          convertedHeight: undefined,
+          metadataVerified: false,
+          settingsSignature: undefined,
+        };
+      })
+    );
+  }, []);
+
+  const handleSettingsChange = useCallback(
+    (next: CompressionSettings) => {
+      if (next.format !== settings.format) {
+        discardAllConverted();
+      }
+      setSettings(next);
+    },
+    [settings.format, discardAllConverted]
+  );
+
+  const handleResetSettings = useCallback(() => {
+    if (DEFAULT_SETTINGS.format !== settings.format) {
+      discardAllConverted();
+    }
+    setSettings(DEFAULT_SETTINGS);
+  }, [settings.format, discardAllConverted]);
 
   const convertItemWithSettings = useCallback(
     async (
@@ -406,10 +517,77 @@ export default function App() {
     []
   );
 
+  const generatePreviewInBackground = useCallback(
+    async (
+      item: ImageQueueItem,
+      activeSettings: CompressionSettings,
+      sig: string
+    ) => {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === item.id
+            ? { ...it, isPreviewing: true, previewError: undefined }
+            : it
+        )
+      );
+
+      try {
+        const result = await convertImageInWorker(
+          item.sourceFile,
+          item.metadata,
+          activeSettings,
+          'preview'
+        );
+        if (sig !== latestSigRef.current) {
+          return;
+        }
+        const nextUrl = URL.createObjectURL(result.blob);
+
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.id !== item.id) return it;
+            if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+            return {
+              ...it,
+              isPreviewing: false,
+              previewUrl: nextUrl,
+              previewFormat: result.format,
+              previewSize: result.blob.size,
+              previewWidth: result.width,
+              previewHeight: result.height,
+              previewVerified: result.metadataVerified,
+              previewSettingsSignature: sig,
+              previewError: undefined,
+            };
+          })
+        );
+      } catch (err) {
+        if (sig !== latestSigRef.current) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Failed to generate preview';
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  isPreviewing: false,
+                  previewError: msg,
+                  previewSettingsSignature: sig,
+                }
+              : it
+          )
+        );
+      }
+    },
+    []
+  );
+
   const handleConvertSingle = async (item: ImageQueueItem) => {
     if (operation.active) return;
     const sig = getSettingsSignature(settings);
-    await convertItemWithSettings(item, settings, sig, 'preview');
+    await generatePreviewInBackground(item, settings, sig);
   };
 
   // Automatically generate/update preview in background worker whenever selected image or settings change
@@ -418,35 +596,41 @@ export default function App() {
     if (operation.active || !selectedId) return;
     const target = itemsRef.current.find((it) => it.id === selectedId);
     if (!target) return;
-    if (target.status === 'converting' || target.status === 'queued') return;
+    if (target.isPreviewing || target.status === 'converting' || target.status === 'queued') {
+      return;
+    }
+    // Skip preview generation if already converted or previewed under the exact active settings
     if (
-      target.settingsSignature === currentSettingsSig &&
-      (target.convertedUrl || target.status === 'error')
+      (target.convertedUrl && target.settingsSignature === currentSettingsSig) ||
+      (target.previewSettingsSignature === currentSettingsSig &&
+        (target.previewUrl || target.previewError))
     ) {
       return;
     }
 
-    const delay = target.convertedUrl ? 220 : 40;
+    const delay = target.previewUrl || target.convertedUrl ? 220 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsRef.current.find((it) => it.id === selectedId);
-      if (!latest || latest.status === 'converting') return;
+      if (!latest || latest.isPreviewing || latest.status === 'converting') return;
       if (
-        latest.settingsSignature === currentSettingsSig &&
-        (latest.convertedUrl || latest.status === 'error')
+        (latest.convertedUrl && latest.settingsSignature === currentSettingsSig) ||
+        (latest.previewSettingsSignature === currentSettingsSig &&
+          (latest.previewUrl || latest.previewError))
       ) {
         return;
       }
-      void convertItemWithSettings(
-        latest,
-        settings,
-        currentSettingsSig,
-        'preview',
-        true
-      );
+      void generatePreviewInBackground(latest, settings, currentSettingsSig);
     }, delay);
 
     return () => window.clearTimeout(timer);
-  }, [selectedId, currentSettingsSig, operation.active, items.length, convertItemWithSettings, settings]);
+  }, [
+    selectedId,
+    currentSettingsSig,
+    operation.active,
+    items.length,
+    generatePreviewInBackground,
+    settings,
+  ]);
 
   const handleConvertAll = async () => {
     if (operation.active || items.length === 0) return;
@@ -534,6 +718,7 @@ export default function App() {
 
   const handleCancelOperation = () => {
     cancelBatchRef.current = true;
+    scanAbortRef.current?.abort();
     abortBatchConversions();
     setOperation(IDLE_OPERATION);
   };
@@ -737,8 +922,9 @@ export default function App() {
         <SettingsPanel
           settings={settings}
           storageSummary={storageSummary}
-          onChange={setSettings}
-          onReset={() => setSettings(DEFAULT_SETTINGS)}
+          isBusy={operation.active}
+          onChange={handleSettingsChange}
+          onReset={handleResetSettings}
         />
       </div>
 

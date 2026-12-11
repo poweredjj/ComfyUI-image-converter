@@ -198,12 +198,22 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     );
   }
 
-  const hasConverted = Boolean(item.convertedUrl);
+  const hasConverted = Boolean(item.convertedUrl || item.previewUrl);
+  const displayUrl = item.convertedUrl || item.previewUrl;
+  const displaySize = item.convertedSize ?? item.previewSize;
+  const displayFormat = item.convertedFormat ?? item.previewFormat;
+  const displayWidth = item.convertedWidth ?? item.previewWidth ?? item.width;
+  const displayHeight = item.convertedHeight ?? item.previewHeight ?? item.height;
+  const displayVerified = item.convertedUrl
+    ? item.metadataVerified
+    : Boolean(item.previewVerified);
+  const isUpdatingPreview = Boolean(item.isPreviewing || item.status === 'converting');
+
   const sizeDiffBytes =
-    item.convertedSize !== undefined ? item.sourceSize - item.convertedSize : null;
+    displaySize !== undefined ? item.sourceSize - displaySize : null;
   const sizeDiffPct =
-    item.convertedSize !== undefined && item.sourceSize > 0
-      ? ((item.sourceSize - item.convertedSize) / item.sourceSize) * 100
+    displaySize !== undefined && item.sourceSize > 0
+      ? ((item.sourceSize - displaySize) / item.sourceSize) * 100
       : null;
 
   const zoomPercent = Math.round(scale * 100);
@@ -221,13 +231,13 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           <span className="text-xs font-mono text-[#8E97A4] shrink-0">
             {item.width}×{item.height}
           </span>
-          {sizeDiffBytes !== null && sizeDiffPct !== null && (
+          {sizeDiffBytes !== null && sizeDiffPct !== null && displaySize !== undefined && (
             <span
               className={`text-xs font-mono shrink-0 ${
                 sizeDiffBytes >= 0 ? 'text-[#22C55E]' : 'text-[#F59E0B]'
               }`}
             >
-              {formatBytes(item.sourceSize)} → {formatBytes(item.convertedSize!)} (
+              {formatBytes(item.sourceSize)} → {formatBytes(displaySize)} (
               {sizeDiffBytes >= 0 ? '-' : '+'}
               {Math.abs(sizeDiffPct).toFixed(1)}%)
             </span>
@@ -372,17 +382,15 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           </div>
         </div>
 
-        {/* Right Pane: Converted */}
+        {/* Right Pane: Converted / Preview */}
         <div className="relative flex flex-col min-h-0 overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">
             <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5">
               <span>
-                Converted
-                {item.convertedFormat
-                  ? ` · ${item.convertedFormat.toUpperCase()}`
-                  : ''}
+                {item.convertedUrl ? 'Converted' : 'Preview'}
+                {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
               </span>
-              {item.metadataVerified && hasConverted && (
+              {displayVerified && hasConverted && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E]">
                   <CheckCircle2 className="w-3 h-3" />
                   Workflow Verified
@@ -390,9 +398,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               )}
             </span>
             <span className="font-mono text-[#8E97A4]">
-              {item.convertedSize !== undefined
-                ? `${item.convertedWidth ?? item.width}×${item.convertedHeight ?? item.height} · ${formatBytes(item.convertedSize)}`
-                : 'Not converted'}
+              {displaySize !== undefined
+                ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
+                : 'Not generated'}
             </span>
           </div>
 
@@ -408,7 +416,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               }`}
             >
               <img
-                src={item.convertedUrl}
+                src={displayUrl}
                 alt={`Converted ${item.name}`}
                 draggable={false}
                 referrerPolicy="no-referrer"
@@ -421,14 +429,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 }}
                 className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
               />
-              {item.status === 'converting' && (
+              {isUpdatingPreview && (
                 <div className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#13161C]/90 border border-[#2A303C] text-xs text-[#E6EAF0] flex items-center gap-1.5 pointer-events-none">
                   <Loader2 className="w-3.5 h-3.5 text-[#4A9EFF] animate-spin" />
                   Updating preview...
                 </div>
               )}
             </div>
-          ) : item.status === 'converting' || item.status === 'queued' ? (
+          ) : isUpdatingPreview || item.status === 'queued' ? (
             <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
               <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
               <p className="text-sm font-medium text-[#E6EAF0] mb-1">
@@ -441,13 +449,13 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           ) : (
             <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
               <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                {item.status === 'error'
+                {item.previewError || item.status === 'error'
                   ? 'Preview generation failed'
                   : 'Preparing preview'}
               </p>
               <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                {item.status === 'error' && item.statusMessage
-                  ? item.statusMessage
+                {item.previewError || item.statusMessage
+                  ? item.previewError || item.statusMessage
                   : 'Convert this image to inspect compressed output pixel-for-pixel against the original at 1:1 zoom.'}
               </p>
               <button
@@ -457,7 +465,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                {item.status === 'error' ? 'Retry Preview' : 'Convert Preview'}
+                {item.previewError || item.status === 'error'
+                  ? 'Retry Preview'
+                  : 'Convert Preview'}
               </button>
             </div>
           )}

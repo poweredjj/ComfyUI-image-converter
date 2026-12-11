@@ -10,6 +10,7 @@ import type {
 interface SettingsPanelProps {
   settings: CompressionSettings;
   storageSummary: StorageSummary;
+  isBusy: boolean;
   onChange: (next: CompressionSettings) => void;
   onReset: () => void;
 }
@@ -17,10 +18,12 @@ interface SettingsPanelProps {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   settings,
   storageSummary,
+  isBusy,
   onChange,
   onReset,
 }) => {
   const setFormat = (format: TargetFormat) => {
+    if (isBusy) return;
     onChange({ ...settings, format });
   };
 
@@ -35,8 +38,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </h2>
         <button
           type="button"
+          disabled={isBusy}
           onClick={onReset}
-          className="text-xs text-[#8E97A4] hover:text-[#E6EAF0] transition-colors inline-flex items-center gap-1 cursor-pointer"
+          className="text-xs text-[#8E97A4] hover:text-[#E6EAF0] disabled:opacity-40 transition-colors inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
           title="Reset to default settings"
         >
           <RotateCcw className="w-3 h-3" />
@@ -57,8 +61,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <button
                   key={fmt}
                   type="button"
+                  disabled={isBusy}
                   onClick={() => setFormat(fmt)}
-                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
                     active
                       ? 'bg-[#4A9EFF] text-[#0B0E14]'
                       : 'text-[#8E97A4] hover:text-[#E6EAF0]'

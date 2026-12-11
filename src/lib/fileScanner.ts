@@ -47,18 +47,29 @@ function getFileFromEntry(fileEntry: FileSystemFileEntry): Promise<File> {
   });
 }
 
+export interface ScanDataTransferOptions {
+  onFound?: (count: number, currentName: string) => void;
+  onFile?: (discovered: DiscoveredFile) => void;
+  signal?: AbortSignal;
+}
+
 async function walkEntry(
   entry: FileSystemEntry,
   parentPath: string,
   out: DiscoveredFile[],
-  onFound?: (count: number, currentName: string) => void
+  options?: ScanDataTransferOptions
 ): Promise<void> {
+  if (options?.signal?.aborted) return;
+
   if (entry.isFile) {
     const file = await getFileFromEntry(entry as FileSystemFileEntry);
+    if (options?.signal?.aborted) return;
     if (isSupportedImageFile(file)) {
       const rel = parentPath ? `${parentPath}/${file.name}` : file.name;
-      out.push({ file, relativePath: rel });
-      onFound?.(out.length, file.name);
+      const item: DiscoveredFile = { file, relativePath: rel };
+      out.push(item);
+      options?.onFile?.(item);
+      options?.onFound?.(out.length, file.name);
     }
     return;
   }
@@ -68,18 +79,25 @@ async function walkEntry(
     const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
     const children = await readAllDirectoryEntries(dirEntry);
     for (const child of children) {
-      await walkEntry(child, nextPath, out, onFound);
+      if (options?.signal?.aborted) return;
+      await walkEntry(child, nextPath, out, options);
     }
   }
 }
 
 export async function scanDataTransfer(
   dataTransfer: DataTransfer,
-  onFound?: (count: number, currentName: string) => void
+  optionsOrOnFound?: ScanDataTransferOptions | ((count: number, currentName: string) => void)
 ): Promise<DiscoveredFile[]> {
+  const options: ScanDataTransferOptions =
+    typeof optionsOrOnFound === 'function'
+      ? { onFound: optionsOrOnFound }
+      : optionsOrOnFound || {};
+
   const discovered: DiscoveredFile[] = [];
   const items = Array.from(dataTransfer.items || []);
 
+  // Capture FileSystemEntry handles and fallback File objects synchronously before any await
   const entries: FileSystemEntry[] = [];
   for (const item of items) {
     if (item.kind === 'file' && typeof item.webkitGetAsEntry === 'function') {
@@ -87,22 +105,26 @@ export async function scanDataTransfer(
       if (entry) entries.push(entry);
     }
   }
+  const fallbackFiles = entries.length === 0 ? Array.from(dataTransfer.files || []) : [];
 
   if (entries.length > 0) {
     for (const entry of entries) {
-      await walkEntry(entry, '', discovered, onFound);
+      if (options.signal?.aborted) break;
+      await walkEntry(entry, '', discovered, options);
     }
     return discovered;
   }
 
   // Fallback for browsers without webkitGetAsEntry
-  const files = Array.from(dataTransfer.files || []);
-  for (const file of files) {
+  for (const file of fallbackFiles) {
+    if (options.signal?.aborted) break;
     if (isSupportedImageFile(file)) {
       const rel =
         (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-      discovered.push({ file, relativePath: rel });
-      onFound?.(discovered.length, file.name);
+      const item: DiscoveredFile = { file, relativePath: rel };
+      discovered.push(item);
+      options.onFile?.(item);
+      options.onFound?.(discovered.length, file.name);
     }
   }
   return discovered;

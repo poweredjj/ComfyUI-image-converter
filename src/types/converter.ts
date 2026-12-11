@@ -74,6 +74,15 @@ export interface ImageQueueItem {
   convertedHeight?: number;
   metadataVerified: boolean;
   settingsSignature?: string;
+  isPreviewing?: boolean;
+  previewUrl?: string;
+  previewFormat?: TargetFormat;
+  previewSize?: number;
+  previewWidth?: number;
+  previewHeight?: number;
+  previewVerified?: boolean;
+  previewSettingsSignature?: string;
+  previewError?: string;
 }
 
 export interface OperationState {

@@ -65,12 +65,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 />
               </div>
             </div>
-            {operation.kind === 'converting' && (
+            {(operation.kind === 'converting' || operation.kind === 'scanning') && (
               <button
                 type="button"
                 onClick={onCancelOperation}
                 className="px-2.5 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1E232C] hover:bg-[#2A313D] border border-[#2F3744] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer"
-                title="Cancel active batch"
+                title={
+                  operation.kind === 'scanning'
+                    ? 'Stop reading remaining files'
+                    : 'Cancel active batch'
+                }
               >
                 <X className="w-3.5 h-3.5" />
                 Cancel
