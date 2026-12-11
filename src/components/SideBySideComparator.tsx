@@ -44,11 +44,12 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
   const dragRef = useRef<{
     active: boolean;
+    moved: boolean;
     startX: number;
     startY: number;
     origPanX: number;
     origPanY: number;
-  }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0 });
+  }>({ active: false, moved: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0 });
 
   const imgWidth = item?.width || 1024;
   const imgHeight = item?.height || 1024;
@@ -109,9 +110,27 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     computeFitTransform,
   ]);
 
-  // Reset to Fit when picking a different image
+  // Preserve custom zoom when switching images; only re-center at the same scale if completely off-screen
   useEffect(() => {
-    setZoomMode('fit');
+    if (!item || zoomMode !== 'custom') return;
+    const el = leftPaneRef.current;
+    const pw = el && el.clientWidth > 0 ? el.clientWidth : paneSize.width;
+    const ph = el && el.clientHeight > 0 ? el.clientHeight : paneSize.height;
+    const scaledW = item.width * scale;
+    const scaledH = item.height * scale;
+    const isOffScreen =
+      pan.x + scaledW < 24 ||
+      pan.x > pw - 24 ||
+      pan.y + scaledH < 24 ||
+      pan.y > ph - 24;
+    if (isOffScreen) {
+      setPan({
+        x: (pw - scaledW) / 2,
+        y: (ph - scaledH) / 2,
+      });
+    }
+    // Intentionally run only when switching to a different image
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item?.id]);
 
   const enteredNativeFsRef = useRef(false);
@@ -223,11 +242,38 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     });
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!item) return;
+    if (zoomMode !== 'fit') {
+      handleFit();
+      return;
+    }
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pw = rect.width > 0 ? rect.width : paneSize.width;
+    const ph = rect.height > 0 ? rect.height : paneSize.height;
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
+
+    const rawImgX = (clickX - pan.x) / scale;
+    const rawImgY = (clickY - pan.y) / scale;
+    const imgX = Math.max(0, Math.min(item.width, rawImgX));
+    const imgY = Math.max(0, Math.min(item.height, rawImgY));
+
+    setZoomMode('custom');
+    setScale(1);
+    setPan({
+      x: pw / 2 - imgX,
+      y: ph / 2 - imgY,
+    });
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!item || e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       active: true,
+      moved: false,
       startX: e.clientX,
       startY: e.clientY,
       origPanX: pan.x,
@@ -239,6 +285,10 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     if (!dragRef.current.active) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
+    if (!dragRef.current.moved) {
+      if (Math.hypot(dx, dy) < 3) return;
+      dragRef.current.moved = true;
+    }
     setZoomMode('custom');
     setPan({
       x: dragRef.current.origPanX + dx,
@@ -532,6 +582,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           <div
             ref={leftPaneRef}
             onWheel={handleWheel}
+            onDoubleClick={handleDoubleClick}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -582,6 +633,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           {hasConverted ? (
             <div
               onWheel={handleWheel}
+              onDoubleClick={handleDoubleClick}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
@@ -649,7 +701,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
       {/* Subtle Bottom Helper Strip */}
       <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between text-[11px] text-[#6B7482]">
-        <span>Drag either pane to pan synchronously · Scroll wheel to zoom</span>
+        <span>Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%</span>
         <span className="font-mono">
           {item.metadata.hasWorkflow
             ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`
