@@ -30,8 +30,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     onChange({ ...settings, format });
   };
 
-  // Map internal speed (0 best .. 10 fastest) to user-friendly Effort (1 fastest .. 10 best)
-  const effortValue = 10 - settings.avif.speed;
+  // Map internal speed (0 best .. 9 fastest) to user-friendly Effort (1 fastest .. 10 best)
+  const effortValue = Math.max(1, Math.min(10, 10 - settings.avif.speed));
+
+  const gpuAdapters = capabilities?.gpuAdapters ?? [];
+  const selectedGpu =
+    gpuAdapters.find((g) => g.id === settings.gpuId) ?? gpuAdapters[0];
+  const cpuMax = Math.max(
+    1,
+    capabilities?.cpuThreads ??
+      (typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : 4)
+  );
+  const gpuMax = Math.max(
+    1,
+    selectedGpu?.estimatedMaxConcurrency ?? capabilities?.gpuMaxConcurrency ?? 4
+  );
+  const maxConcurrency = settings.engine === 'cpu' ? cpuMax : gpuMax;
+  const effectiveConcurrency = settings.useMaxConcurrency
+    ? maxConcurrency
+    : Math.max(1, Math.min(maxConcurrency, settings.concurrency));
 
   return (
     <aside className="w-[300px] xl:w-[320px] shrink-0 border-l border-[#262C36] bg-[#13161C] flex flex-col min-h-0">
@@ -97,7 +116,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => onChange({ ...settings, engine: 'gpu' })}
+              onClick={() => {
+                const nextMax = gpuMax;
+                onChange({
+                  ...settings,
+                  engine: 'gpu',
+                  concurrency: settings.useMaxConcurrency
+                    ? nextMax
+                    : Math.max(1, Math.min(nextMax, settings.concurrency)),
+                });
+              }}
               className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 flex items-center justify-center gap-1.5 ${
                 settings.engine === 'gpu'
                   ? 'bg-[#252C38] text-[#4A9EFF]'
@@ -111,7 +139,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => onChange({ ...settings, engine: 'cpu' })}
+              onClick={() => {
+                const nextMax = cpuMax;
+                onChange({
+                  ...settings,
+                  engine: 'cpu',
+                  concurrency: settings.useMaxConcurrency
+                    ? nextMax
+                    : Math.max(1, Math.min(nextMax, settings.concurrency)),
+                });
+              }}
               className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 flex items-center justify-center gap-1.5 ${
                 settings.engine === 'cpu'
                   ? 'bg-[#252C38] text-[#E6EAF0]'
@@ -123,15 +160,54 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               CPU (WASM)
             </button>
           </div>
+
+          {settings.engine === 'gpu' && gpuAdapters.length > 1 && (
+            <div className="space-y-1 pt-0.5">
+              <label
+                htmlFor="gpu-adapter-select"
+                className="block text-[11px] text-[#8E97A4]"
+              >
+                Active GPU Device ({gpuAdapters.length} detected)
+              </label>
+              <select
+                id="gpu-adapter-select"
+                disabled={isBusy}
+                value={selectedGpu?.id || gpuAdapters[0].id}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  const nextGpu = gpuAdapters.find((g) => g.id === nextId);
+                  const nextGpuMax = Math.max(
+                    1,
+                    nextGpu?.estimatedMaxConcurrency ?? gpuMax
+                  );
+                  onChange({
+                    ...settings,
+                    gpuId: nextId,
+                    concurrency: settings.useMaxConcurrency
+                      ? nextGpuMax
+                      : Math.max(1, Math.min(nextGpuMax, settings.concurrency)),
+                  });
+                }}
+                className="w-full px-2.5 py-1.5 text-xs bg-[#0C0E12] border border-[#242A33] rounded-md text-[#E6EAF0] focus:outline-none focus:border-[#4A9EFF] disabled:opacity-60 cursor-pointer"
+              >
+                {gpuAdapters.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name} (max {g.estimatedMaxConcurrency}×)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <p className="text-[10px] text-[#6B7482] leading-relaxed">
             {settings.engine === 'gpu'
               ? settings.format === 'avif' &&
                 !settings.avif.lossless &&
                 !capabilities?.hasWebCodecsAv1 &&
                 !capabilities?.hasNativeAvifBlob
-                ? 'WebGL2 scaling active. Browser lacks WebCodecs AV1; AVIF uses fast WASM fallback.'
-                : 'Uses WebGL2 GPU scaling & hardware/native codecs for maximum speed.'
-              : 'Uses software WASM codecs (supports MozJPEG progressive, quantized PNG, lossless AVIF).'}
+                ? `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2'} active. Browser lacks WebCodecs AV1; AVIF uses WASM fallback.`
+                : `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2 GPU'} scaling & hardware/native codecs active.`
+              : `Uses software WASM codecs across up to ${cpuMax} system CPU threads.`}
           </p>
         </div>
 
@@ -195,8 +271,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
               <input
                 type="range"
-                min={0}
-                max={9}
+                min={1}
+                max={10}
                 step={1}
                 value={effortValue}
                 onChange={(e) =>
@@ -204,15 +280,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     ...settings,
                     avif: {
                       ...settings.avif,
-                      speed: 10 - Number(e.target.value),
+                      speed: Math.max(0, Math.min(9, 10 - Number(e.target.value))),
                     },
                   })
                 }
                 className="w-full studio-slider"
               />
               <div className="flex justify-between text-[10px] text-[#6B7482]">
-                <span>Fast Batch</span>
-                <span>Max Compression</span>
+                <span>1 (Fast Batch)</span>
+                <span>10 (Max Compression)</span>
               </div>
             </div>
 
@@ -468,24 +544,59 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
 
           <div className="space-y-2">
-            <span className="block text-xs text-[#8E97A4]">
-              Batch Concurrency
-            </span>
-            <div className="grid grid-cols-4 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-              {([1, 2, 4, 8] as const).map((c) => (
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#8E97A4]">
+                Batch Concurrency ({settings.engine === 'gpu' ? 'GPU' : 'CPU'})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono text-[#E6EAF0] tabular-nums">
+                  {effectiveConcurrency}× / {maxConcurrency}×
+                </span>
                 <button
-                  key={c}
                   type="button"
-                  onClick={() => onChange({ ...settings, concurrency: c })}
-                  className={`py-1.5 text-xs font-mono font-medium rounded-md transition-colors cursor-pointer ${
-                    settings.concurrency === c
-                      ? 'bg-[#252C38] text-[#E6EAF0]'
-                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  disabled={isBusy}
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      useMaxConcurrency: !settings.useMaxConcurrency,
+                      concurrency: maxConcurrency,
+                    })
+                  }
+                  className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border transition-colors cursor-pointer disabled:opacity-50 ${
+                    settings.useMaxConcurrency || effectiveConcurrency === maxConcurrency
+                      ? 'bg-[#4A9EFF]/20 border-[#4A9EFF]/60 text-[#93C5FD]'
+                      : 'bg-[#0C0E12] border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0]'
                   }`}
+                  title={`Set to max available ${settings.engine.toUpperCase()} concurrency (${maxConcurrency}×)`}
                 >
-                  {c}×
+                  MAX
                 </button>
-              ))}
+              </div>
+            </div>
+            <input
+              type="range"
+              min={1}
+              max={maxConcurrency}
+              step={1}
+              disabled={isBusy}
+              value={effectiveConcurrency}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                onChange({
+                  ...settings,
+                  concurrency: val,
+                  useMaxConcurrency: val >= maxConcurrency,
+                });
+              }}
+              className="w-full studio-slider disabled:opacity-50"
+            />
+            <div className="flex justify-between text-[10px] text-[#6B7482] font-mono">
+              <span>1×</span>
+              <span>
+                {settings.engine === 'cpu'
+                  ? `System CPU: ${cpuMax} threads`
+                  : `GPU capacity: ${gpuMax} slots`}
+              </span>
             </div>
           </div>
         </div>

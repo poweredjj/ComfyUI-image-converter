@@ -6,12 +6,14 @@ import {
   injectAvifMetadata,
   injectJpegMetadata,
   injectPngMetadata,
+  verifyConvertedMetadata1To1,
 } from './comfyMetadata';
 import { getSettingsSignature } from './settingsStorage';
 import type {
   ComfyMetadata,
   CompressionSettings,
   ComputeCapabilities,
+  GpuAdapterInfo,
   TargetFormat,
 } from '../types/converter';
 
@@ -37,6 +39,7 @@ interface WebGL2Pipeline {
   program: WebGLProgram;
   texture: WebGLTexture;
   vao: WebGLVertexArrayObject;
+  powerPreference: 'high-performance' | 'low-power';
 }
 
 let glPipeline: WebGL2Pipeline | null = null;
@@ -58,9 +61,22 @@ export function getTargetMimeType(format: TargetFormat): string {
   }
 }
 
-function getWebGL2Pipeline(width: number, height: number): WebGL2Pipeline | null {
+function getWebGL2Pipeline(
+  width: number,
+  height: number,
+  powerPreference: 'high-performance' | 'low-power' = 'high-performance'
+): WebGL2Pipeline | null {
   if (glPipelineFailed || typeof OffscreenCanvas === 'undefined') {
     return null;
+  }
+
+  if (glPipeline && glPipeline.powerPreference !== powerPreference) {
+    try {
+      glPipeline.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    } catch {
+      // ignore
+    }
+    glPipeline = null;
   }
 
   if (!glPipeline) {
@@ -72,7 +88,7 @@ function getWebGL2Pipeline(width: number, height: number): WebGL2Pipeline | null
         depth: false,
         stencil: false,
         preserveDrawingBuffer: true,
-        powerPreference: 'high-performance',
+        powerPreference,
       });
       if (!gl) {
         glPipelineFailed = true;
@@ -143,7 +159,7 @@ function getWebGL2Pipeline(width: number, height: number): WebGL2Pipeline | null
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       gl.bindVertexArray(null);
 
-      glPipeline = { canvas, gl, program, texture, vao };
+      glPipeline = { canvas, gl, program, texture, vao, powerPreference };
     } catch {
       glPipelineFailed = true;
       return null;
@@ -158,9 +174,10 @@ function getWebGL2Pipeline(width: number, height: number): WebGL2Pipeline | null
 function renderBitmapOnGpuCanvas(
   bitmap: ImageBitmap,
   targetWidth: number,
-  targetHeight: number
+  targetHeight: number,
+  powerPreference: 'high-performance' | 'low-power' = 'high-performance'
 ): OffscreenCanvas | null {
-  const pipe = getWebGL2Pipeline(targetWidth, targetHeight);
+  const pipe = getWebGL2Pipeline(targetWidth, targetHeight, powerPreference);
   if (!pipe) return null;
 
   const { canvas, gl, program, texture, vao } = pipe;
@@ -209,19 +226,117 @@ function renderBitmapOn2DOffscreenCanvas(
   return canvas;
 }
 
+function cleanGpuRendererName(raw: string): string {
+  // Strip verbose ANGLE wrapper while keeping the GPU device name readable
+  const m = /ANGLE\s*\([^,]+,\s*([^,)]+)/i.exec(raw);
+  if (m && m[1]) {
+    return m[1].trim();
+  }
+  return raw.trim();
+}
+
+function probeMaxWebGL2Contexts(
+  powerPreference: 'high-performance' | 'low-power',
+  cap = 8
+): number {
+  if (typeof OffscreenCanvas === 'undefined') return 1;
+  const contexts: WebGL2RenderingContext[] = [];
+  try {
+    for (let i = 0; i < cap; i++) {
+      const c = new OffscreenCanvas(32, 32);
+      const gl = c.getContext('webgl2', {
+        powerPreference,
+        antialias: false,
+        depth: false,
+        stencil: false,
+      });
+      if (!gl || gl.isContextLost()) break;
+      contexts.push(gl);
+    }
+    return Math.max(1, contexts.length);
+  } catch {
+    return Math.max(1, contexts.length);
+  } finally {
+    for (const gl of contexts) {
+      try {
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function probeHardwareAv1Sessions(cap = 8): Promise<number> {
+  if (typeof VideoEncoder === 'undefined') return 0;
+  const encoders: VideoEncoder[] = [];
+  try {
+    const sup = await VideoEncoder.isConfigSupported({
+      codec: 'av01.0.04M.08',
+      width: 512,
+      height: 512,
+      bitrate: 800_000,
+      framerate: 1,
+      hardwareAcceleration: 'prefer-hardware',
+    });
+    if (!sup.supported || !sup.config) return 0;
+
+    for (let i = 0; i < cap; i++) {
+      try {
+        const enc = new VideoEncoder({
+          output: () => {},
+          error: () => {},
+        });
+        enc.configure(sup.config);
+        encoders.push(enc);
+      } catch {
+        break;
+      }
+    }
+    return encoders.length;
+  } catch {
+    return encoders.length;
+  } finally {
+    for (const enc of encoders) {
+      try {
+        if (enc.state !== 'closed') enc.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabilities> {
   if (cachedCapabilities) return cachedCapabilities;
+
+  const cpuThreads =
+    typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? Math.max(1, navigator.hardwareConcurrency)
+      : 4;
 
   let hasWebGL2 = false;
   let hasNativeAvifBlob = false;
   let hasWebCodecsAv1 = false;
   let hasHardwareAv1 = false;
+  let gpuRendererName: string | undefined;
+  const gpuAdapters: GpuAdapterInfo[] = [];
 
   if (typeof OffscreenCanvas !== 'undefined') {
     try {
       const c = new OffscreenCanvas(16, 16);
-      const gl = c.getContext('webgl2');
-      hasWebGL2 = Boolean(gl);
+      const gl = c.getContext('webgl2', { powerPreference: 'high-performance' });
+      if (gl) {
+        hasWebGL2 = true;
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        if (dbg) {
+          const rawRenderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+          if (typeof rawRenderer === 'string' && rawRenderer.trim()) {
+            gpuRendererName = cleanGpuRendererName(rawRenderer);
+          }
+        }
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
     } catch {
       hasWebGL2 = false;
     }
@@ -287,11 +402,141 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
     }
   }
 
+  const hwAv1Sessions = hasHardwareAv1 ? await probeHardwareAv1Sessions(8) : 0;
+
+  // Probe WebGPU adapters (high-performance & low-power) to detect discrete + integrated multi-GPU setups
+  const navWithGpu = navigator as Navigator & {
+    gpu?: {
+      requestAdapter?: (opts?: {
+        powerPreference?: 'high-performance' | 'low-power';
+      }) => Promise<{
+        info?: {
+          vendor?: string;
+          architecture?: string;
+          device?: string;
+          description?: string;
+        };
+        limits?: {
+          maxTextureDimension2D?: number;
+        };
+      } | null>;
+    };
+  };
+
+  const seenAdapterKeys = new Set<string>();
+  const preferences: Array<'high-performance' | 'low-power'> = [
+    'high-performance',
+    'low-power',
+  ];
+
+  if (navWithGpu?.gpu?.requestAdapter) {
+    for (const pref of preferences) {
+      try {
+        const adapter = await navWithGpu.gpu.requestAdapter({ powerPreference: pref });
+        if (!adapter) continue;
+        const info = adapter.info;
+        const rawName =
+          info?.description ||
+          [info?.vendor, info?.device || info?.architecture]
+            .filter(Boolean)
+            .join(' ') ||
+          (pref === 'high-performance' && gpuRendererName
+            ? gpuRendererName
+            : pref === 'high-performance'
+              ? 'High-Performance GPU'
+              : 'Integrated / Low-Power GPU');
+        const dedupKey = `${info?.vendor || ''}|${info?.architecture || ''}|${info?.device || ''}|${rawName}`.toLowerCase();
+        if (seenAdapterKeys.has(dedupKey)) continue;
+        seenAdapterKeys.add(dedupKey);
+
+        const maxTex = adapter.limits?.maxTextureDimension2D ?? 8192;
+        const glCount = probeMaxWebGL2Contexts(pref, 8);
+        const tierCap =
+          pref === 'low-power'
+            ? Math.min(4, glCount)
+            : maxTex >= 16384
+              ? glCount
+              : Math.min(6, glCount);
+        const estMax =
+          hasHardwareAv1 && hwAv1Sessions > 0
+            ? Math.max(1, Math.min(tierCap, hwAv1Sessions))
+            : Math.max(2, tierCap);
+
+        gpuAdapters.push({
+          id: pref,
+          name: cleanGpuRendererName(rawName),
+          vendor: info?.vendor,
+          powerPreference: pref,
+          maxTextureSize: maxTex,
+          estimatedMaxConcurrency: estMax,
+          hasHardwareAv1: pref === 'high-performance' ? hasHardwareAv1 : false,
+        });
+      } catch {
+        // ignore WebGPU probe error
+      }
+    }
+  }
+
+  // Fallback to WebGL2 adapter probe if WebGPU returned no adapters
+  if (gpuAdapters.length === 0 && hasWebGL2 && typeof OffscreenCanvas !== 'undefined') {
+    for (const pref of preferences) {
+      try {
+        const c = new OffscreenCanvas(16, 16);
+        const gl = c.getContext('webgl2', { powerPreference: pref });
+        if (!gl) continue;
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        const rawRenderer = dbg
+          ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '')
+          : '';
+        const name = cleanGpuRendererName(
+          rawRenderer ||
+            (pref === 'high-performance'
+              ? 'Primary GPU (WebGL2)'
+              : 'Secondary GPU (WebGL2)')
+        );
+        const maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 8192;
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+
+        const dedupKey = name.toLowerCase();
+        if (seenAdapterKeys.has(dedupKey)) continue;
+        seenAdapterKeys.add(dedupKey);
+
+        const glCount = probeMaxWebGL2Contexts(pref, 8);
+        const estMax =
+          hasHardwareAv1 && hwAv1Sessions > 0
+            ? Math.max(1, Math.min(glCount, hwAv1Sessions))
+            : Math.max(2, pref === 'low-power' ? Math.min(4, glCount) : glCount);
+
+        gpuAdapters.push({
+          id: pref,
+          name,
+          powerPreference: pref,
+          maxTextureSize: maxTex,
+          estimatedMaxConcurrency: estMax,
+          hasHardwareAv1: pref === 'high-performance' ? hasHardwareAv1 : false,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const defaultGpuMax =
+    gpuAdapters.length > 0
+      ? gpuAdapters[0].estimatedMaxConcurrency
+      : hasWebGL2
+        ? Math.max(2, probeMaxWebGL2Contexts('high-performance', 6))
+        : 2;
+
   cachedCapabilities = {
     hasWebGL2,
     hasWebCodecsAv1,
     hasHardwareAv1,
     hasNativeAvifBlob,
+    cpuThreads,
+    gpuMaxConcurrency: defaultGpuMax,
+    gpuAdapters,
+    gpuRendererName: gpuAdapters[0]?.name ?? gpuRendererName,
   };
   return cachedCapabilities;
 }
@@ -449,7 +694,8 @@ async function encodeCanvasWithWebCodecsAv1(
   width: number,
   height: number,
   crf: number,
-  subsample: '420' | '444'
+  subsample: '420' | '444',
+  speed: number
 ): Promise<Uint8Array | null> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
@@ -472,6 +718,7 @@ async function encodeCanvasWithWebCodecsAv1(
     250_000,
     Math.round(pixels * (qualityEquiv / 100) * 1.8)
   );
+  const preferQualityLatency = speed <= 3;
 
   let chosenConfig: VideoEncoderConfig | null = null;
   let usesQuantizer = false;
@@ -486,6 +733,7 @@ async function encodeCanvasWithWebCodecsAv1(
           bitrateMode: 'quantizer',
           framerate: 1,
           hardwareAcceleration: accel,
+          ...(preferQualityLatency ? { latencyMode: 'quality' as LatencyMode } : {}),
         };
         const supQ = await VideoEncoder.isConfigSupported(qCfg);
         if (supQ.supported && supQ.config) {
@@ -505,6 +753,7 @@ async function encodeCanvasWithWebCodecsAv1(
           bitrate: fallbackBitrate,
           framerate: 1,
           hardwareAcceleration: accel,
+          ...(preferQualityLatency ? { latencyMode: 'quality' as LatencyMode } : {}),
         };
         const supB = await VideoEncoder.isConfigSupported(bCfg);
         if (supB.supported && supB.config) {
@@ -771,11 +1020,13 @@ async function encodeFastGpuPath(
   const bitmap = await createImageBitmap(sourceFile);
   const width = Math.max(1, Math.round(bitmap.width * settings.resizeScale));
   const height = Math.max(1, Math.round(bitmap.height * settings.resizeScale));
+  const powerPref: 'high-performance' | 'low-power' =
+    settings.gpuId === 'low-power' ? 'low-power' : 'high-performance';
 
   try {
     // Render on GPU WebGL2 canvas (with mipmap hardware downscale when scaled) or 2D OffscreenCanvas
     const gpuCanvas =
-      renderBitmapOnGpuCanvas(bitmap, width, height) ??
+      renderBitmapOnGpuCanvas(bitmap, width, height, powerPref) ??
       renderBitmapOn2DOffscreenCanvas(bitmap, width, height);
 
     if (settings.format === 'png') {
@@ -808,7 +1059,8 @@ async function encodeFastGpuPath(
         width,
         height,
         settings.avif.crf,
-        settings.avif.subsample
+        settings.avif.subsample,
+        settings.avif.speed
       );
       if (webCodecsAvif) return { bytes: webCodecsAvif, width, height };
       return null;
@@ -825,6 +1077,15 @@ export async function convertComfyImageCore(
   metadata: ComfyMetadata,
   settings: CompressionSettings
 ): Promise<WorkerEncodedPayload> {
+  // Ensure source file modification timestamp is attached so output EXIF/PNG-tIME preserve dates 1:1
+  const effectiveMetadata: ComfyMetadata = {
+    ...metadata,
+    timestamps: {
+      ...(metadata.timestamps || {}),
+      lastModified: metadata.timestamps?.lastModified ?? sourceFile.lastModified,
+    },
+  };
+
   let rawEncoded: Uint8Array | null = null;
   let width = 0;
   let height = 0;
@@ -854,33 +1115,32 @@ export async function convertComfyImageCore(
   if (settings.format === 'png') {
     finalBytes = injectPngMetadata(
       rawEncoded,
-      metadata,
+      effectiveMetadata,
       settings.png.stripNonComfyChunks
     );
   } else if (settings.format === 'jpeg') {
-    const jpegRes = injectJpegMetadata(rawEncoded, metadata);
+    const jpegRes = injectJpegMetadata(rawEncoded, effectiveMetadata);
     finalBytes = jpegRes.bytes;
     if (jpegRes.exifLimitExceeded) {
       warningMessage = jpegRes.warningMessage;
     }
   } else if (settings.format === 'avif') {
-    finalBytes = injectAvifMetadata(rawEncoded, metadata);
+    finalBytes = injectAvifMetadata(rawEncoded, effectiveMetadata);
   }
 
-  let metadataVerified = true;
-  if (metadata.hasWorkflow || metadata.hasPrompt || metadata.parameters) {
-    const verify = extractComfyMetadata(
-      finalBytes,
-      `out.${settings.format === 'jpeg' ? 'jpg' : settings.format}`
-    );
-    const workflowOk = !metadata.hasWorkflow || verify.metadata.hasWorkflow;
-    const promptOk = !metadata.hasPrompt || verify.metadata.hasPrompt;
-    metadataVerified = workflowOk && promptOk;
-
-    if (!metadataVerified && !warningMessage) {
-      warningMessage =
-        'Partial metadata preserved; verify workflow in ComfyUI before deleting source.';
-    }
+  // Verify 1:1 ComfyUI metadata & creation/modification timestamps in the generated output file
+  const verify = extractComfyMetadata(
+    finalBytes,
+    `out.${settings.format === 'jpeg' ? 'jpg' : settings.format}`
+  );
+  const check = verifyConvertedMetadata1To1(
+    effectiveMetadata,
+    verify.metadata,
+    settings.format
+  );
+  const metadataVerified = check.verified;
+  if (!check.verified && !warningMessage) {
+    warningMessage = check.warningMessage;
   }
 
   const copied = new Uint8Array(finalBytes.length);
@@ -978,7 +1238,8 @@ export async function measureSampleBytesPerPixelCore(
             SAMPLE_SIZE,
             SAMPLE_SIZE,
             settings.avif.crf,
-            settings.avif.subsample
+            settings.avif.subsample,
+            Math.max(settings.avif.speed, 6)
           ));
       }
     }

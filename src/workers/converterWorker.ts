@@ -133,6 +133,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (msg.type === 'inspect') {
       const bytes = new Uint8Array(await msg.file.arrayBuffer());
       const { format, metadata } = extractComfyMetadata(bytes, msg.file.name);
+      if (msg.file.lastModified) {
+        metadata.timestamps = {
+          ...(metadata.timestamps || {}),
+          lastModified: metadata.timestamps?.lastModified ?? msg.file.lastModified,
+        };
+      }
       let width = 1024;
       let height = 1024;
       let thumbnailBuffer: ArrayBuffer | undefined;

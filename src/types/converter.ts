@@ -4,11 +4,43 @@ export type ThumbnailSize = 's' | 'm' | 'l';
 export type SplitDirection = 'vertical' | 'horizontal';
 export type ComputeEngine = 'gpu' | 'cpu';
 
+export interface GpuAdapterInfo {
+  id: string;
+  name: string;
+  vendor?: string;
+  powerPreference: 'high-performance' | 'low-power';
+  maxTextureSize: number;
+  estimatedMaxConcurrency: number;
+  hasHardwareAv1: boolean;
+}
+
 export interface ComputeCapabilities {
   hasWebGL2: boolean;
   hasWebCodecsAv1: boolean;
   hasHardwareAv1: boolean;
   hasNativeAvifBlob: boolean;
+  cpuThreads: number;
+  gpuMaxConcurrency: number;
+  gpuAdapters: GpuAdapterInfo[];
+  gpuRendererName?: string;
+}
+
+export interface PngTimeStamp {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+export interface ImageTimestamps {
+  lastModified?: number;
+  creationTimeText?: string;
+  pngTime?: PngTimeStamp;
+  exifDateTime?: string;
+  exifDateTimeOriginal?: string;
+  exifDateTimeDigitized?: string;
 }
 
 export interface ComfyMetadata {
@@ -16,6 +48,7 @@ export interface ComfyMetadata {
   promptJson?: string;
   parameters?: string;
   extraTextChunks: Record<string, string>;
+  timestamps?: ImageTimestamps;
   hasWorkflow: boolean;
   hasPrompt: boolean;
   rawContainer: string;
@@ -26,7 +59,7 @@ export interface ComfyMetadata {
 
 export interface AvifSettings {
   crf: number; // 0..63 (lower = higher quality, default 18)
-  speed: number; // 0..10 (0 = slowest/best, 10 = fastest)
+  speed: number; // 0..9 internal libaom speed (0 = effort 10 max compression, 9 = effort 1 fastest)
   subsample: '420' | '444';
   lossless: boolean;
 }
@@ -49,8 +82,10 @@ export interface CompressionSettings {
   jpeg: JpegSettings;
   png: PngSettings;
   resizeScale: 1 | 0.75 | 0.5;
-  concurrency: 1 | 2 | 4 | 8;
+  concurrency: number;
+  useMaxConcurrency: boolean;
   engine: ComputeEngine;
+  gpuId?: string;
   thumbnailSize: ThumbnailSize;
   splitDirection: SplitDirection;
 }

@@ -1,5 +1,11 @@
 import { inflate } from 'pako';
-import type { ComfyMetadata, SourceFormat } from '../types/converter';
+import type {
+  ComfyMetadata,
+  ImageTimestamps,
+  PngTimeStamp,
+  SourceFormat,
+  TargetFormat,
+} from '../types/converter';
 
 const textDecoderUtf8 = new TextDecoder('utf-8', { fatal: false });
 const textDecoderLatin1 = new TextDecoder('latin1');
@@ -187,11 +193,81 @@ function summarizeWorkflowStats(workflowJson?: string, promptJson?: string): {
   return { nodeCount, detectedModel };
 }
 
+export function formatExifDateTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function dateToPngTime(ms: number): PngTimeStamp {
+  const d = new Date(ms);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+    second: d.getUTCSeconds(),
+  };
+}
+
+function pngTimeToExifDateTime(t: PngTimeStamp): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const ms = Date.UTC(t.year, t.month - 1, t.day, t.hour, t.minute, t.second);
+  const d = new Date(ms);
+  return `${d.getFullYear()}:${pad(d.getMonth() + 1)}:${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function exifDateTimeToPngTime(dt: string): PngTimeStamp | undefined {
+  const m = /^(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/.exec(dt.trim());
+  if (!m) return undefined;
+  const d = new Date(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]),
+    Number(m[5]),
+    Number(m[6])
+  );
+  return dateToPngTime(d.getTime());
+}
+
+export function resolveCanonicalTimestamps(ts?: ImageTimestamps): {
+  exifDateTime?: string;
+  exifDateTimeOriginal?: string;
+  exifDateTimeDigitized?: string;
+  pngTime?: PngTimeStamp;
+} {
+  if (!ts) return {};
+  const fallbackDt =
+    ts.exifDateTime ||
+    ts.exifDateTimeOriginal ||
+    (ts.pngTime ? pngTimeToExifDateTime(ts.pngTime) : undefined) ||
+    (ts.lastModified ? formatExifDateTime(ts.lastModified) : undefined);
+
+  const exifDateTime = ts.exifDateTime || fallbackDt;
+  const exifDateTimeOriginal = ts.exifDateTimeOriginal || exifDateTime;
+  const exifDateTimeDigitized = ts.exifDateTimeDigitized || exifDateTimeOriginal;
+
+  const pngTime =
+    ts.pngTime ||
+    (ts.lastModified ? dateToPngTime(ts.lastModified) : undefined) ||
+    (exifDateTimeOriginal ? exifDateTimeToPngTime(exifDateTimeOriginal) : undefined);
+
+  return {
+    exifDateTime,
+    exifDateTimeOriginal,
+    exifDateTimeDigitized,
+    pngTime,
+  };
+}
+
 function finalizeMetadata(partial: {
   workflowJson?: string;
   promptJson?: string;
   parameters?: string;
   extraTextChunks: Record<string, string>;
+  timestamps?: ImageTimestamps;
   rawContainer: string;
 }): ComfyMetadata {
   const { nodeCount, detectedModel } = summarizeWorkflowStats(
@@ -211,6 +287,7 @@ function finalizeMetadata(partial: {
     promptJson: partial.promptJson,
     parameters: partial.parameters,
     extraTextChunks: partial.extraTextChunks,
+    timestamps: partial.timestamps,
     hasWorkflow: Boolean(partial.workflowJson && partial.workflowJson.trim().length > 0),
     hasPrompt: Boolean(partial.promptJson && partial.promptJson.trim().length > 0),
     rawContainer: partial.rawContainer,
@@ -309,8 +386,16 @@ export function parseExifBlock(rawBytes: Uint8Array): {
   workflowJson?: string;
   promptJson?: string;
   parameters?: string;
+  extraTextChunks: Record<string, string>;
+  timestamps: ImageTimestamps;
 } {
-  const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
+  const result: {
+    workflowJson?: string;
+    promptJson?: string;
+    parameters?: string;
+    extraTextChunks: Record<string, string>;
+    timestamps: ImageTimestamps;
+  } = { extraTextChunks: {}, timestamps: {} };
   if (rawBytes.length < 8) return result;
 
   let offset = 0;
@@ -394,13 +479,17 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         continue;
       }
 
-      // Relevant ComfyUI / A1111 tags: Make (0x010f), Model (0x0110), ImageDescription (0x010e), UserComment (0x9286)
-      if (
-        tag !== 0x010f &&
-        tag !== 0x0110 &&
-        tag !== 0x010e &&
-        tag !== 0x9286
-      ) {
+      const isTextTag =
+        tag === 0x010f ||
+        tag === 0x0110 ||
+        tag === 0x010e ||
+        tag === 0x9286;
+      const isDateTag =
+        tag === 0x0132 ||
+        tag === 0x9003 ||
+        tag === 0x9004;
+
+      if (!isTextTag && !isDateTag) {
         continue;
       }
 
@@ -425,6 +514,39 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         decoded = textDecoderUtf8.decode(slice);
       }
 
+      if (isDateTag) {
+        const cleanedDate = decoded.replace(/\0+$/, '').trim();
+        if (cleanedDate) {
+          if (tag === 0x0132 && !result.timestamps.exifDateTime) {
+            result.timestamps.exifDateTime = cleanedDate;
+          } else if (tag === 0x9003 && !result.timestamps.exifDateTimeOriginal) {
+            result.timestamps.exifDateTimeOriginal = cleanedDate;
+          } else if (tag === 0x9004 && !result.timestamps.exifDateTimeDigitized) {
+            result.timestamps.exifDateTimeDigitized = cleanedDate;
+          }
+        }
+        continue;
+      }
+
+      if (tag === 0x9286) {
+        const trimmedExtra = decoded.replace(/\0+$/, '').trim();
+        if (trimmedExtra.startsWith('ComfyExtra:')) {
+          try {
+            const parsedExtra = JSON.parse(trimmedExtra.slice('ComfyExtra:'.length));
+            if (parsedExtra && typeof parsedExtra === 'object') {
+              for (const [k, v] of Object.entries(parsedExtra)) {
+                if (typeof v === 'string') {
+                  result.extraTextChunks[k] = v;
+                }
+              }
+            }
+          } catch {
+            // ignore malformed extra json
+          }
+          continue;
+        }
+      }
+
       classifyTextPayload(decoded, result);
     }
 
@@ -439,40 +561,41 @@ export function parseExifBlock(rawBytes: Uint8Array): {
   return result;
 }
 
-// Build Little-Endian TIFF block encoding ComfyUI metadata in Make (0x010f), Model (0x0110), ImageDescription (0x010e)
-export function buildComfyTiffBytes(metadata: ComfyMetadata): Uint8Array {
-  const entries: Array<{ tag: number; type: number; payload: Uint8Array }> = [];
+interface TiffEntry {
+  tag: number;
+  type: number;
+  payload: Uint8Array;
+  inlineLong?: number;
+}
 
-  if (metadata.parameters) {
-    const bytes = textEncoderUtf8.encode(metadata.parameters + '\0');
-    entries.push({ tag: 0x010e, type: 2, payload: bytes });
+function serializeTiffWithIfds(
+  ifd0Raw: TiffEntry[],
+  exifRaw: TiffEntry[]
+): Uint8Array {
+  const ifd0Entries = [...ifd0Raw];
+  const exifEntries = [...exifRaw].sort((a, b) => a.tag - b.tag);
+
+  const hasExifIfd = exifEntries.length > 0;
+  const ifd0Count = ifd0Entries.length + (hasExifIfd ? 1 : 0);
+  const ifd0Size = 2 + ifd0Count * 12 + 4;
+  const exifIfdOffset = 8 + ifd0Size;
+  const exifIfdSize = hasExifIfd ? 2 + exifEntries.length * 12 + 4 : 0;
+
+  if (hasExifIfd) {
+    ifd0Entries.push({
+      tag: 0x8769,
+      type: 4,
+      payload: new Uint8Array(4),
+      inlineLong: exifIfdOffset,
+    });
   }
-  if (metadata.promptJson) {
-    const bytes = textEncoderUtf8.encode(`Prompt: ${metadata.promptJson}\0`);
-    entries.push({ tag: 0x010f, type: 2, payload: bytes });
-  }
-  if (metadata.workflowJson) {
-    const bytes = textEncoderUtf8.encode(`Workflow: ${metadata.workflowJson}\0`);
-    entries.push({ tag: 0x0110, type: 2, payload: bytes });
-  }
+  ifd0Entries.sort((a, b) => a.tag - b.tag);
 
-  // Fallback: if neither workflow nor prompt nor parameters existed, store any extraTextChunks in ImageDescription
-  if (entries.length === 0 && Object.keys(metadata.extraTextChunks).length > 0) {
-    const bytes = textEncoderUtf8.encode(JSON.stringify(metadata.extraTextChunks) + '\0');
-    entries.push({ tag: 0x010e, type: 2, payload: bytes });
-  }
-
-  // Sort tags ascending per TIFF 6.0 spec
-  entries.sort((a, b) => a.tag - b.tag);
-
-  const ifdStart = 8;
-  const ifdSize = 2 + entries.length * 12 + 4;
-  let dataCursor = ifdStart + ifdSize;
-
+  let dataCursor = 8 + ifd0Size + exifIfdSize;
   let totalDataSize = 0;
-  for (const e of entries) {
-    if (e.payload.length > 4) {
-      totalDataSize += e.payload.length + (e.payload.length % 2); // word-align
+  for (const e of [...ifd0Entries, ...exifEntries]) {
+    if (e.inlineLong === undefined && e.payload.length > 4) {
+      totalDataSize += e.payload.length + (e.payload.length % 2);
     }
   }
 
@@ -483,45 +606,146 @@ export function buildComfyTiffBytes(metadata: ComfyMetadata): Uint8Array {
   out[2] = 42;
   out[3] = 0;
   out[4] = 8;
-  out[5] = 0;
-  out[6] = 0;
-  out[7] = 0;
 
-  // Entry count (LE uint16)
-  out[ifdStart] = entries.length & 0xff;
-  out[ifdStart + 1] = (entries.length >>> 8) & 0xff;
+  const writeIfdBlock = (ifdStart: number, entries: TiffEntry[]) => {
+    out[ifdStart] = entries.length & 0xff;
+    out[ifdStart + 1] = (entries.length >>> 8) & 0xff;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const pos = ifdStart + 2 + i * 12;
+      const count = e.inlineLong !== undefined ? 1 : e.payload.length;
 
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    const pos = ifdStart + 2 + i * 12;
-    const count = e.payload.length;
+      out[pos] = e.tag & 0xff;
+      out[pos + 1] = (e.tag >>> 8) & 0xff;
+      out[pos + 2] = e.type & 0xff;
+      out[pos + 3] = (e.type >>> 8) & 0xff;
+      out[pos + 4] = count & 0xff;
+      out[pos + 5] = (count >>> 8) & 0xff;
+      out[pos + 6] = (count >>> 16) & 0xff;
+      out[pos + 7] = (count >>> 24) & 0xff;
 
-    // Tag
-    out[pos] = e.tag & 0xff;
-    out[pos + 1] = (e.tag >>> 8) & 0xff;
-    // Type
-    out[pos + 2] = e.type & 0xff;
-    out[pos + 3] = (e.type >>> 8) & 0xff;
-    // Count
-    out[pos + 4] = count & 0xff;
-    out[pos + 5] = (count >>> 8) & 0xff;
-    out[pos + 6] = (count >>> 16) & 0xff;
-    out[pos + 7] = (count >>> 24) & 0xff;
-
-    if (count <= 4) {
-      out.set(e.payload, pos + 8);
-    } else {
-      out[pos + 8] = dataCursor & 0xff;
-      out[pos + 9] = (dataCursor >>> 8) & 0xff;
-      out[pos + 10] = (dataCursor >>> 16) & 0xff;
-      out[pos + 11] = (dataCursor >>> 24) & 0xff;
-      out.set(e.payload, dataCursor);
-      dataCursor += count + (count % 2);
+      if (e.inlineLong !== undefined) {
+        const v = e.inlineLong >>> 0;
+        out[pos + 8] = v & 0xff;
+        out[pos + 9] = (v >>> 8) & 0xff;
+        out[pos + 10] = (v >>> 16) & 0xff;
+        out[pos + 11] = (v >>> 24) & 0xff;
+      } else if (count <= 4) {
+        out.set(e.payload, pos + 8);
+      } else {
+        out[pos + 8] = dataCursor & 0xff;
+        out[pos + 9] = (dataCursor >>> 8) & 0xff;
+        out[pos + 10] = (dataCursor >>> 16) & 0xff;
+        out[pos + 11] = (dataCursor >>> 24) & 0xff;
+        out.set(e.payload, dataCursor);
+        dataCursor += count + (count % 2);
+      }
     }
+  };
+
+  writeIfdBlock(8, ifd0Entries);
+  if (hasExifIfd) {
+    writeIfdBlock(exifIfdOffset, exifEntries);
+  }
+  return out;
+}
+
+export function buildDatesOnlyTiffBytes(timestamps?: ImageTimestamps): Uint8Array | null {
+  const canonical = resolveCanonicalTimestamps(timestamps);
+  if (!canonical.exifDateTime && !canonical.exifDateTimeOriginal && !canonical.exifDateTimeDigitized) {
+    return null;
+  }
+  const ifd0: TiffEntry[] = [];
+  const exif: TiffEntry[] = [];
+  if (canonical.exifDateTime) {
+    ifd0.push({
+      tag: 0x0132,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTime + '\0'),
+    });
+  }
+  if (canonical.exifDateTimeOriginal) {
+    exif.push({
+      tag: 0x9003,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTimeOriginal + '\0'),
+    });
+  }
+  if (canonical.exifDateTimeDigitized) {
+    exif.push({
+      tag: 0x9004,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTimeDigitized + '\0'),
+    });
+  }
+  return serializeTiffWithIfds(ifd0, exif);
+}
+
+// Build Little-Endian TIFF block encoding ComfyUI metadata + EXIF dates + extra chunks
+export function buildComfyTiffBytes(
+  metadata: ComfyMetadata,
+  includeExtraChunks = true
+): Uint8Array {
+  const ifd0: TiffEntry[] = [];
+  const exif: TiffEntry[] = [];
+
+  if (metadata.parameters) {
+    ifd0.push({
+      tag: 0x010e,
+      type: 2,
+      payload: textEncoderUtf8.encode(metadata.parameters + '\0'),
+    });
+  }
+  if (metadata.promptJson) {
+    ifd0.push({
+      tag: 0x010f,
+      type: 2,
+      payload: textEncoderUtf8.encode(`Prompt: ${metadata.promptJson}\0`),
+    });
+  }
+  if (metadata.workflowJson) {
+    ifd0.push({
+      tag: 0x0110,
+      type: 2,
+      payload: textEncoderUtf8.encode(`Workflow: ${metadata.workflowJson}\0`),
+    });
   }
 
-  // Next IFD offset = 0 (already zeroed)
-  return out;
+  const canonical = resolveCanonicalTimestamps(metadata.timestamps);
+  if (canonical.exifDateTime) {
+    ifd0.push({
+      tag: 0x0132,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTime + '\0'),
+    });
+  }
+  if (canonical.exifDateTimeOriginal) {
+    exif.push({
+      tag: 0x9003,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTimeOriginal + '\0'),
+    });
+  }
+  if (canonical.exifDateTimeDigitized) {
+    exif.push({
+      tag: 0x9004,
+      type: 2,
+      payload: textEncoderUtf8.encode(canonical.exifDateTimeDigitized + '\0'),
+    });
+  }
+
+  if (includeExtraChunks && Object.keys(metadata.extraTextChunks).length > 0) {
+    const prefix = textEncoderUtf8.encode('ASCII\0\0\0');
+    const body = textEncoderUtf8.encode(
+      `ComfyExtra:${JSON.stringify(metadata.extraTextChunks)}\0`
+    );
+    const payload = new Uint8Array(prefix.length + body.length);
+    payload.set(prefix, 0);
+    payload.set(body, prefix.length);
+    exif.push({ tag: 0x9286, type: 7, payload });
+  }
+
+  return serializeTiffWithIfds(ifd0, exif);
 }
 
 // ------------------- PNG Extraction & Injection -------------------
@@ -531,6 +755,7 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
   let promptJson: string | undefined;
   let parameters: string | undefined;
   const extraTextChunks: Record<string, string> = {};
+  const timestamps: ImageTimestamps = {};
 
   if (bytes.length < 8) {
     return finalizeMetadata({ extraTextChunks, rawContainer: 'PNG' });
@@ -555,7 +780,10 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
         if (key === 'workflow') workflowJson = val;
         else if (key === 'prompt') promptJson = val;
         else if (key === 'parameters') parameters = val;
-        else extraTextChunks[key] = val;
+        else {
+          extraTextChunks[key] = val;
+          if (key === 'Creation Time') timestamps.creationTimeText = val;
+        }
       }
     } else if (type === 'zTXt') {
       const nul = data.indexOf(0);
@@ -567,7 +795,10 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
           if (key === 'workflow') workflowJson = val;
           else if (key === 'prompt') promptJson = val;
           else if (key === 'parameters') parameters = val;
-          else extraTextChunks[key] = val;
+          else {
+            extraTextChunks[key] = val;
+            if (key === 'Creation Time') timestamps.creationTimeText = val;
+          }
         } catch {
           // ignore malformed compressed chunk
         }
@@ -590,18 +821,39 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
               if (key === 'workflow') workflowJson = val;
               else if (key === 'prompt') promptJson = val;
               else if (key === 'parameters') parameters = val;
-              else extraTextChunks[key] = val;
+              else {
+                extraTextChunks[key] = val;
+                if (key === 'Creation Time') timestamps.creationTimeText = val;
+              }
             } catch {
               // ignore malformed iTXt
             }
           }
         }
       }
+    } else if (type === 'tIME' && data.length >= 7) {
+      timestamps.pngTime = {
+        year: readUint16BE(data, 0),
+        month: data[2],
+        day: data[3],
+        hour: data[4],
+        minute: data[5],
+        second: data[6],
+      };
     } else if (type === 'eXIf') {
       const exif = parseExifBlock(data);
       if (exif.workflowJson && !workflowJson) workflowJson = exif.workflowJson;
       if (exif.promptJson && !promptJson) promptJson = exif.promptJson;
       if (exif.parameters && !parameters) parameters = exif.parameters;
+      if (exif.timestamps.exifDateTime && !timestamps.exifDateTime) {
+        timestamps.exifDateTime = exif.timestamps.exifDateTime;
+      }
+      if (exif.timestamps.exifDateTimeOriginal && !timestamps.exifDateTimeOriginal) {
+        timestamps.exifDateTimeOriginal = exif.timestamps.exifDateTimeOriginal;
+      }
+      if (exif.timestamps.exifDateTimeDigitized && !timestamps.exifDateTimeDigitized) {
+        timestamps.exifDateTimeDigitized = exif.timestamps.exifDateTimeDigitized;
+      }
     }
 
     offset = dataEnd + 4;
@@ -613,6 +865,7 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
     promptJson,
     parameters,
     extraTextChunks,
+    timestamps: Object.keys(timestamps).length > 0 ? timestamps : undefined,
     rawContainer: 'PNG tEXt/iTXt',
   });
 }
@@ -674,6 +927,22 @@ export function injectPngMetadata(
     }
   }
 
+  const canonical = resolveCanonicalTimestamps(metadata.timestamps);
+  if (canonical.pngTime) {
+    const tData = new Uint8Array(7);
+    writeUint16BE(tData, 0, canonical.pngTime.year);
+    tData[2] = canonical.pngTime.month & 0xff;
+    tData[3] = canonical.pngTime.day & 0xff;
+    tData[4] = canonical.pngTime.hour & 0xff;
+    tData[5] = canonical.pngTime.minute & 0xff;
+    tData[6] = canonical.pngTime.second & 0xff;
+    metadataChunks.push(buildPngChunk('tIME', tData));
+  }
+  const dateTiff = buildDatesOnlyTiffBytes(metadata.timestamps);
+  if (dateTiff) {
+    metadataChunks.push(buildPngChunk('eXIf', dateTiff));
+  }
+
   let offset = 8;
   let insertedMetadata = false;
   const criticalOrAlpha = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS']);
@@ -685,10 +954,15 @@ export function injectPngMetadata(
     if (offset + totalLen > pngBytes.length) break;
 
     const rawChunk = pngBytes.subarray(offset, offset + totalLen);
-    const isOldText = type === 'tEXt' || type === 'zTXt' || type === 'iTXt';
+    const isReplacedMeta =
+      type === 'tEXt' ||
+      type === 'zTXt' ||
+      type === 'iTXt' ||
+      type === 'tIME' ||
+      type === 'eXIf';
 
     const shouldKeep =
-      !isOldText && (!stripNonComfyChunks || criticalOrAlpha.has(type));
+      !isReplacedMeta && (!stripNonComfyChunks || criticalOrAlpha.has(type));
 
     if (shouldKeep) {
       chunks.push(rawChunk);
@@ -718,6 +992,7 @@ export function injectPngMetadata(
 export function extractJpegMetadata(bytes: Uint8Array): ComfyMetadata {
   const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
   const extraTextChunks: Record<string, string> = {};
+  const timestamps: ImageTimestamps = {};
 
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
     return finalizeMetadata({ extraTextChunks, rawContainer: 'JPEG' });
@@ -742,6 +1017,16 @@ export function extractJpegMetadata(bytes: Uint8Array): ComfyMetadata {
       if (exif.workflowJson && !result.workflowJson) result.workflowJson = exif.workflowJson;
       if (exif.promptJson && !result.promptJson) result.promptJson = exif.promptJson;
       if (exif.parameters && !result.parameters) result.parameters = exif.parameters;
+      Object.assign(extraTextChunks, exif.extraTextChunks);
+      if (exif.timestamps.exifDateTime && !timestamps.exifDateTime) {
+        timestamps.exifDateTime = exif.timestamps.exifDateTime;
+      }
+      if (exif.timestamps.exifDateTimeOriginal && !timestamps.exifDateTimeOriginal) {
+        timestamps.exifDateTimeOriginal = exif.timestamps.exifDateTimeOriginal;
+      }
+      if (exif.timestamps.exifDateTimeDigitized && !timestamps.exifDateTimeDigitized) {
+        timestamps.exifDateTimeDigitized = exif.timestamps.exifDateTimeDigitized;
+      }
     } else if (marker === 0xfe) {
       // COM comment
       const txt = textDecoderUtf8.decode(segData);
@@ -754,6 +1039,7 @@ export function extractJpegMetadata(bytes: Uint8Array): ComfyMetadata {
   return finalizeMetadata({
     ...result,
     extraTextChunks,
+    timestamps: Object.keys(timestamps).length > 0 ? timestamps : undefined,
     rawContainer: 'JPEG APP1 EXIF',
   });
 }
@@ -762,11 +1048,20 @@ export function injectJpegMetadata(
   jpegBytes: Uint8Array,
   metadata: ComfyMetadata
 ): { bytes: Uint8Array; exifLimitExceeded: boolean; warningMessage?: string } {
+  const hasAnyMeta = Boolean(
+    metadata.workflowJson ||
+      metadata.promptJson ||
+      metadata.parameters ||
+      Object.keys(metadata.extraTextChunks).length > 0 ||
+      metadata.timestamps?.lastModified ||
+      metadata.timestamps?.exifDateTime ||
+      metadata.timestamps?.exifDateTimeOriginal
+  );
   if (
     jpegBytes.length < 4 ||
     jpegBytes[0] !== 0xff ||
     jpegBytes[1] !== 0xd8 ||
-    (!metadata.workflowJson && !metadata.promptJson && !metadata.parameters)
+    !hasAnyMeta
   ) {
     return { bytes: jpegBytes, exifLimitExceeded: false };
   }
@@ -774,25 +1069,32 @@ export function injectJpegMetadata(
   let exifLimitExceeded = false;
   let warningMessage: string | undefined;
 
-  let tiffBytes = buildComfyTiffBytes(metadata);
+  let tiffBytes = buildComfyTiffBytes(metadata, true);
   const exifHeader = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]); // Exif\0\0
   const maxPayload = 65535 - 2 - exifHeader.length;
 
   if (tiffBytes.length > maxPayload) {
     exifLimitExceeded = true;
-    // Try fitting Prompt + Parameters only if Workflow pushed APP1 over 64KB
-    const promptOnlyTiff = buildComfyTiffBytes({
-      ...metadata,
-      workflowJson: undefined,
-    });
+    // Try fitting Prompt + Parameters + Timestamps without Workflow if Workflow pushed APP1 over 64KB
+    const promptOnlyTiff = buildComfyTiffBytes(
+      { ...metadata, workflowJson: undefined },
+      false
+    );
     if (promptOnlyTiff.length <= maxPayload && metadata.promptJson) {
       tiffBytes = promptOnlyTiff;
       warningMessage =
         'Workflow JSON exceeded JPEG 64 KB EXIF limit; prompt kept in EXIF (use AVIF or PNG for full workflow).';
     } else {
-      warningMessage =
-        'Metadata exceeded JPEG 64 KB EXIF limit; use AVIF or PNG to preserve full workflow.';
-      return { bytes: jpegBytes, exifLimitExceeded: true, warningMessage };
+      const datesOnly = buildDatesOnlyTiffBytes(metadata.timestamps);
+      if (datesOnly && datesOnly.length <= maxPayload) {
+        tiffBytes = datesOnly;
+        warningMessage =
+          'Metadata exceeded JPEG 64 KB EXIF limit; only timestamps preserved (use AVIF or PNG for full workflow).';
+      } else {
+        warningMessage =
+          'Metadata exceeded JPEG 64 KB EXIF limit; use AVIF or PNG to preserve full workflow.';
+        return { bytes: jpegBytes, exifLimitExceeded: true, warningMessage };
+      }
     }
   }
 
@@ -876,6 +1178,7 @@ export function injectJpegMetadata(
 export function extractWebpMetadata(bytes: Uint8Array): ComfyMetadata {
   const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
   const extraTextChunks: Record<string, string> = {};
+  const timestamps: ImageTimestamps = {};
 
   if (
     bytes.length < 12 ||
@@ -902,6 +1205,16 @@ export function extractWebpMetadata(bytes: Uint8Array): ComfyMetadata {
       if (exif.workflowJson && !result.workflowJson) result.workflowJson = exif.workflowJson;
       if (exif.promptJson && !result.promptJson) result.promptJson = exif.promptJson;
       if (exif.parameters && !result.parameters) result.parameters = exif.parameters;
+      Object.assign(extraTextChunks, exif.extraTextChunks);
+      if (exif.timestamps.exifDateTime && !timestamps.exifDateTime) {
+        timestamps.exifDateTime = exif.timestamps.exifDateTime;
+      }
+      if (exif.timestamps.exifDateTimeOriginal && !timestamps.exifDateTimeOriginal) {
+        timestamps.exifDateTimeOriginal = exif.timestamps.exifDateTimeOriginal;
+      }
+      if (exif.timestamps.exifDateTimeDigitized && !timestamps.exifDateTimeDigitized) {
+        timestamps.exifDateTimeDigitized = exif.timestamps.exifDateTimeDigitized;
+      }
     }
 
     offset = dataStart + size + (size % 2);
@@ -910,6 +1223,7 @@ export function extractWebpMetadata(bytes: Uint8Array): ComfyMetadata {
   return finalizeMetadata({
     ...result,
     extraTextChunks,
+    timestamps: Object.keys(timestamps).length > 0 ? timestamps : undefined,
     rawContainer: 'WebP EXIF',
   });
 }
@@ -948,6 +1262,7 @@ function parseIsoBoxes(buf: Uint8Array, start: number, end: number): IsoBox[] {
 export function extractAvifMetadata(bytes: Uint8Array): ComfyMetadata {
   const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
   const extraTextChunks: Record<string, string> = {};
+  const timestamps: ImageTimestamps = {};
 
   const topBoxes = parseIsoBoxes(bytes, 0, bytes.length);
   const metaBox = topBoxes.find((b) => b.type === 'meta');
@@ -1060,6 +1375,16 @@ export function extractAvifMetadata(bytes: Uint8Array): ComfyMetadata {
         if (parsed.workflowJson && !result.workflowJson) result.workflowJson = parsed.workflowJson;
         if (parsed.promptJson && !result.promptJson) result.promptJson = parsed.promptJson;
         if (parsed.parameters && !result.parameters) result.parameters = parsed.parameters;
+        Object.assign(extraTextChunks, parsed.extraTextChunks);
+        if (parsed.timestamps.exifDateTime && !timestamps.exifDateTime) {
+          timestamps.exifDateTime = parsed.timestamps.exifDateTime;
+        }
+        if (parsed.timestamps.exifDateTimeOriginal && !timestamps.exifDateTimeOriginal) {
+          timestamps.exifDateTimeOriginal = parsed.timestamps.exifDateTimeOriginal;
+        }
+        if (parsed.timestamps.exifDateTimeDigitized && !timestamps.exifDateTimeDigitized) {
+          timestamps.exifDateTimeDigitized = parsed.timestamps.exifDateTimeDigitized;
+        }
       }
     }
   }
@@ -1067,6 +1392,7 @@ export function extractAvifMetadata(bytes: Uint8Array): ComfyMetadata {
   return finalizeMetadata({
     ...result,
     extraTextChunks,
+    timestamps: Object.keys(timestamps).length > 0 ? timestamps : undefined,
     rawContainer: 'AVIF ISOBMFF Exif',
   });
 }
@@ -1118,7 +1444,16 @@ export function injectAvifMetadata(
   avifBytes: Uint8Array,
   metadata: ComfyMetadata
 ): Uint8Array {
-  if (!metadata.workflowJson && !metadata.promptJson && !metadata.parameters) {
+  const hasAnyMeta = Boolean(
+    metadata.workflowJson ||
+      metadata.promptJson ||
+      metadata.parameters ||
+      Object.keys(metadata.extraTextChunks).length > 0 ||
+      metadata.timestamps?.lastModified ||
+      metadata.timestamps?.exifDateTime ||
+      metadata.timestamps?.exifDateTimeOriginal
+  );
+  if (!hasAnyMeta) {
     return avifBytes;
   }
 
@@ -1446,7 +1781,7 @@ export function injectAvifMetadata(
   return concatBytes(outBoxes);
 }
 
-// ------------------- Unified Extractor -------------------
+// ------------------- Unified Extractor & 1:1 Verifier -------------------
 
 export function extractComfyMetadata(
   bytes: Uint8Array,
@@ -1468,4 +1803,82 @@ export function extractComfyMetadata(
         metadata: finalizeMetadata({ extraTextChunks: {}, rawContainer: 'Unknown' }),
       };
   }
+}
+
+export function verifyConvertedMetadata1To1(
+  source: ComfyMetadata,
+  target: ComfyMetadata,
+  targetFormat: TargetFormat
+): { verified: boolean; warningMessage?: string } {
+  const mismatches: string[] = [];
+
+  if (source.hasWorkflow) {
+    if (target.workflowJson !== source.workflowJson) {
+      mismatches.push('workflow');
+    }
+  }
+  if (source.hasPrompt) {
+    if (target.promptJson !== source.promptJson) {
+      mismatches.push('prompt');
+    }
+  }
+  if (source.parameters) {
+    if (target.parameters !== source.parameters) {
+      mismatches.push('parameters');
+    }
+  }
+
+  for (const [key, val] of Object.entries(source.extraTextChunks)) {
+    if (key === 'prompt' || key === 'workflow' || key === 'parameters') continue;
+    if (target.extraTextChunks[key] !== val) {
+      mismatches.push(`extra:${key}`);
+      break;
+    }
+  }
+
+  const expectedTs = resolveCanonicalTimestamps(source.timestamps);
+  if (targetFormat === 'png') {
+    if (expectedTs.pngTime) {
+      const actual = target.timestamps?.pngTime;
+      if (
+        !actual ||
+        actual.year !== expectedTs.pngTime.year ||
+        actual.month !== expectedTs.pngTime.month ||
+        actual.day !== expectedTs.pngTime.day ||
+        actual.hour !== expectedTs.pngTime.hour ||
+        actual.minute !== expectedTs.pngTime.minute ||
+        actual.second !== expectedTs.pngTime.second
+      ) {
+        mismatches.push('png-tIME');
+      }
+    }
+    if (expectedTs.exifDateTime) {
+      if (
+        target.timestamps?.exifDateTime !== expectedTs.exifDateTime ||
+        target.timestamps?.exifDateTimeOriginal !== expectedTs.exifDateTimeOriginal ||
+        target.timestamps?.exifDateTimeDigitized !== expectedTs.exifDateTimeDigitized
+      ) {
+        mismatches.push('exif-dates');
+      }
+    }
+  } else {
+    if (expectedTs.exifDateTime) {
+      if (
+        target.timestamps?.exifDateTime !== expectedTs.exifDateTime ||
+        target.timestamps?.exifDateTimeOriginal !== expectedTs.exifDateTimeOriginal ||
+        target.timestamps?.exifDateTimeDigitized !== expectedTs.exifDateTimeDigitized
+      ) {
+        mismatches.push('exif-dates');
+      }
+    }
+  }
+
+  if (mismatches.length === 0) {
+    return { verified: true };
+  }
+
+  return {
+    verified: false,
+    warningMessage: `1:1 metadata verification mismatch (${mismatches.join(', ')}); inspect output before removing source.`,
+  };
 }

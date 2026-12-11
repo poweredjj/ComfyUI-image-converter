@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import { extractComfyMetadata } from './comfyMetadata';
 import {
   convertComfyImageCore,
@@ -14,6 +15,7 @@ import type {
   TargetFormat,
 } from '../types/converter';
 import type { WorkerRequest, WorkerResponse } from '../workers/converterWorker';
+import type { ZipWorkerRequest, ZipWorkerResponse } from '../workers/zipWorker';
 
 export interface BackgroundConvertResult {
   blob: Blob;
@@ -106,7 +108,7 @@ class ManagedWorker {
 let nextRequestId = 1;
 let previewWorker: ManagedWorker | null = null;
 const batchWorkers: ManagedWorker[] = [];
-const MAX_BATCH_WORKERS = 8;
+const MAX_BATCH_WORKERS = 64;
 
 // Priority gate: image conversions (preview & batch) and metadata reads take priority over thumbnails
 let activeHighPriorityTasks = 0;
@@ -318,6 +320,12 @@ export async function inspectImageInWorker(
   if (!supportsWorkers()) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const { format, metadata } = extractComfyMetadata(bytes, file.name);
+    if (file.lastModified) {
+      metadata.timestamps = {
+        ...(metadata.timestamps || {}),
+        lastModified: metadata.timestamps?.lastModified ?? file.lastModified,
+      };
+    }
     const dims = await readImageDimensions(file).catch(() => ({
       width: 1024,
       height: 1024,
@@ -331,4 +339,132 @@ export async function inspectImageInWorker(
     throw new Error('Unexpected worker inspect response');
   }
   return res.payload;
+}
+
+export interface ZipStreamSession {
+  addFile: (path: string, blob: Blob, lastModified: number) => Promise<void>;
+  finalize: () => Promise<{ blob: Blob; entriesCount: number }>;
+  abort: () => void;
+}
+
+export async function createZipStreamSession(): Promise<ZipStreamSession> {
+  if (typeof Worker === 'undefined') {
+    const zip = new JSZip();
+    const usedPaths = new Set<string>();
+    let count = 0;
+
+    const dedup = (rawPath: string) => {
+      const clean = rawPath.replace(/^\/+/, '') || 'image.bin';
+      if (!usedPaths.has(clean)) {
+        usedPaths.add(clean);
+        return clean;
+      }
+      const dot = clean.lastIndexOf('.');
+      const stem = dot > 0 ? clean.slice(0, dot) : clean;
+      const ext = dot > 0 ? clean.slice(dot) : '';
+      let counter = 2;
+      while (usedPaths.has(`${stem} (${counter})${ext}`)) counter++;
+      const unique = `${stem} (${counter})${ext}`;
+      usedPaths.add(unique);
+      return unique;
+    };
+
+    return {
+      addFile: async (path, blob, lastModified) => {
+        const uniquePath = dedup(path);
+        zip.file(uniquePath, blob, {
+          compression: 'STORE',
+          date: new Date(lastModified || Date.now()),
+        });
+        count++;
+      },
+      finalize: async () => {
+        const blob = await zip.generateAsync({
+          type: 'blob',
+          compression: 'STORE',
+        });
+        return { blob, entriesCount: count };
+      },
+      abort: () => {
+        usedPaths.clear();
+      },
+    };
+  }
+
+  const worker = new Worker(
+    new URL('../workers/zipWorker.ts', import.meta.url),
+    { type: 'module' }
+  );
+  let seq = 1;
+  const pending = new Map<
+    number,
+    {
+      resolve: (res: ZipWorkerResponse) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+
+  worker.onmessage = (e: MessageEvent<ZipWorkerResponse>) => {
+    const res = e.data;
+    const task = pending.get(res.id);
+    if (!task) return;
+    pending.delete(res.id);
+    if (res.ok) task.resolve(res);
+    else task.reject(new Error(res.error));
+  };
+
+  worker.onerror = (err) => {
+    const error = new Error(err.message || 'ZIP worker error');
+    for (const task of pending.values()) {
+      task.reject(error);
+    }
+    pending.clear();
+  };
+
+  const send = (
+    req: DistributiveOmit<ZipWorkerRequest, 'id'>,
+    transfer: Transferable[] = []
+  ): Promise<ZipWorkerResponse> => {
+    const id = seq++;
+    const full = { ...req, id } as ZipWorkerRequest;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      worker.postMessage(full, transfer);
+    });
+  };
+
+  await send({ type: 'init' });
+
+  // Serialize blob arrayBuffer transfers in insertion order while encoding runs in parallel
+  let enqueueChain = Promise.resolve();
+
+  return {
+    addFile: (path, blob, lastModified) => {
+      const task = enqueueChain.then(async () => {
+        const buf = await blob.arrayBuffer();
+        await send(
+          { type: 'add', path, buffer: buf, lastModified },
+          [buf]
+        );
+      });
+      enqueueChain = task.catch(() => {});
+      return task;
+    },
+    finalize: async () => {
+      await enqueueChain;
+      const res = await send({ type: 'finalize' });
+      worker.terminate();
+      if (res.type !== 'finalize' || !res.ok) {
+        throw new Error('Unexpected ZIP finalize response');
+      }
+      return { blob: res.blob, entriesCount: res.entriesCount };
+    },
+    abort: () => {
+      for (const task of pending.values()) {
+        task.reject(new BatchCancelledError('ZIP packaging aborted'));
+      }
+      pending.clear();
+      worker.terminate();
+    },
+  };
 }
