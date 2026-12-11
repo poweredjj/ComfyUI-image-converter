@@ -45,9 +45,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
   const computeFitTransform = useCallback(
     (pw: number, ph: number, iw: number, ih: number) => {
-      const pad = 28;
-      const availW = Math.max(80, pw - pad * 2);
-      const availH = Math.max(80, ph - pad * 2);
+      const pad = 8;
+      const availW = Math.max(40, pw - pad * 2);
+      const availH = Math.max(40, ph - pad * 2);
       const fitScale = Math.min(availW / iw, availH / ih);
       const x = (pw - iw * fitScale) / 2;
       const y = (ph - ih * fitScale) / 2;
@@ -56,32 +56,34 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     []
   );
 
-  // Measure left pane container so synchronized fit & 1:1 centering stay exact
+  // Measure left pane container whenever an image is mounted or window resizes
+  const hasItem = Boolean(item);
   useLayoutEffect(() => {
     const el = leftPaneRef.current;
     if (!el) return;
 
     const updateSize = () => {
-      const rect = el.getBoundingClientRect();
-      setPaneSize({ width: rect.width, height: rect.height });
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setPaneSize({ width: w, height: h });
+      }
     };
     updateSize();
 
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [hasItem]);
 
   // Re-fit when switching selected image or resizing while in fit mode
   useEffect(() => {
     if (!item) return;
     if (zoomMode === 'fit') {
-      const fit = computeFitTransform(
-        paneSize.width,
-        paneSize.height,
-        item.width,
-        item.height
-      );
+      const el = leftPaneRef.current;
+      const pw = el && el.clientWidth > 0 ? el.clientWidth : paneSize.width;
+      const ph = el && el.clientHeight > 0 ? el.clientHeight : paneSize.height;
+      const fit = computeFitTransform(pw, ph, item.width, item.height);
       setScale(fit.scale);
       setPan({ x: fit.x, y: fit.y });
     }
@@ -108,7 +110,10 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
   const handleFit = () => {
     setZoomMode('fit');
-    const fit = computeFitTransform(paneSize.width, paneSize.height, imgWidth, imgHeight);
+    const el = leftPaneRef.current;
+    const pw = el && el.clientWidth > 0 ? el.clientWidth : paneSize.width;
+    const ph = el && el.clientHeight > 0 ? el.clientHeight : paneSize.height;
+    const fit = computeFitTransform(pw, ph, imgWidth, imgHeight);
     setScale(fit.scale);
     setPan({ x: fit.x, y: fit.y });
   };

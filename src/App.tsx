@@ -13,8 +13,13 @@ import {
   scanFileList,
 } from './lib/fileScanner';
 import {
+  abortBatchConversions,
+  BatchCancelledError,
+  cancelThumbnailsForIds,
   convertImageInWorker,
+  enqueueThumbnailInWorker,
   inspectImageInWorker,
+  setBatchConversionPriority,
 } from './lib/workerPool';
 import {
   DEFAULT_SETTINGS,
@@ -127,8 +132,10 @@ export default function App() {
   // Revoke object URLs on unmount
   useEffect(() => {
     return () => {
+      cancelThumbnailsForIds();
       for (const item of itemsRef.current) {
         URL.revokeObjectURL(item.sourceUrl);
+        if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
       }
     };
@@ -217,11 +224,26 @@ export default function App() {
       }
 
       if (newItems.length > 0) {
-        setItems((prev) => {
-          const merged = [...prev, ...newItems];
-          return merged;
-        });
+        setItems((prev) => [...prev, ...newItems]);
         setSelectedId((prev) => prev ?? newItems[0].id);
+
+        // Immediately schedule background thumbnail generation (lowest priority, yields to conversions)
+        for (const newItem of newItems) {
+          enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
+            const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
+            if (!stillExists) {
+              URL.revokeObjectURL(thumbUrl);
+              return;
+            }
+            setItems((prev) =>
+              prev.map((it) => {
+                if (it.id !== newItem.id) return it;
+                if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+                return { ...it, thumbnailUrl: thumbUrl };
+              })
+            );
+          });
+        }
       }
 
       setOperation(IDLE_OPERATION);
@@ -267,10 +289,12 @@ export default function App() {
   };
 
   const handleRemoveOne = (id: string) => {
+    cancelThumbnailsForIds(new Set([id]));
     setItems((prev) => {
       const target = prev.find((it) => it.id === id);
       if (target) {
         URL.revokeObjectURL(target.sourceUrl);
+        if (target.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
         if (target.convertedUrl) URL.revokeObjectURL(target.convertedUrl);
       }
       const next = prev.filter((it) => it.id !== id);
@@ -282,8 +306,10 @@ export default function App() {
   };
 
   const handleClearQueue = () => {
+    cancelThumbnailsForIds();
     for (const item of items) {
       URL.revokeObjectURL(item.sourceUrl);
+      if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
     }
     setItems([]);
@@ -338,6 +364,26 @@ export default function App() {
           })
         );
       } catch (err) {
+        if (
+          err instanceof BatchCancelledError ||
+          (channel === 'batch' && cancelBatchRef.current)
+        ) {
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: it.convertedUrl
+                      ? it.statusMessage
+                        ? 'warning'
+                        : 'converted'
+                      : 'idle',
+                  }
+                : it
+            )
+          );
+          return;
+        }
         if (abortIfStaleSig && sig !== latestSigRef.current) {
           return;
         }
@@ -458,13 +504,27 @@ export default function App() {
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    setBatchConversionPriority(true);
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      setBatchConversionPriority(false);
+    }
 
-    // Revert unstarted 'queued' items back to 'idle' if user cancelled
+    // Revert any unstarted or interrupted items back cleanly if user cancelled
     if (cancelBatchRef.current) {
       setItems((prev) =>
         prev.map((it) =>
-          it.status === 'queued' ? { ...it, status: 'idle' } : it
+          it.status === 'queued' || it.status === 'converting'
+            ? {
+                ...it,
+                status: it.convertedUrl
+                  ? it.statusMessage
+                    ? 'warning'
+                    : 'converted'
+                  : 'idle',
+              }
+            : it
         )
       );
     }
@@ -474,6 +534,8 @@ export default function App() {
 
   const handleCancelOperation = () => {
     cancelBatchRef.current = true;
+    abortBatchConversions();
+    setOperation(IDLE_OPERATION);
   };
 
   const handleDownloadOne = (item: ImageQueueItem) => {
@@ -649,11 +711,17 @@ export default function App() {
           items={items}
           selectedId={selectedId}
           isBusy={operation.active}
+          isConvertingBatch={operation.active && operation.kind === 'converting'}
+          thumbnailSize={settings.thumbnailSize}
           storageSummary={storageSummary}
           onSelect={(id) => setSelectedId(id)}
+          onThumbnailSizeChange={(thumbnailSize) =>
+            setSettings((prev) => ({ ...prev, thumbnailSize }))
+          }
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}
+          onCancelBatch={handleCancelOperation}
           onDownloadAllConverted={handleDownloadAllConverted}
           onAddFilesClick={() => fileInputRef.current?.click()}
           onAddFolderClick={() => folderInputRef.current?.click()}

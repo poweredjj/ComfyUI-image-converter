@@ -1,6 +1,7 @@
 import { extractComfyMetadata } from '../lib/comfyMetadata';
 import {
   convertComfyImageCore,
+  generateThumbnailCore,
   measureSampleBytesPerPixelCore,
 } from '../lib/encodeCore';
 import type {
@@ -26,6 +27,12 @@ export type WorkerRequest =
       id: number;
       type: 'inspect';
       file: File;
+    }
+  | {
+      id: number;
+      type: 'thumbnail';
+      file: File;
+      maxDim?: number;
     };
 
 export type WorkerResponse =
@@ -58,6 +65,15 @@ export type WorkerResponse =
         metadata: ComfyMetadata;
         width: number;
         height: number;
+      };
+    }
+  | {
+      id: number;
+      type: 'thumbnail';
+      ok: true;
+      payload: {
+        buffer: ArrayBuffer;
+        mimeType: string;
       };
     }
   | {
@@ -121,6 +137,18 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         payload: { format, metadata, width, height },
       };
       (self as unknown as Worker).postMessage(response);
+      return;
+    }
+
+    if (msg.type === 'thumbnail') {
+      const payload = await generateThumbnailCore(msg.file, msg.maxDim ?? 224);
+      const response: WorkerResponse = {
+        id: msg.id,
+        type: 'thumbnail',
+        ok: true,
+        payload,
+      };
+      (self as unknown as Worker).postMessage(response, [payload.buffer]);
     }
   } catch (err) {
     const response: WorkerResponse = {

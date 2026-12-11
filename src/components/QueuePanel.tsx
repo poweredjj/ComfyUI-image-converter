@@ -5,50 +5,87 @@ import {
   Check,
   Download,
   FolderOpen,
+  Image as ImageIcon,
   Loader2,
   Play,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
-import type { ImageQueueItem, StorageSummary } from '../types/converter';
+import type {
+  ImageQueueItem,
+  StorageSummary,
+  ThumbnailSize,
+} from '../types/converter';
 
 interface QueuePanelProps {
   items: ImageQueueItem[];
   selectedId: string | null;
   isBusy: boolean;
+  isConvertingBatch: boolean;
+  thumbnailSize: ThumbnailSize;
   storageSummary: StorageSummary;
   onSelect: (id: string) => void;
+  onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
+  onCancelBatch: () => void;
   onDownloadAllConverted: () => void;
   onAddFilesClick: () => void;
   onAddFolderClick: () => void;
 }
 
+const THUMB_CONFIG: Record<
+  ThumbnailSize,
+  { rowHeightClass: string; listWrapClass: string; rowBorderClass: string }
+> = {
+  s: {
+    rowHeightClass: 'h-[54px]',
+    listWrapClass: 'divide-y divide-[#1D222B]',
+    rowBorderClass: '',
+  },
+  m: {
+    rowHeightClass: 'h-[78px]',
+    listWrapClass: 'p-2 space-y-2',
+    rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
+  },
+  l: {
+    rowHeightClass: 'h-[112px]',
+    listWrapClass: 'p-2.5 space-y-3',
+    rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
+  },
+};
+
 export const QueuePanel: React.FC<QueuePanelProps> = ({
   items,
   selectedId,
   isBusy,
+  isConvertingBatch,
+  thumbnailSize,
   storageSummary,
   onSelect,
+  onThumbnailSizeChange,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
+  onCancelBatch,
   onDownloadAllConverted,
   onAddFilesClick,
   onAddFolderClick,
 }) => {
   const convertedItemsCount = items.filter(
-    (it) => (it.status === 'converted' || it.status === 'warning') && it.convertedBlob
+    (it) =>
+      (it.status === 'converted' || it.status === 'warning') && it.convertedBlob
   ).length;
 
   const actualSaved = storageSummary.actualNetDeltaBytes >= 0;
   const estSaved = storageSummary.estimatedNetDeltaBytes >= 0;
+  const sizeCfg = THUMB_CONFIG[thumbnailSize];
 
   return (
-    <aside className="w-[370px] xl:w-[400px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
+    <aside className="w-[380px] xl:w-[420px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
       {/* Dropzone Header */}
       <div className="p-3 border-b border-[#262C36] shrink-0">
         <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-3">
@@ -85,8 +122,35 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
         </div>
       </div>
 
+      {/* Top List Toolbar: Thumbnail Size S / M / L */}
+      <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#11151B] flex items-center justify-between gap-2 shrink-0">
+        <span className="text-[11px] font-medium text-[#8E97A4] font-mono">
+          {items.length} {items.length === 1 ? 'item' : 'items'}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] text-[#6B7482]">Thumbnails</span>
+          <div className="flex items-center bg-[#0B0D11] border border-[#242A33] rounded p-0.5">
+            {(['s', 'm', 'l'] as ThumbnailSize[]).map((sz) => (
+              <button
+                key={sz}
+                type="button"
+                onClick={() => onThumbnailSizeChange(sz)}
+                className={`px-2 py-0.5 text-[11px] font-mono font-semibold uppercase rounded transition-colors cursor-pointer ${
+                  thumbnailSize === sz
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title={`Thumbnail size ${sz.toUpperCase()}`}
+              >
+                {sz.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
       {/* Table Header */}
-      <div className="grid grid-cols-[1fr_76px_72px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
+      <div className="grid grid-cols-[1fr_72px_70px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
         <span>Name</span>
         <span className="text-center">Converted</span>
         <span className="text-right">Download</span>
@@ -100,12 +164,12 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
             <p className="text-sm font-medium text-[#E6EAF0] mb-1">
               Queue is empty
             </p>
-            <p className="text-xs text-[#8E97A4] max-w-[240px] leading-relaxed">
-              Drag and drop ComfyUI renders or entire output folders here. Full workflow and prompt metadata will be preserved.
+            <p className="text-xs text-[#8E97A4] max-w-[250px] leading-relaxed">
+              Drag and drop ComfyUI renders or entire output folders anywhere on the window. Full workflow and prompt metadata will be preserved.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-[#1D222B]">
+          <div className={sizeCfg.listWrapClass}>
             {items.map((item) => {
               const isSelected = item.id === selectedId;
               const isDone =
@@ -127,25 +191,29 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 <div
                   key={item.id}
                   onClick={() => onSelect(item.id)}
-                  className={`group grid grid-cols-[1fr_76px_72px] items-center px-3.5 py-2 min-h-[44px] cursor-pointer transition-colors ${
+                  className={`group grid grid-cols-[1fr_72px_70px] items-stretch pr-3 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
-                      ? 'bg-[#1B2432]'
-                      : 'hover:bg-[#171B22]'
+                      ? 'bg-[#1B2432] border-[#4A9EFF]/50'
+                      : 'bg-[#141820] hover:bg-[#181D26]'
                   }`}
                 >
-                  {/* Thumbnail + Name Column */}
-                  <div className="min-w-0 pr-2 flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-md overflow-hidden shrink-0 bg-[#0B0D11] border border-[#242A33]">
-                      <img
-                        src={item.sourceUrl}
-                        alt={item.name}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
+                  {/* Full-Height Thumbnail + Name Column */}
+                  <div className="min-w-0 pr-2 flex items-stretch gap-3">
+                    <div className="h-full aspect-square shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center">
+                      {item.thumbnailUrl ? (
+                        <img
+                          src={item.thumbnailUrl}
+                          alt={item.name}
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <ImageIcon className="w-4 h-4 text-[#2B3342]" />
+                      )}
                     </div>
-                    <div className="min-w-0 flex-1">
+
+                    <div className="min-w-0 flex-1 flex flex-col justify-center py-1">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
                           className={`text-xs font-medium truncate ${
@@ -181,9 +249,9 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                           </>
                         ) : null}
                       </div>
-                      {hasFolder && (
+                      {hasFolder && thumbnailSize !== 's' && (
                         <div
-                          className="text-[10px] text-[#6B7482] truncate"
+                          className="text-[10px] text-[#6B7482] truncate mt-0.5"
                           title={folderPrefix}
                         >
                           {folderPrefix}
@@ -273,7 +341,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
 
       {/* Disk Space Counter & Calibrated Forecast (Estimate) */}
       <div className="border-t border-[#262C36] bg-[#101318] px-3.5 py-2.5 shrink-0 space-y-2">
-        {/* Actual Converted Counter */}
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="text-[#8E97A4]">
             {storageSummary.convertedCount > 0
@@ -300,7 +367,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
           )}
         </div>
 
-        {/* Forecasted Value (Explicitly Labeled Estimate) */}
         <div className="flex items-center justify-between gap-2 text-[11px] pt-1.5 border-t border-[#1C212A]">
           <span className="text-[#8E97A4] truncate">
             {items.length > 0
@@ -332,15 +398,26 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
 
       {/* Bottom Sticky Actions */}
       <div className="p-3 border-t border-[#262C36] bg-[#13161C] flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          disabled={items.length === 0 || isBusy}
-          onClick={onConvertAll}
-          className="flex-1 py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
-        >
-          <Play className="w-3.5 h-3.5 fill-current" />
-          Convert All
-        </button>
+        {isConvertingBatch ? (
+          <button
+            type="button"
+            onClick={onCancelBatch}
+            className="flex-1 py-2 px-3 rounded-md bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/50 text-[#FCA5A5] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Square className="w-3.5 h-3.5 fill-current" />
+            Stop Conversion
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={items.length === 0 || isBusy}
+            onClick={onConvertAll}
+            className="flex-1 py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            Convert All
+          </button>
+        )}
         <button
           type="button"
           disabled={convertedItemsCount === 0 || isBusy}

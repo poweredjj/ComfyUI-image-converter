@@ -1,5 +1,6 @@
 export type TargetFormat = 'avif' | 'jpeg' | 'png';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
+export type ThumbnailSize = 's' | 'm' | 'l';
 
 export interface ComfyMetadata {
   workflowJson?: string;
@@ -40,6 +41,7 @@ export interface CompressionSettings {
   png: PngSettings;
   resizeScale: 1 | 0.75 | 0.5;
   concurrency: 1 | 2 | 4;
+  thumbnailSize: ThumbnailSize;
 }
 
 export type ConversionStatus =
@@ -56,6 +58,7 @@ export interface ImageQueueItem {
   relativePath: string;
   sourceFile: File;
   sourceUrl: string;
+  thumbnailUrl?: string;
   sourceFormat: SourceFormat;
   sourceSize: number;
   width: number;

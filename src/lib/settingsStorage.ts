@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   },
   resizeScale: 1,
   concurrency: 2,
+  thumbnailSize: 'm',
 };
 
 export function loadSettings(): CompressionSettings {
@@ -56,6 +57,12 @@ export function loadSettings(): CompressionSettings {
         parsed.concurrency === 1 || parsed.concurrency === 2 || parsed.concurrency === 4
           ? parsed.concurrency
           : DEFAULT_SETTINGS.concurrency,
+      thumbnailSize:
+        parsed.thumbnailSize === 's' ||
+        parsed.thumbnailSize === 'm' ||
+        parsed.thumbnailSize === 'l'
+          ? parsed.thumbnailSize
+          : DEFAULT_SETTINGS.thumbnailSize,
     };
   } catch {
     return DEFAULT_SETTINGS;
