@@ -39,20 +39,40 @@ interface QueuePanelProps {
 
 const THUMB_CONFIG: Record<
   ThumbnailSize,
-  { rowHeightClass: string; listWrapClass: string; rowBorderClass: string }
+  {
+    rowHeightClass: string;
+    thumbSizeClass: string;
+    iconSizeClass: string;
+    titleClass: string;
+    metaClass: string;
+    listWrapClass: string;
+    rowBorderClass: string;
+  }
 > = {
   s: {
-    rowHeightClass: 'h-[54px]',
-    listWrapClass: 'divide-y divide-[#1D222B]',
-    rowBorderClass: '',
+    rowHeightClass: 'h-[52px]',
+    thumbSizeClass: 'w-[52px] h-[52px]',
+    iconSizeClass: 'w-4 h-4',
+    titleClass: 'text-xs',
+    metaClass: 'text-[11px]',
+    listWrapClass: 'flex flex-col gap-px bg-[#1D222B]',
+    rowBorderClass: 'overflow-hidden',
   },
   m: {
-    rowHeightClass: 'h-[78px]',
+    rowHeightClass: 'h-[76px]',
+    thumbSizeClass: 'w-[76px] h-[76px]',
+    iconSizeClass: 'w-5 h-5',
+    titleClass: 'text-[13px]',
+    metaClass: 'text-[11px]',
     listWrapClass: 'p-2 space-y-2',
     rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
   },
   l: {
-    rowHeightClass: 'h-[112px]',
+    rowHeightClass: 'h-[108px]',
+    thumbSizeClass: 'w-[108px] h-[108px]',
+    iconSizeClass: 'w-6 h-6',
+    titleClass: 'text-[13px]',
+    metaClass: 'text-xs',
     listWrapClass: 'p-2.5 space-y-3',
     rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
   },
@@ -85,7 +105,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   const sizeCfg = THUMB_CONFIG[thumbnailSize];
 
   return (
-    <aside className="w-[380px] xl:w-[420px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
+    <aside className="w-[400px] xl:w-[430px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
       {/* Dropzone Header */}
       <div className="p-3 border-b border-[#262C36] shrink-0">
         <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-3">
@@ -150,7 +170,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       </div>
 
       {/* Table Header */}
-      <div className="grid grid-cols-[1fr_72px_70px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
+      <div className="grid grid-cols-[1fr_64px_64px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
         <span>Name</span>
         <span className="text-center">Converted</span>
         <span className="text-right">Download</span>
@@ -191,32 +211,34 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 <div
                   key={item.id}
                   onClick={() => onSelect(item.id)}
-                  className={`group grid grid-cols-[1fr_72px_70px] items-stretch pr-3 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
+                  className={`group grid grid-cols-[1fr_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
                       ? 'bg-[#1B2432] border-[#4A9EFF]/50'
                       : 'bg-[#141820] hover:bg-[#181D26]'
                   }`}
                 >
                   {/* Full-Height Thumbnail + Name Column */}
-                  <div className="min-w-0 pr-2 flex items-stretch gap-3">
-                    <div className="h-full aspect-square shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center">
+                  <div className="min-w-0 h-full min-h-0 pr-2 flex items-center gap-3">
+                    <div
+                      className={`${sizeCfg.thumbSizeClass} shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center`}
+                    >
                       {item.thumbnailUrl ? (
                         <img
                           src={item.thumbnailUrl}
                           alt={item.name}
                           decoding="async"
                           referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-cover block"
                         />
                       ) : (
-                        <ImageIcon className="w-4 h-4 text-[#2B3342]" />
+                        <ImageIcon className={`${sizeCfg.iconSizeClass} text-[#2B3342]`} />
                       )}
                     </div>
 
                     <div className="min-w-0 flex-1 flex flex-col justify-center py-1">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className={`text-xs font-medium truncate ${
+                          className={`${sizeCfg.titleClass} font-medium truncate leading-tight ${
                             isSelected ? 'text-white' : 'text-[#E6EAF0]'
                           }`}
                           title={item.relativePath}
@@ -224,7 +246,9 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                           {item.name}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-[#8E97A4] font-mono truncate">
+                      <div
+                        className={`flex items-center gap-1.5 ${sizeCfg.metaClass} text-[#8E97A4] font-mono truncate mt-0.5`}
+                      >
                         <span>{formatBytes(item.sourceSize)}</span>
                         <span aria-hidden="true">·</span>
                         <span>
@@ -251,7 +275,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                       </div>
                       {hasFolder && thumbnailSize !== 's' && (
                         <div
-                          className="text-[10px] text-[#6B7482] truncate mt-0.5"
+                          className="text-[11px] text-[#6B7482] truncate mt-0.5"
                           title={folderPrefix}
                         >
                           {folderPrefix}
