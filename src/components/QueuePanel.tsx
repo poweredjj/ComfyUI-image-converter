@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -19,7 +19,6 @@ interface QueuePanelProps {
   isBusy: boolean;
   storageSummary: StorageSummary;
   onSelect: (id: string) => void;
-  onDropDataTransfer: (dt: DataTransfer) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
@@ -34,7 +33,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isBusy,
   storageSummary,
   onSelect,
-  onDropDataTransfer,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
@@ -42,31 +40,6 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onAddFilesClick,
   onAddFolderClick,
 }) => {
-  const [isDraggingOver, setIsDraggingOver] = useState(false);
-
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!isDraggingOver) setIsDraggingOver(true);
-  };
-
-  const handleDragLeave = (e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.currentTarget === e.target) {
-      setIsDraggingOver(false);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDraggingOver(false);
-    if (e.dataTransfer) {
-      onDropDataTransfer(e.dataTransfer);
-    }
-  };
-
   const convertedItemsCount = items.filter(
     (it) => (it.status === 'converted' || it.status === 'warning') && it.convertedBlob
   ).length;
@@ -75,29 +48,16 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   const estSaved = storageSummary.estimatedNetDeltaBytes >= 0;
 
   return (
-    <aside
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
-      className={`w-[370px] xl:w-[400px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative transition-colors ${
-        isDraggingOver ? 'ring-2 ring-inset ring-[#4A9EFF] bg-[#161D28]' : ''
-      }`}
-    >
+    <aside className="w-[370px] xl:w-[400px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
       {/* Dropzone Header */}
       <div className="p-3 border-b border-[#262C36] shrink-0">
-        <div
-          className={`rounded-lg border border-dashed px-3.5 py-3 transition-colors ${
-            isDraggingOver
-              ? 'border-[#4A9EFF] bg-[#4A9EFF]/10'
-              : 'border-[#2E3542] bg-[#0F1217]'
-          }`}
-        >
+        <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <Upload className="w-4 h-4 text-[#4A9EFF] shrink-0" />
               <div className="min-w-0">
                 <p className="text-xs font-medium text-[#E6EAF0] truncate">
-                  Drop images or nested folders
+                  Drop images or folders anywhere
                 </p>
                 <p className="text-[11px] text-[#8E97A4] truncate">
                   PNG, JPEG, WebP, AVIF · Multi-level scan

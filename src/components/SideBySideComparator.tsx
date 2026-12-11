@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   FileCode2,
   Grid,
+  Loader2,
   Maximize2,
   Play,
   ZoomIn,
@@ -415,14 +416,34 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 }}
                 className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
               />
+              {item.status === 'converting' && (
+                <div className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#13161C]/90 border border-[#2A303C] text-xs text-[#E6EAF0] flex items-center gap-1.5 pointer-events-none">
+                  <Loader2 className="w-3.5 h-3.5 text-[#4A9EFF] animate-spin" />
+                  Updating preview...
+                </div>
+              )}
+            </div>
+          ) : item.status === 'converting' || item.status === 'queued' ? (
+            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+              <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
+              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                Generating preview...
+              </p>
+              <p className="text-xs text-[#8E97A4] max-w-[260px]">
+                Encoding compressed image and verifying ComfyUI workflow metadata.
+              </p>
             </div>
           ) : (
             <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
               <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                No converted preview yet
+                {item.status === 'error'
+                  ? 'Preview generation failed'
+                  : 'Preparing preview'}
               </p>
               <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                Convert this image to inspect compressed output pixel-for-pixel against the original at 1:1 zoom.
+                {item.status === 'error' && item.statusMessage
+                  ? item.statusMessage
+                  : 'Convert this image to inspect compressed output pixel-for-pixel against the original at 1:1 zoom.'}
               </p>
               <button
                 type="button"
@@ -431,7 +452,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                Convert Preview
+                {item.status === 'error' ? 'Retry Preview' : 'Convert Preview'}
               </button>
             </div>
           )}

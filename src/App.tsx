@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
+import { Upload } from 'lucide-react';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -58,6 +59,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
+  const [isGlobalDragging, setIsGlobalDragging] = useState(false);
 
   // Calibrated internal sample estimate state
   const [estimatedBpp, setEstimatedBpp] = useState<number>(0.18);
@@ -66,8 +68,11 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const cancelBatchRef = useRef<boolean>(false);
+  const dragDepthRef = useRef<number>(0);
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
+  const latestSigRef = useRef<string>(getSettingsSignature(settings));
+  latestSigRef.current = getSettingsSignature(settings);
 
   // Enable webkitdirectory attribute on folder input element
   useEffect(() => {
@@ -128,16 +133,22 @@ export default function App() {
     };
   }, []);
 
-  // Prevent browser from navigating if user drops outside queue panel
+  // Prevent default browser file-open navigation everywhere & clean up drag state on dragend
   useEffect(() => {
     const prevent = (e: DragEvent) => {
       e.preventDefault();
     };
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setIsGlobalDragging(false);
+    };
     window.addEventListener('dragover', prevent);
     window.addEventListener('drop', prevent);
+    window.addEventListener('dragend', resetDrag);
     return () => {
       window.removeEventListener('dragover', prevent);
       window.removeEventListener('drop', prevent);
+      window.removeEventListener('dragend', resetDrag);
     };
   }, []);
 
@@ -285,71 +296,110 @@ export default function App() {
     setSelectedId(null);
   };
 
-  const convertItemWithSettings = async (
-    item: ImageQueueItem,
-    activeSettings: CompressionSettings,
-    sig: string
-  ) => {
-    setItems((prev) =>
-      prev.map((it) =>
-        it.id === item.id ? { ...it, status: 'converting', statusMessage: undefined } : it
-      )
-    );
-
-    try {
-      const result = await convertComfyImage(
-        item.sourceFile,
-        item.metadata,
-        activeSettings
-      );
-      const nextUrl = URL.createObjectURL(result.blob);
-
-      setItems((prev) =>
-        prev.map((it) => {
-          if (it.id !== item.id) return it;
-          if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
-          return {
-            ...it,
-            status: result.warningMessage ? 'warning' : 'converted',
-            statusMessage: result.warningMessage,
-            convertedBlob: result.blob,
-            convertedUrl: nextUrl,
-            convertedFormat: result.format,
-            convertedSize: result.blob.size,
-            convertedWidth: result.width,
-            convertedHeight: result.height,
-            metadataVerified: result.metadataVerified,
-            settingsSignature: sig,
-          };
-        })
-      );
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Failed to encode image';
+  const convertItemWithSettings = useCallback(
+    async (
+      item: ImageQueueItem,
+      activeSettings: CompressionSettings,
+      sig: string,
+      abortIfStaleSig = false
+    ) => {
       setItems((prev) =>
         prev.map((it) =>
           it.id === item.id
-            ? { ...it, status: 'error', statusMessage: msg }
+            ? { ...it, status: 'converting', statusMessage: undefined }
             : it
         )
       );
-    }
-  };
+
+      try {
+        const result = await convertComfyImage(
+          item.sourceFile,
+          item.metadata,
+          activeSettings
+        );
+        if (abortIfStaleSig && sig !== latestSigRef.current) {
+          return;
+        }
+        const nextUrl = URL.createObjectURL(result.blob);
+
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.id !== item.id) return it;
+            if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+            return {
+              ...it,
+              status: result.warningMessage ? 'warning' : 'converted',
+              statusMessage: result.warningMessage,
+              convertedBlob: result.blob,
+              convertedUrl: nextUrl,
+              convertedFormat: result.format,
+              convertedSize: result.blob.size,
+              convertedWidth: result.width,
+              convertedHeight: result.height,
+              metadataVerified: result.metadataVerified,
+              settingsSignature: sig,
+            };
+          })
+        );
+      } catch (err) {
+        if (abortIfStaleSig && sig !== latestSigRef.current) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Failed to encode image';
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === item.id
+              ? {
+                  ...it,
+                  status: 'error',
+                  statusMessage: msg,
+                  settingsSignature: sig,
+                }
+              : it
+          )
+        );
+      }
+    },
+    []
+  );
 
   const handleConvertSingle = async (item: ImageQueueItem) => {
     if (operation.active) return;
     const sig = getSettingsSignature(settings);
-    setOperation({
-      active: true,
-      kind: 'converting',
-      label: `Converting to ${settings.format.toUpperCase()}`,
-      completed: 0,
-      total: 1,
-      currentFileName: item.name,
-    });
     await convertItemWithSettings(item, settings, sig);
-    setOperation(IDLE_OPERATION);
   };
+
+  // Automatically generate/update preview whenever selected image or settings change
+  const currentSettingsSig = getSettingsSignature(settings);
+  useEffect(() => {
+    if (operation.active || !selectedId) return;
+    const target = itemsRef.current.find((it) => it.id === selectedId);
+    if (!target) return;
+    if (target.status === 'converting' || target.status === 'queued') return;
+    if (
+      target.settingsSignature === currentSettingsSig &&
+      (target.convertedUrl || target.status === 'error')
+    ) {
+      return;
+    }
+
+    // Immediate on first preview for newly selected image; short debounce when tweaking sliders
+    const delay = target.convertedUrl ? 220 : 40;
+    const timer = window.setTimeout(() => {
+      const latest = itemsRef.current.find((it) => it.id === selectedId);
+      if (!latest || latest.status === 'converting') return;
+      if (
+        latest.settingsSignature === currentSettingsSig &&
+        (latest.convertedUrl || latest.status === 'error')
+      ) {
+        return;
+      }
+      void convertItemWithSettings(latest, settings, currentSettingsSig, true);
+    }, delay);
+
+    return () => window.clearTimeout(timer);
+  }, [selectedId, currentSettingsSig, operation.active, items.length, convertItemWithSettings, settings]);
 
   const handleConvertAll = async () => {
     if (operation.active || items.length === 0) return;
@@ -516,8 +566,55 @@ export default function App() {
     [items, settings, estimatedBpp, isEstimating]
   );
 
+  const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
+    if (!dt?.types) return false;
+    return Array.from(dt.types).includes('Files');
+  };
+
+  const handleRootDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsGlobalDragging(true);
+  };
+
+  const handleRootDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleRootDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.relatedTarget === null) {
+      dragDepthRef.current = 0;
+      setIsGlobalDragging(false);
+      return;
+    }
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsGlobalDragging(false);
+    }
+  };
+
+  const handleRootDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsGlobalDragging(false);
+    if (e.dataTransfer && e.dataTransfer.items?.length > 0) {
+      void handleDropDataTransfer(e.dataTransfer);
+    }
+  };
+
   return (
-    <div className="h-screen w-screen overflow-hidden bg-[#0C0E12] text-[#E6EAF0] flex flex-col">
+    <div
+      onDragEnter={handleRootDragEnter}
+      onDragOver={handleRootDragOver}
+      onDragLeave={handleRootDragLeave}
+      onDrop={handleRootDrop}
+      className="h-screen w-screen overflow-hidden bg-[#0C0E12] text-[#E6EAF0] flex flex-col relative"
+    >
       {/* Hidden native file & folder pickers */}
       <input
         ref={fileInputRef}
@@ -554,7 +651,6 @@ export default function App() {
           isBusy={operation.active}
           storageSummary={storageSummary}
           onSelect={(id) => setSelectedId(id)}
-          onDropDataTransfer={handleDropDataTransfer}
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}
@@ -577,6 +673,23 @@ export default function App() {
           onReset={() => setSettings(DEFAULT_SETTINGS)}
         />
       </div>
+
+      {/* Global Drag & Drop Overlay */}
+      {isGlobalDragging && (
+        <div className="fixed inset-0 z-40 bg-[#0C0E12]/80 backdrop-blur-[2px] p-6 flex items-center justify-center pointer-events-none">
+          <div className="w-full h-full rounded-xl border-2 border-dashed border-[#4A9EFF] bg-[#131822]/70 flex flex-col items-center justify-center text-center px-6">
+            <div className="w-12 h-12 rounded-xl bg-[#4A9EFF]/15 border border-[#4A9EFF]/40 flex items-center justify-center mb-4">
+              <Upload className="w-6 h-6 text-[#4A9EFF]" />
+            </div>
+            <p className="font-display text-lg font-semibold text-[#E6EAF0] mb-1">
+              Drop images or folders anywhere
+            </p>
+            <p className="text-sm text-[#8E97A4]">
+              Supports PNG, JPEG, WebP, and AVIF with multi-level folder scanning
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Metadata Inspector Modal */}
       {metadataModalOpen && (
