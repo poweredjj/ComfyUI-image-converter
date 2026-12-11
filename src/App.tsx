@@ -414,6 +414,7 @@ export default function App() {
     setItems((prev) =>
       prev.map((it) => {
         if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+        if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
         return {
           ...it,
           status: 'idle',
@@ -426,6 +427,15 @@ export default function App() {
           convertedHeight: undefined,
           metadataVerified: false,
           settingsSignature: undefined,
+          isPreviewing: false,
+          previewUrl: undefined,
+          previewFormat: undefined,
+          previewSize: undefined,
+          previewWidth: undefined,
+          previewHeight: undefined,
+          previewVerified: undefined,
+          previewSettingsSignature: undefined,
+          previewError: undefined,
         };
       })
     );
@@ -459,7 +469,13 @@ export default function App() {
       setItems((prev) =>
         prev.map((it) =>
           it.id === item.id
-            ? { ...it, status: 'converting', statusMessage: undefined }
+            ? {
+                ...it,
+                status: 'converting',
+                statusMessage: undefined,
+                isPreviewing: channel === 'preview',
+                previewError: undefined,
+              }
             : it
         )
       );
@@ -472,6 +488,21 @@ export default function App() {
           channel
         );
         if (abortIfStaleSig && sig !== latestSigRef.current) {
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    isPreviewing: false,
+                    status: it.convertedUrl
+                      ? it.statusMessage
+                        ? 'warning'
+                        : 'converted'
+                      : 'idle',
+                  }
+                : it
+            )
+          );
           return;
         }
         const nextUrl = URL.createObjectURL(result.blob);
@@ -480,6 +511,7 @@ export default function App() {
           prev.map((it) => {
             if (it.id !== item.id) return it;
             if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+            if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
             return {
               ...it,
               status: result.warningMessage ? 'warning' : 'converted',
@@ -492,6 +524,15 @@ export default function App() {
               convertedHeight: result.height,
               metadataVerified: result.metadataVerified,
               settingsSignature: sig,
+              isPreviewing: false,
+              previewUrl: undefined,
+              previewFormat: undefined,
+              previewSize: undefined,
+              previewWidth: undefined,
+              previewHeight: undefined,
+              previewVerified: undefined,
+              previewSettingsSignature: undefined,
+              previewError: undefined,
             };
           })
         );
@@ -505,6 +546,7 @@ export default function App() {
               it.id === item.id
                 ? {
                     ...it,
+                    isPreviewing: false,
                     status: it.convertedUrl
                       ? it.statusMessage
                         ? 'warning'
@@ -517,6 +559,21 @@ export default function App() {
           return;
         }
         if (abortIfStaleSig && sig !== latestSigRef.current) {
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    isPreviewing: false,
+                    status: it.convertedUrl
+                      ? it.statusMessage
+                        ? 'warning'
+                        : 'converted'
+                      : 'idle',
+                  }
+                : it
+            )
+          );
           return;
         }
         const msg =
@@ -526,76 +583,11 @@ export default function App() {
             it.id === item.id
               ? {
                   ...it,
+                  isPreviewing: false,
                   status: 'error',
                   statusMessage: msg,
-                  settingsSignature: sig,
-                }
-              : it
-          )
-        );
-      }
-    },
-    []
-  );
-
-  const generatePreviewInBackground = useCallback(
-    async (
-      item: ImageQueueItem,
-      activeSettings: CompressionSettings,
-      sig: string
-    ) => {
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === item.id
-            ? { ...it, isPreviewing: true, previewError: undefined }
-            : it
-        )
-      );
-
-      try {
-        const result = await convertImageInWorker(
-          item.sourceFile,
-          item.metadata,
-          activeSettings,
-          'preview'
-        );
-        if (sig !== latestSigRef.current) {
-          return;
-        }
-        const nextUrl = URL.createObjectURL(result.blob);
-
-        setItems((prev) =>
-          prev.map((it) => {
-            if (it.id !== item.id) return it;
-            if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
-            return {
-              ...it,
-              isPreviewing: false,
-              previewUrl: nextUrl,
-              previewFormat: result.format,
-              previewSize: result.blob.size,
-              previewWidth: result.width,
-              previewHeight: result.height,
-              previewVerified: result.metadataVerified,
-              previewSettingsSignature: sig,
-              previewError: undefined,
-            };
-          })
-        );
-      } catch (err) {
-        if (sig !== latestSigRef.current) {
-          return;
-        }
-        const msg =
-          err instanceof Error ? err.message : 'Failed to generate preview';
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === item.id
-              ? {
-                  ...it,
-                  isPreviewing: false,
                   previewError: msg,
-                  previewSettingsSignature: sig,
+                  settingsSignature: sig,
                 }
               : it
           )
@@ -608,10 +600,10 @@ export default function App() {
   const handleConvertSingle = async (item: ImageQueueItem) => {
     if (operation.active) return;
     const sig = getSettingsSignature(settings);
-    await generatePreviewInBackground(item, settings, sig);
+    await convertItemWithSettings(item, settings, sig, 'preview', true);
   };
 
-  // Automatically generate/update preview in background worker whenever selected image or settings change
+  // Automatically compress selected image in background worker whenever selected image or settings change
   const currentSettingsSig = getSettingsSignature(settings);
   useEffect(() => {
     if (operation.active || !selectedId) return;
@@ -620,27 +612,25 @@ export default function App() {
     if (target.isPreviewing || target.status === 'converting' || target.status === 'queued') {
       return;
     }
-    // Skip preview generation if already converted or previewed under the exact active settings
+    // Skip if already converted (or failed) under the exact active settings
     if (
       (target.convertedUrl && target.settingsSignature === currentSettingsSig) ||
-      (target.previewSettingsSignature === currentSettingsSig &&
-        (target.previewUrl || target.previewError))
+      (target.status === 'error' && target.settingsSignature === currentSettingsSig)
     ) {
       return;
     }
 
-    const delay = target.previewUrl || target.convertedUrl ? 220 : 40;
+    const delay = target.convertedUrl ? 220 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsRef.current.find((it) => it.id === selectedId);
       if (!latest || latest.isPreviewing || latest.status === 'converting') return;
       if (
         (latest.convertedUrl && latest.settingsSignature === currentSettingsSig) ||
-        (latest.previewSettingsSignature === currentSettingsSig &&
-          (latest.previewUrl || latest.previewError))
+        (latest.status === 'error' && latest.settingsSignature === currentSettingsSig)
       ) {
         return;
       }
-      void generatePreviewInBackground(latest, settings, currentSettingsSig);
+      void convertItemWithSettings(latest, settings, currentSettingsSig, 'preview', true);
     }, delay);
 
     return () => window.clearTimeout(timer);
@@ -649,7 +639,7 @@ export default function App() {
     currentSettingsSig,
     operation.active,
     items.length,
-    generatePreviewInBackground,
+    convertItemWithSettings,
     settings,
   ]);
 

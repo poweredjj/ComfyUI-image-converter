@@ -236,157 +236,185 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
   return (
     <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0">
-      {/* Comparator Toolbar */}
-      <div className="min-h-12 py-1.5 shrink-0 border-b border-[#262C36] bg-[#101318] px-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-        {/* Left: File & Size Comparison */}
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-xs font-medium text-[#E6EAF0] truncate max-w-[220px]">
-            {item.name}
-          </span>
-          <span className="text-xs font-mono text-[#8E97A4] shrink-0">
-            {item.width}×{item.height}
-          </span>
-          {sizeDiffBytes !== null && sizeDiffPct !== null && displaySize !== undefined && (
-            <span
-              className={`text-xs font-mono shrink-0 ${
-                sizeDiffBytes >= 0 ? 'text-[#22C55E]' : 'text-[#F59E0B]'
-              }`}
-            >
-              {formatBytes(item.sourceSize)} → {formatBytes(displaySize)} (
-              {sizeDiffBytes >= 0 ? '-' : '+'}
-              {Math.abs(sizeDiffPct).toFixed(1)}%)
+      {/* Fixed-Height Comparator Header (Reserved Message Bar + Controls Bar) */}
+      <div className="shrink-0 bg-[#101318] border-b border-[#262C36]">
+        {/* Row 1: Fixed-height File Info & Reserved Status/Message Slot */}
+        <div className="h-9 px-4 border-b border-[#1B2029] flex items-center justify-between gap-3 overflow-hidden">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="text-xs font-medium text-[#E6EAF0] truncate">
+              {item.name}
             </span>
-          )}
+            <span className="text-xs font-mono text-[#8E97A4] shrink-0">
+              {item.width}×{item.height}
+            </span>
+          </div>
+
+          <div className="shrink-0 flex items-center justify-end gap-2 min-w-[210px] text-xs font-mono whitespace-nowrap">
+            {item.previewError || item.status === 'error' ? (
+              <span
+                className="text-[#EF4444] truncate max-w-[280px]"
+                title={item.previewError || item.statusMessage}
+              >
+                {item.previewError || item.statusMessage || 'Preview error'}
+              </span>
+            ) : sizeDiffBytes !== null &&
+              sizeDiffPct !== null &&
+              displaySize !== undefined ? (
+              <span
+                className={`inline-flex items-center gap-1.5 ${
+                  sizeDiffBytes >= 0 ? 'text-[#22C55E]' : 'text-[#F59E0B]'
+                }`}
+              >
+                {isUpdatingPreview && (
+                  <Loader2 className="w-3 h-3 text-[#4A9EFF] animate-spin shrink-0" />
+                )}
+                <span>
+                  {formatBytes(item.sourceSize)} → {formatBytes(displaySize)} (
+                  {sizeDiffBytes >= 0 ? '-' : '+'}
+                  {Math.abs(sizeDiffPct).toFixed(1)}%)
+                </span>
+              </span>
+            ) : isUpdatingPreview ? (
+              <span className="inline-flex items-center gap-1.5 text-[#93C5FD]">
+                <Loader2 className="w-3 h-3 text-[#4A9EFF] animate-spin shrink-0" />
+                <span>Generating preview...</span>
+              </span>
+            ) : (
+              <span className="text-[#6B7482]">Ready for preview</span>
+            )}
+          </div>
         </div>
 
-        {/* Right: Synchronized Zoom & Inspection Controls */}
-        <div className="flex items-center gap-1.5 flex-wrap">
+        {/* Row 2: Fixed-height Non-Wrapping Comparator Controls */}
+        <div className="h-10 px-4 flex items-center justify-between gap-2 overflow-hidden">
           <button
             type="button"
             onClick={onOpenMetadata}
-            className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#232934] border border-[#2A303C] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer mr-1"
+            className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#232934] border border-[#2A303C] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             title="Inspect extracted ComfyUI workflow & prompt metadata"
           >
             <FileCode2 className="w-3.5 h-3.5 text-[#4A9EFF]" />
             Metadata
           </button>
 
-          <button
-            type="button"
-            onClick={() => setCheckerboard((v) => !v)}
-            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
-              checkerboard
-                ? 'bg-[#4A9EFF]/15 border-[#4A9EFF]/50 text-[#4A9EFF]'
-                : 'bg-[#1A1E26] border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0]'
-            }`}
-            title="Toggle transparency checkerboard"
-          >
-            <Grid className="w-3.5 h-3.5" />
-          </button>
-
-          <div
-            className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5"
-            role="group"
-            aria-label="Split layout direction"
-          >
+          <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
             <button
               type="button"
-              onClick={() => onSplitDirectionChange('vertical')}
-              className={`p-1 rounded transition-colors cursor-pointer ${
-                splitDirection === 'vertical'
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              onClick={() => setCheckerboard((v) => !v)}
+              className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+                checkerboard
+                  ? 'bg-[#4A9EFF]/15 border-[#4A9EFF]/50 text-[#4A9EFF]'
+                  : 'bg-[#1A1E26] border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0]'
               }`}
-              title="Vertical split (side-by-side)"
-              aria-label="Vertical split"
+              title="Toggle transparency checkerboard"
             >
-              <Columns2 className="w-3.5 h-3.5" />
+              <Grid className="w-3.5 h-3.5" />
             </button>
+
+            <div
+              className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5"
+              role="group"
+              aria-label="Split layout direction"
+            >
+              <button
+                type="button"
+                onClick={() => onSplitDirectionChange('vertical')}
+                className={`p-1 rounded transition-colors cursor-pointer ${
+                  splitDirection === 'vertical'
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title="Vertical split (side-by-side)"
+                aria-label="Vertical split"
+              >
+                <Columns2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSplitDirectionChange('horizontal')}
+                className={`p-1 rounded transition-colors cursor-pointer ${
+                  splitDirection === 'horizontal'
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title="Horizontal split (top & bottom)"
+                aria-label="Horizontal split"
+              >
+                <Rows2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5">
+              <button
+                type="button"
+                onClick={handleFit}
+                className={`px-2 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  zoomMode === 'fit'
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <Maximize2 className="w-3 h-3" />
+                  Fit
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={handleOneToOne}
+                className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  zoomMode === 'custom' && Math.abs(scale - 1) < 0.01
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title="1:1 native pixel zoom (100%)"
+              >
+                1:1
+              </button>
+              <button
+                type="button"
+                onClick={() => applyZoomAtCenter(2)}
+                className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  zoomMode === 'custom' && Math.abs(scale - 2) < 0.01
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+              >
+                200%
+              </button>
+              <button
+                type="button"
+                onClick={() => applyZoomAtCenter(4)}
+                className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  zoomMode === 'custom' && Math.abs(scale - 4) < 0.01
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+              >
+                400%
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => onSplitDirectionChange('horizontal')}
-              className={`p-1 rounded transition-colors cursor-pointer ${
-                splitDirection === 'horizontal'
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-              }`}
-              title="Horizontal split (top & bottom)"
-              aria-label="Horizontal split"
+              onClick={() => applyZoomAtCenter(scale / 1.25)}
+              className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+              title="Zoom out"
             >
-              <Rows2 className="w-3.5 h-3.5" />
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <span className="w-11 text-center text-xs font-mono text-[#E6EAF0]">
+              {zoomPercent}%
+            </span>
+            <button
+              type="button"
+              onClick={() => applyZoomAtCenter(scale * 1.25)}
+              className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+              title="Zoom in"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
-
-          <div className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5">
-            <button
-              type="button"
-              onClick={handleFit}
-              className={`px-2 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                zoomMode === 'fit'
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-              }`}
-            >
-              <span className="inline-flex items-center gap-1">
-                <Maximize2 className="w-3 h-3" />
-                Fit
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={handleOneToOne}
-              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                zoomMode === 'custom' && Math.abs(scale - 1) < 0.01
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-              }`}
-              title="1:1 native pixel zoom (100%)"
-            >
-              1:1
-            </button>
-            <button
-              type="button"
-              onClick={() => applyZoomAtCenter(2)}
-              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                zoomMode === 'custom' && Math.abs(scale - 2) < 0.01
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-              }`}
-            >
-              200%
-            </button>
-            <button
-              type="button"
-              onClick={() => applyZoomAtCenter(4)}
-              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                zoomMode === 'custom' && Math.abs(scale - 4) < 0.01
-                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-              }`}
-            >
-              400%
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => applyZoomAtCenter(scale / 1.25)}
-            className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
-            title="Zoom out"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <span className="w-12 text-center text-xs font-mono text-[#E6EAF0]">
-            {zoomPercent}%
-          </span>
-          <button
-            type="button"
-            onClick={() => applyZoomAtCenter(scale * 1.25)}
-            className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
-            title="Zoom in"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
         </div>
       </div>
 
@@ -400,11 +428,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       >
         {/* Left Pane: Original */}
         <div className="relative flex flex-col min-h-0 overflow-hidden">
-          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">
-            <span className="font-medium text-[#E6EAF0]">
+          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
+            <span className="font-medium text-[#E6EAF0] truncate">
               Original · {item.sourceFormat.toUpperCase()}
             </span>
-            <span className="font-mono text-[#8E97A4]">
+            <span className="font-mono text-[#8E97A4] shrink-0">
               {formatBytes(item.sourceSize)}
             </span>
           </div>
@@ -438,20 +466,20 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
         {/* Right Pane: Converted / Preview */}
         <div className="relative flex flex-col min-h-0 overflow-hidden">
-          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">
-            <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5">
-              <span>
+          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
+            <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
+              <span className="shrink-0">
                 {item.convertedUrl ? 'Converted' : 'Preview'}
                 {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
               </span>
               {displayVerified && hasConverted && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E]">
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
                   <CheckCircle2 className="w-3 h-3" />
                   Workflow Verified
                 </span>
               )}
             </span>
-            <span className="font-mono text-[#8E97A4]">
+            <span className="font-mono text-[#8E97A4] shrink-0">
               {displaySize !== undefined
                 ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
                 : 'Not generated'}
