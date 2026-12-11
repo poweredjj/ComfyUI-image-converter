@@ -81,6 +81,7 @@ export default function App() {
   const cancelBatchRef = useRef<boolean>(false);
   const scanAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef<number>(0);
+  const pendingDownloadIdsRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
@@ -399,6 +400,7 @@ export default function App() {
 
   const handleRemoveOne = (id: string) => {
     cancelThumbnailsForIds(new Set([id]));
+    pendingDownloadIdsRef.current.delete(id);
     setItems((prev) => {
       const target = prev.find((it) => it.id === id);
       if (target) {
@@ -417,6 +419,7 @@ export default function App() {
 
   const handleClearQueue = () => {
     cancelThumbnailsForIds();
+    pendingDownloadIdsRef.current.clear();
     for (const item of items) {
       URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -428,6 +431,7 @@ export default function App() {
   };
 
   const discardAllConverted = useCallback(() => {
+    pendingDownloadIdsRef.current.clear();
     setItems((prev) =>
       prev.map((it) => {
         if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
@@ -553,7 +557,14 @@ export default function App() {
             };
           })
         );
+
+        if (pendingDownloadIdsRef.current.has(item.id)) {
+          pendingDownloadIdsRef.current.delete(item.id);
+          const outName = replaceExtension(item.name, result.format);
+          triggerBlobDownload(result.blob, outName);
+        }
       } catch (err) {
+        pendingDownloadIdsRef.current.delete(item.id);
         if (
           err instanceof BatchCancelledError ||
           (channel === 'batch' && cancelBatchRef.current)
@@ -808,9 +819,23 @@ export default function App() {
   };
 
   const handleDownloadOne = (item: ImageQueueItem) => {
-    if (!item.convertedBlob || !item.convertedFormat) return;
-    const outName = replaceExtension(item.name, item.convertedFormat);
-    triggerBlobDownload(item.convertedBlob, outName);
+    const isReady =
+      (item.status === 'converted' || item.status === 'warning') &&
+      item.convertedBlob &&
+      item.convertedFormat;
+    if (isReady && item.convertedBlob && item.convertedFormat) {
+      const outName = replaceExtension(item.name, item.convertedFormat);
+      triggerBlobDownload(item.convertedBlob, outName);
+      return;
+    }
+
+    pendingDownloadIdsRef.current.add(item.id);
+    if (item.status === 'converting' || item.status === 'queued') {
+      return;
+    }
+
+    const sig = getSettingsSignature(settings);
+    void convertItemWithSettings(item, settings, sig, 'preview', false);
   };
 
   const handleDownloadAllConverted = async () => {

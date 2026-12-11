@@ -327,20 +327,30 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                   <div className="flex items-center justify-end gap-1">
                     <button
                       type="button"
-                      disabled={!isDone || !item.convertedBlob}
+                      disabled={item.status === 'converting'}
                       onClick={(e) => {
                         e.stopPropagation();
                         onDownloadOne(item);
                       }}
-                      className="p-1.5 rounded-md text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#252B36] border border-[#2A303C] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
+                      className={`p-1.5 rounded-md border transition-colors cursor-pointer disabled:cursor-wait ${
+                        isDone && item.convertedBlob
+                          ? 'text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#252B36] border-[#2A303C]'
+                          : 'text-[#6B7482] bg-[#141820]/60 border-[#262C36]/70 opacity-45 hover:opacity-100 hover:text-[#E6EAF0] hover:bg-[#1E242E] hover:border-[#2A303C]'
+                      }`}
                       title={
-                        isDone
-                          ? `Download converted ${item.convertedFormat?.toUpperCase()}`
-                          : 'Convert first to download'
+                        item.status === 'converting'
+                          ? 'Converting...'
+                          : isDone && item.convertedBlob
+                            ? `Download converted ${item.convertedFormat?.toUpperCase()}`
+                            : 'Convert and download'
                       }
                       aria-label={`Download ${item.name}`}
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      {item.status === 'converting' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4A9EFF]" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
                     </button>
                     <button
                       type="button"
