@@ -1,0 +1,146 @@
+import React from 'react';
+import { FolderPlus, ImagePlus, Trash2, X } from 'lucide-react';
+import type { OperationState } from '../types/converter';
+
+interface TopBarProps {
+  operation: OperationState;
+  totalItems: number;
+  convertedCount: number;
+  onAddFilesClick: () => void;
+  onAddFolderClick: () => void;
+  onClearQueue: () => void;
+  onCancelOperation: () => void;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({
+  operation,
+  totalItems,
+  convertedCount,
+  onAddFilesClick,
+  onAddFolderClick,
+  onClearQueue,
+  onCancelOperation,
+}) => {
+  const pct =
+    operation.total > 0
+      ? Math.min(100, Math.round((operation.completed / operation.total) * 100))
+      : 0;
+
+  return (
+    <header className="h-14 shrink-0 border-b border-[#262C36] bg-[#13161C] px-5 flex items-center justify-between gap-8">
+      {/* Zone 1: Brand Title */}
+      <div className="flex items-center gap-3 shrink-0">
+        <span className="font-display text-base font-semibold tracking-tight text-[#E6EAF0] whitespace-nowrap">
+          ComfyUI Image Converter
+        </span>
+      </div>
+
+      {/* Zone 2: Live Operation Name & Progress Bar */}
+      <div className="flex-1 max-w-xl min-w-0 flex items-center justify-center">
+        {operation.active ? (
+          <div className="w-full flex items-center gap-3">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
+                <span className="text-[#E6EAF0] font-medium truncate">
+                  {operation.label}
+                  {operation.currentFileName ? (
+                    <span className="text-[#8E97A4] font-normal">
+                      {' '}
+                      · {operation.currentFileName}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="font-mono text-[#4A9EFF] shrink-0">
+                  {operation.total > 0
+                    ? `${operation.completed}/${operation.total} · ${pct}%`
+                    : `${operation.completed} found`}
+                </span>
+              </div>
+              <div className="h-1.5 w-full bg-[#1F242D] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#4A9EFF] transition-[width] duration-150 ease-out"
+                  style={{
+                    width: operation.total > 0 ? `${pct}%` : '40%',
+                  }}
+                />
+              </div>
+            </div>
+            {operation.kind === 'converting' && (
+              <button
+                type="button"
+                onClick={onCancelOperation}
+                className="px-2.5 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1E232C] hover:bg-[#2A313D] border border-[#2F3744] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 cursor-pointer"
+                title="Cancel active batch"
+              >
+                <X className="w-3.5 h-3.5" />
+                Cancel
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="w-full flex items-center gap-3">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
+                <span className="text-[#8E97A4] truncate">
+                  {totalItems === 0
+                    ? 'Idle · Drop ComfyUI images or folders to begin'
+                    : `Ready · ${totalItems} ${totalItems === 1 ? 'image' : 'images'} queued · ${convertedCount} converted`}
+                </span>
+                <span className="font-mono text-[#8E97A4] shrink-0">
+                  {totalItems > 0
+                    ? `${Math.round((convertedCount / totalItems) * 100)}%`
+                    : '0%'}
+                </span>
+              </div>
+              <div className="h-1.5 w-full bg-[#1C2129] rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-[#22C55E] transition-[width] duration-200 ease-out"
+                  style={{
+                    width:
+                      totalItems > 0
+                        ? `${Math.round((convertedCount / totalItems) * 100)}%`
+                        : '0%',
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Zone 3: Quick Actions */}
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onAddFilesClick}
+          disabled={operation.active}
+          className="px-3 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#222833] border border-[#2A303C] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+        >
+          <ImagePlus className="w-3.5 h-3.5 text-[#4A9EFF]" />
+          Add Files
+        </button>
+        <button
+          type="button"
+          onClick={onAddFolderClick}
+          disabled={operation.active}
+          className="px-3 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#222833] border border-[#2A303C] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+        >
+          <FolderPlus className="w-3.5 h-3.5 text-[#4A9EFF]" />
+          Add Folder
+        </button>
+        {totalItems > 0 && (
+          <button
+            type="button"
+            onClick={onClearQueue}
+            disabled={operation.active}
+            className="px-2.5 py-1.5 text-xs font-medium text-[#8E97A4] hover:text-[#EF4444] bg-[#1A1E26] hover:bg-[#222833] border border-[#2A303C] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+            title="Clear queue"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Clear
+          </button>
+        )}
+      </div>
+    </header>
+  );
+};

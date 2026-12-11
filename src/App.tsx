@@ -1,0 +1,590 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import JSZip from 'jszip';
+import { MetadataModal } from './components/MetadataModal';
+import { QueuePanel } from './components/QueuePanel';
+import { SettingsPanel } from './components/SettingsPanel';
+import { SideBySideComparator } from './components/SideBySideComparator';
+import { TopBar } from './components/TopBar';
+import { extractComfyMetadata } from './lib/comfyMetadata';
+import {
+  type DiscoveredFile,
+  readImageDimensions,
+  replaceExtension,
+  scanDataTransfer,
+  scanFileList,
+} from './lib/fileScanner';
+import { convertComfyImage } from './lib/imageEncoder';
+import {
+  DEFAULT_SETTINGS,
+  getSettingsSignature,
+  loadSettings,
+  saveSettings,
+} from './lib/settingsStorage';
+import {
+  computeStorageSummary,
+  measureSampleBytesPerPixel,
+} from './lib/storageEstimator';
+import type {
+  CompressionSettings,
+  ImageQueueItem,
+  OperationState,
+} from './types/converter';
+
+const IDLE_OPERATION: OperationState = {
+  active: false,
+  kind: 'idle',
+  label: 'Ready',
+  completed: 0,
+  total: 0,
+  currentFileName: '',
+};
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<CompressionSettings>(() =>
+    loadSettings()
+  );
+  const [items, setItems] = useState<ImageQueueItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
+  const [metadataModalOpen, setMetadataModalOpen] = useState(false);
+
+  // Calibrated internal sample estimate state
+  const [estimatedBpp, setEstimatedBpp] = useState<number>(0.18);
+  const [isEstimating, setIsEstimating] = useState<boolean>(true);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const cancelBatchRef = useRef<boolean>(false);
+  const itemsRef = useRef<ImageQueueItem[]>(items);
+  itemsRef.current = items;
+
+  // Enable webkitdirectory attribute on folder input element
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
+
+  // Persist compression settings to localStorage whenever changed
+  useEffect(() => {
+    saveSettings(settings);
+  }, [settings]);
+
+  // Recalibrate internal procedural sample estimate when compression settings change
+  useEffect(() => {
+    let cancelled = false;
+    setIsEstimating(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const bpp = await measureSampleBytesPerPixel(settings);
+        if (!cancelled) {
+          setEstimatedBpp(bpp);
+          setIsEstimating(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setIsEstimating(false);
+        }
+      }
+    }, 160);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    settings.format,
+    settings.avif.quality,
+    settings.avif.speed,
+    settings.avif.subsample,
+    settings.avif.lossless,
+    settings.jpeg.quality,
+    settings.jpeg.progressive,
+    settings.jpeg.subsample,
+    settings.png.mode,
+    settings.png.maxColors,
+    settings.png.stripNonComfyChunks,
+  ]);
+
+  // Revoke object URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const item of itemsRef.current) {
+        URL.revokeObjectURL(item.sourceUrl);
+        if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
+      }
+    };
+  }, []);
+
+  // Prevent browser from navigating if user drops outside queue panel
+  useEffect(() => {
+    const prevent = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', prevent);
+    window.addEventListener('drop', prevent);
+    return () => {
+      window.removeEventListener('dragover', prevent);
+      window.removeEventListener('drop', prevent);
+    };
+  }, []);
+
+  const ingestDiscoveredFiles = useCallback(
+    async (discovered: DiscoveredFile[]) => {
+      if (discovered.length === 0) {
+        setOperation(IDLE_OPERATION);
+        return;
+      }
+
+      setOperation({
+        active: true,
+        kind: 'scanning',
+        label: 'Reading image metadata',
+        completed: 0,
+        total: discovered.length,
+        currentFileName: discovered[0].file.name,
+      });
+
+      const newItems: ImageQueueItem[] = [];
+      const chunkSize = 6;
+
+      for (let i = 0; i < discovered.length; i += chunkSize) {
+        const slice = discovered.slice(i, i + chunkSize);
+        const batchResults = await Promise.all(
+          slice.map(async ({ file, relativePath }) => {
+            try {
+              const buffer = new Uint8Array(await file.arrayBuffer());
+              const { format, metadata } = extractComfyMetadata(
+                buffer,
+                file.name
+              );
+              const dims = await readImageDimensions(file).catch(() => ({
+                width: 1024,
+                height: 1024,
+              }));
+              const sourceUrl = URL.createObjectURL(file);
+              const item: ImageQueueItem = {
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+                name: file.name,
+                relativePath: relativePath.replace(/^\/+/, ''),
+                sourceFile: file,
+                sourceUrl,
+                sourceFormat: format,
+                sourceSize: file.size,
+                width: dims.width,
+                height: dims.height,
+                metadata,
+                status: 'idle',
+                metadataVerified: false,
+              };
+              return item;
+            } catch {
+              return null;
+            }
+          })
+        );
+
+        for (const res of batchResults) {
+          if (res) newItems.push(res);
+        }
+
+        const doneCount = Math.min(discovered.length, i + slice.length);
+        setOperation({
+          active: true,
+          kind: 'scanning',
+          label: 'Reading image metadata',
+          completed: doneCount,
+          total: discovered.length,
+          currentFileName: slice[slice.length - 1]?.file.name || '',
+        });
+      }
+
+      if (newItems.length > 0) {
+        setItems((prev) => {
+          const merged = [...prev, ...newItems];
+          return merged;
+        });
+        setSelectedId((prev) => prev ?? newItems[0].id);
+      }
+
+      setOperation(IDLE_OPERATION);
+    },
+    []
+  );
+
+  const handleDropDataTransfer = useCallback(
+    async (dt: DataTransfer) => {
+      if (operation.active) return;
+      setOperation({
+        active: true,
+        kind: 'scanning',
+        label: 'Scanning dropped files & folders',
+        completed: 0,
+        total: 0,
+        currentFileName: '',
+      });
+      const discovered = await scanDataTransfer(dt, (count, currentName) => {
+        setOperation({
+          active: true,
+          kind: 'scanning',
+          label: 'Scanning dropped files & folders',
+          completed: count,
+          total: 0,
+          currentFileName: currentName,
+        });
+      });
+      await ingestDiscoveredFiles(discovered);
+    },
+    [ingestDiscoveredFiles, operation.active]
+  );
+
+  const handleFileInputChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      const discovered = scanFileList(files);
+      await ingestDiscoveredFiles(discovered);
+    }
+    e.target.value = '';
+  };
+
+  const handleRemoveOne = (id: string) => {
+    setItems((prev) => {
+      const target = prev.find((it) => it.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.sourceUrl);
+        if (target.convertedUrl) URL.revokeObjectURL(target.convertedUrl);
+      }
+      const next = prev.filter((it) => it.id !== id);
+      if (selectedId === id) {
+        setSelectedId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleClearQueue = () => {
+    for (const item of items) {
+      URL.revokeObjectURL(item.sourceUrl);
+      if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
+    }
+    setItems([]);
+    setSelectedId(null);
+  };
+
+  const convertItemWithSettings = async (
+    item: ImageQueueItem,
+    activeSettings: CompressionSettings,
+    sig: string
+  ) => {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === item.id ? { ...it, status: 'converting', statusMessage: undefined } : it
+      )
+    );
+
+    try {
+      const result = await convertComfyImage(
+        item.sourceFile,
+        item.metadata,
+        activeSettings
+      );
+      const nextUrl = URL.createObjectURL(result.blob);
+
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.id !== item.id) return it;
+          if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+          return {
+            ...it,
+            status: result.warningMessage ? 'warning' : 'converted',
+            statusMessage: result.warningMessage,
+            convertedBlob: result.blob,
+            convertedUrl: nextUrl,
+            convertedFormat: result.format,
+            convertedSize: result.blob.size,
+            convertedWidth: result.width,
+            convertedHeight: result.height,
+            metadataVerified: result.metadataVerified,
+            settingsSignature: sig,
+          };
+        })
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to encode image';
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === item.id
+            ? { ...it, status: 'error', statusMessage: msg }
+            : it
+        )
+      );
+    }
+  };
+
+  const handleConvertSingle = async (item: ImageQueueItem) => {
+    if (operation.active) return;
+    const sig = getSettingsSignature(settings);
+    setOperation({
+      active: true,
+      kind: 'converting',
+      label: `Converting to ${settings.format.toUpperCase()}`,
+      completed: 0,
+      total: 1,
+      currentFileName: item.name,
+    });
+    await convertItemWithSettings(item, settings, sig);
+    setOperation(IDLE_OPERATION);
+  };
+
+  const handleConvertAll = async () => {
+    if (operation.active || items.length === 0) return;
+
+    const sig = getSettingsSignature(settings);
+    // Prioritize unconverted/stale items; if all are already converted under current settings, reconvert all
+    const staleOrPending = items.filter(
+      (it) =>
+        (it.status !== 'converted' && it.status !== 'warning') ||
+        it.settingsSignature !== sig
+    );
+    const targets = staleOrPending.length > 0 ? staleOrPending : items;
+    const targetIds = new Set(targets.map((t) => t.id));
+
+    cancelBatchRef.current = false;
+
+    setItems((prev) =>
+      prev.map((it) =>
+        targetIds.has(it.id) ? { ...it, status: 'queued', statusMessage: undefined } : it
+      )
+    );
+
+    let completed = 0;
+    const total = targets.length;
+    setOperation({
+      active: true,
+      kind: 'converting',
+      label: `Converting batch to ${settings.format.toUpperCase()}`,
+      completed: 0,
+      total,
+      currentFileName: targets[0]?.name || '',
+    });
+
+    let cursor = 0;
+    const workerCount = Math.min(settings.concurrency, targets.length);
+
+    const runWorker = async () => {
+      while (cursor < targets.length && !cancelBatchRef.current) {
+        const index = cursor++;
+        const target = targets[index];
+        if (!target) break;
+
+        setOperation((prev) => ({
+          ...prev,
+          currentFileName: target.name,
+        }));
+
+        await convertItemWithSettings(target, settings, sig);
+        completed++;
+
+        setOperation((prev) => ({
+          ...prev,
+          completed,
+          currentFileName: target.name,
+        }));
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+    // Revert unstarted 'queued' items back to 'idle' if user cancelled
+    if (cancelBatchRef.current) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.status === 'queued' ? { ...it, status: 'idle' } : it
+        )
+      );
+    }
+
+    setOperation(IDLE_OPERATION);
+  };
+
+  const handleCancelOperation = () => {
+    cancelBatchRef.current = true;
+  };
+
+  const handleDownloadOne = (item: ImageQueueItem) => {
+    if (!item.convertedBlob || !item.convertedFormat) return;
+    const outName = replaceExtension(item.name, item.convertedFormat);
+    triggerBlobDownload(item.convertedBlob, outName);
+  };
+
+  const handleDownloadAllConverted = async () => {
+    const ready = items.filter(
+      (it) =>
+        (it.status === 'converted' || it.status === 'warning') &&
+        it.convertedBlob &&
+        it.convertedFormat
+    );
+    if (ready.length === 0 || operation.active) return;
+
+    setOperation({
+      active: true,
+      kind: 'zipping',
+      label: 'Building ZIP archive',
+      completed: 0,
+      total: ready.length,
+      currentFileName: '',
+    });
+
+    try {
+      const zip = new JSZip();
+      const usedPaths = new Set<string>();
+
+      for (let i = 0; i < ready.length; i++) {
+        const item = ready[i];
+        let outPath = replaceExtension(
+          item.relativePath || item.name,
+          item.convertedFormat!
+        );
+
+        // Ensure unique ZIP path if duplicate filenames were dropped from separate locations
+        if (usedPaths.has(outPath)) {
+          const dot = outPath.lastIndexOf('.');
+          const stem = dot > 0 ? outPath.slice(0, dot) : outPath;
+          const ext = dot > 0 ? outPath.slice(dot) : '';
+          let counter = 2;
+          while (usedPaths.has(`${stem} (${counter})${ext}`)) {
+            counter++;
+          }
+          outPath = `${stem} (${counter})${ext}`;
+        }
+        usedPaths.add(outPath);
+
+        zip.file(outPath, item.convertedBlob!);
+        setOperation({
+          active: true,
+          kind: 'zipping',
+          label: 'Packaging ZIP archive',
+          completed: i + 1,
+          total: ready.length,
+          currentFileName: item.name,
+        });
+      }
+
+      const zipBlob = await zip.generateAsync(
+        { type: 'blob', compression: 'STORE' },
+        (meta) => {
+          setOperation({
+            active: true,
+            kind: 'zipping',
+            label: 'Finalizing ZIP archive',
+            completed: Math.round((meta.percent / 100) * ready.length),
+            total: ready.length,
+            currentFileName: meta.currentFile || '',
+          });
+        }
+      );
+
+      const stamp = new Date().toISOString().slice(0, 10);
+      triggerBlobDownload(zipBlob, `comfyui-converted-${stamp}.zip`);
+    } finally {
+      setOperation(IDLE_OPERATION);
+    }
+  };
+
+  const selectedItem = useMemo(
+    () => items.find((it) => it.id === selectedId) ?? null,
+    [items, selectedId]
+  );
+
+  const storageSummary = useMemo(
+    () => computeStorageSummary(items, settings, estimatedBpp, isEstimating),
+    [items, settings, estimatedBpp, isEstimating]
+  );
+
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-[#0C0E12] text-[#E6EAF0] flex flex-col">
+      {/* Hidden native file & folder pickers */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp,image/avif,.png,.jpg,.jpeg,.webp,.avif"
+        onChange={handleFileInputChange}
+        className="hidden"
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        onChange={handleFileInputChange}
+        className="hidden"
+      />
+
+      {/* Top Panel with Name & Progress Bar */}
+      <TopBar
+        operation={operation}
+        totalItems={items.length}
+        convertedCount={storageSummary.convertedCount}
+        onAddFilesClick={() => fileInputRef.current?.click()}
+        onAddFolderClick={() => folderInputRef.current?.click()}
+        onClearQueue={handleClearQueue}
+        onCancelOperation={handleCancelOperation}
+      />
+
+      {/* Main Three-Pane Studio Workbench */}
+      <div className="flex-1 min-h-0 flex">
+        <QueuePanel
+          items={items}
+          selectedId={selectedId}
+          isBusy={operation.active}
+          storageSummary={storageSummary}
+          onSelect={(id) => setSelectedId(id)}
+          onDropDataTransfer={handleDropDataTransfer}
+          onDownloadOne={handleDownloadOne}
+          onRemoveOne={handleRemoveOne}
+          onConvertAll={handleConvertAll}
+          onDownloadAllConverted={handleDownloadAllConverted}
+          onAddFilesClick={() => fileInputRef.current?.click()}
+          onAddFolderClick={() => folderInputRef.current?.click()}
+        />
+
+        <SideBySideComparator
+          item={selectedItem}
+          isBusy={operation.active}
+          onConvertSingle={handleConvertSingle}
+          onOpenMetadata={() => setMetadataModalOpen(true)}
+        />
+
+        <SettingsPanel
+          settings={settings}
+          storageSummary={storageSummary}
+          onChange={setSettings}
+          onReset={() => setSettings(DEFAULT_SETTINGS)}
+        />
+      </div>
+
+      {/* Metadata Inspector Modal */}
+      {metadataModalOpen && (
+        <MetadataModal
+          item={selectedItem}
+          onClose={() => setMetadataModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1471 @@
+import { inflate } from 'pako';
+import type { ComfyMetadata, SourceFormat } from '../types/converter';
+
+const textDecoderUtf8 = new TextDecoder('utf-8', { fatal: false });
+const textDecoderLatin1 = new TextDecoder('latin1');
+const textEncoderUtf8 = new TextEncoder();
+
+const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+// Precompute CRC32 table for PNG chunks
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array, initial = 0xffffffff): number {
+  let c = initial >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function readUint32BE(buf: Uint8Array, offset: number): number {
+  return (
+    ((buf[offset] << 24) |
+      (buf[offset + 1] << 16) |
+      (buf[offset + 2] << 8) |
+      buf[offset + 3]) >>>
+    0
+  );
+}
+
+function writeUint32BE(buf: Uint8Array, offset: number, val: number): void {
+  buf[offset] = (val >>> 24) & 0xff;
+  buf[offset + 1] = (val >>> 16) & 0xff;
+  buf[offset + 2] = (val >>> 8) & 0xff;
+  buf[offset + 3] = val & 0xff;
+}
+
+function readUint16BE(buf: Uint8Array, offset: number): number {
+  return ((buf[offset] << 8) | buf[offset + 1]) >>> 0;
+}
+
+function writeUint16BE(buf: Uint8Array, offset: number, val: number): void {
+  buf[offset] = (val >>> 8) & 0xff;
+  buf[offset + 1] = val & 0xff;
+}
+
+function readUintBE(buf: Uint8Array, offset: number, size: number): number {
+  let val = 0;
+  for (let i = 0; i < size; i++) {
+    val = val * 256 + buf[offset + i];
+  }
+  return val;
+}
+
+function writeUintBE(buf: Uint8Array, offset: number, size: number, val: number): void {
+  let v = Math.floor(val);
+  for (let i = size - 1; i >= 0; i--) {
+    buf[offset + i] = v & 0xff;
+    v = Math.floor(v / 256);
+  }
+}
+
+function readAscii(buf: Uint8Array, offset: number, length: number): string {
+  let s = '';
+  for (let i = 0; i < length; i++) {
+    s += String.fromCharCode(buf[offset + i]);
+  }
+  return s;
+}
+
+function writeAscii(buf: Uint8Array, offset: number, str: string): void {
+  for (let i = 0; i < str.length; i++) {
+    buf[offset + i] = str.charCodeAt(i) & 0xff;
+  }
+}
+
+function isPureAscii(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+export function detectSourceFormat(bytes: Uint8Array, filename?: string): SourceFormat {
+  if (bytes.length >= 8) {
+    let isPng = true;
+    for (let i = 0; i < 8; i++) {
+      if (bytes[i] !== PNG_SIGNATURE[i]) {
+        isPng = false;
+        break;
+      }
+    }
+    if (isPng) return 'png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'jpeg';
+  }
+  if (
+    bytes.length >= 12 &&
+    readAscii(bytes, 0, 4) === 'RIFF' &&
+    readAscii(bytes, 8, 4) === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  if (bytes.length >= 12 && readAscii(bytes, 4, 4) === 'ftyp') {
+    const brand = readAscii(bytes, 8, 4);
+    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') {
+      return 'avif';
+    }
+  }
+  const lower = (filename || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'jpeg';
+  if (lower.endsWith('.webp')) return 'webp';
+  if (lower.endsWith('.avif')) return 'avif';
+  return 'unknown';
+}
+
+function summarizeWorkflowStats(workflowJson?: string, promptJson?: string): {
+  nodeCount?: number;
+  detectedModel?: string;
+} {
+  let nodeCount: number | undefined;
+  let detectedModel: string | undefined;
+
+  if (workflowJson) {
+    try {
+      const wf = JSON.parse(workflowJson);
+      if (Array.isArray(wf?.nodes)) {
+        nodeCount = wf.nodes.length;
+        for (const node of wf.nodes) {
+          const type = String(node?.type || '');
+          if (
+            (type.includes('CheckpointLoader') ||
+              type.includes('UNETLoader') ||
+              type.includes('Loader')) &&
+            Array.isArray(node?.widgets_values) &&
+            typeof node.widgets_values[0] === 'string'
+          ) {
+            detectedModel = node.widgets_values[0];
+            break;
+          }
+        }
+      }
+    } catch {
+      // ignore invalid JSON during summary
+    }
+  }
+
+  if (promptJson) {
+    try {
+      const pr = JSON.parse(promptJson);
+      if (pr && typeof pr === 'object') {
+        const keys = Object.keys(pr);
+        if (nodeCount === undefined) {
+          nodeCount = keys.length;
+        }
+        if (!detectedModel) {
+          for (const key of keys) {
+            const node = pr[key];
+            const ckpt =
+              node?.inputs?.ckpt_name ||
+              node?.inputs?.unet_name ||
+              node?.inputs?.model_name;
+            if (typeof ckpt === 'string' && ckpt.length > 0) {
+              detectedModel = ckpt;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { nodeCount, detectedModel };
+}
+
+function finalizeMetadata(partial: {
+  workflowJson?: string;
+  promptJson?: string;
+  parameters?: string;
+  extraTextChunks: Record<string, string>;
+  rawContainer: string;
+}): ComfyMetadata {
+  const { nodeCount, detectedModel } = summarizeWorkflowStats(
+    partial.workflowJson,
+    partial.promptJson
+  );
+  let totalBytes = 0;
+  if (partial.workflowJson) totalBytes += textEncoderUtf8.encode(partial.workflowJson).length;
+  if (partial.promptJson) totalBytes += textEncoderUtf8.encode(partial.promptJson).length;
+  if (partial.parameters) totalBytes += textEncoderUtf8.encode(partial.parameters).length;
+  for (const [k, v] of Object.entries(partial.extraTextChunks)) {
+    totalBytes += textEncoderUtf8.encode(k).length + textEncoderUtf8.encode(v).length;
+  }
+
+  return {
+    workflowJson: partial.workflowJson,
+    promptJson: partial.promptJson,
+    parameters: partial.parameters,
+    extraTextChunks: partial.extraTextChunks,
+    hasWorkflow: Boolean(partial.workflowJson && partial.workflowJson.trim().length > 0),
+    hasPrompt: Boolean(partial.promptJson && partial.promptJson.trim().length > 0),
+    rawContainer: partial.rawContainer,
+    nodeCount,
+    detectedModel,
+    totalMetadataBytes: totalBytes,
+  };
+}
+
+function classifyTextPayload(
+  rawText: string,
+  target: {
+    workflowJson?: string;
+    promptJson?: string;
+    parameters?: string;
+  }
+): void {
+  const trimmed = rawText.replace(/\0+$/, '').trim();
+  if (!trimmed) return;
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('workflow:')) {
+    const body = trimmed.slice('workflow:'.length).trim();
+    if (body && !target.workflowJson) target.workflowJson = body;
+    return;
+  }
+  if (lower.startsWith('prompt:')) {
+    const body = trimmed.slice('prompt:'.length).trim();
+    if (body && !target.promptJson) target.promptJson = body;
+    return;
+  }
+  if (lower.startsWith('parameters:')) {
+    const body = trimmed.slice('parameters:'.length).trim();
+    if (body && !target.parameters) target.parameters = body;
+    return;
+  }
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.workflow && !target.workflowJson) {
+          target.workflowJson =
+            typeof parsed.workflow === 'string'
+              ? parsed.workflow
+              : JSON.stringify(parsed.workflow);
+        }
+        if (parsed.prompt && !target.promptJson) {
+          target.promptJson =
+            typeof parsed.prompt === 'string'
+              ? parsed.prompt
+              : JSON.stringify(parsed.prompt);
+        }
+        if (Array.isArray(parsed.nodes) && !target.workflowJson) {
+          target.workflowJson = trimmed;
+          return;
+        }
+        const firstVal = Object.values(parsed)[0] as Record<string, unknown> | undefined;
+        if (
+          firstVal &&
+          typeof firstVal === 'object' &&
+          'class_type' in firstVal &&
+          !target.promptJson
+        ) {
+          target.promptJson = trimmed;
+          return;
+        }
+      }
+    } catch {
+      // not JSON
+    }
+  }
+
+  if (
+    (trimmed.includes('Steps:') || trimmed.includes('Sampler:')) &&
+    !target.parameters
+  ) {
+    target.parameters = trimmed;
+  }
+}
+
+function decodeUtf16(bytes: Uint8Array, littleEndian: boolean): string {
+  const codeUnits: number[] = [];
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    const u = littleEndian
+      ? bytes[i] | (bytes[i + 1] << 8)
+      : (bytes[i] << 8) | bytes[i + 1];
+    if (u === 0) break;
+    codeUnits.push(u);
+  }
+  return String.fromCharCode(...codeUnits);
+}
+
+// Parse TIFF / EXIF binary block (with or without leading "Exif\0\0")
+export function parseExifBlock(rawBytes: Uint8Array): {
+  workflowJson?: string;
+  promptJson?: string;
+  parameters?: string;
+} {
+  const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
+  if (rawBytes.length < 8) return result;
+
+  let offset = 0;
+  // Check for "Exif\0\0"
+  if (
+    rawBytes.length >= 14 &&
+    rawBytes[0] === 0x45 &&
+    rawBytes[1] === 0x78 &&
+    rawBytes[2] === 0x69 &&
+    rawBytes[3] === 0x66 &&
+    rawBytes[4] === 0x00 &&
+    rawBytes[5] === 0x00
+  ) {
+    offset = 6;
+  }
+
+  const tiff = rawBytes.subarray(offset);
+  if (tiff.length < 8) return result;
+
+  const endianMarker = readAscii(tiff, 0, 2);
+  if (endianMarker !== 'II' && endianMarker !== 'MM') return result;
+  const le = endianMarker === 'II';
+
+  const u16 = (pos: number): number =>
+    pos + 2 > tiff.length
+      ? 0
+      : le
+        ? tiff[pos] | (tiff[pos + 1] << 8)
+        : (tiff[pos] << 8) | tiff[pos + 1];
+
+  const u32 = (pos: number): number =>
+    pos + 4 > tiff.length
+      ? 0
+      : le
+        ? (tiff[pos] |
+            (tiff[pos + 1] << 8) |
+            (tiff[pos + 2] << 16) |
+            (tiff[pos + 3] << 24)) >>>
+          0
+        : ((tiff[pos] << 24) |
+            (tiff[pos + 1] << 16) |
+            (tiff[pos + 2] << 8) |
+            tiff[pos + 3]) >>>
+          0;
+
+  if (u16(2) !== 42) return result;
+  const firstIfdOffset = u32(4);
+
+  const visited = new Set<number>();
+  const readIfd = (ifdOffset: number, depth: number) => {
+    if (depth > 4 || ifdOffset <= 0 || ifdOffset + 2 > tiff.length || visited.has(ifdOffset)) {
+      return;
+    }
+    visited.add(ifdOffset);
+
+    const entryCount = u16(ifdOffset);
+    for (let i = 0; i < entryCount; i++) {
+      const entryPos = ifdOffset + 2 + i * 12;
+      if (entryPos + 12 > tiff.length) break;
+
+      const tag = u16(entryPos);
+      const type = u16(entryPos + 2);
+      const count = u32(entryPos + 4);
+      const valueOrOffset = entryPos + 8;
+
+      const typeSizes: Record<number, number> = {
+        1: 1, // BYTE
+        2: 1, // ASCII
+        3: 2, // SHORT
+        4: 4, // LONG
+        5: 8, // RATIONAL
+        7: 1, // UNDEFINED
+      };
+      const elemSize = typeSizes[type] ?? 1;
+      const byteLength = count * elemSize;
+
+      // ExifIFD pointer (0x8769)
+      if (tag === 0x8769 && (type === 4 || type === 3)) {
+        const subOffset = type === 3 ? u16(valueOrOffset) : u32(valueOrOffset);
+        readIfd(subOffset, depth + 1);
+        continue;
+      }
+
+      // Relevant ComfyUI / A1111 tags: Make (0x010f), Model (0x0110), ImageDescription (0x010e), UserComment (0x9286)
+      if (
+        tag !== 0x010f &&
+        tag !== 0x0110 &&
+        tag !== 0x010e &&
+        tag !== 0x9286
+      ) {
+        continue;
+      }
+
+      if (byteLength === 0) continue;
+      const dataStart = byteLength <= 4 ? valueOrOffset : u32(valueOrOffset);
+      if (dataStart + byteLength > tiff.length) continue;
+
+      const slice = tiff.subarray(dataStart, dataStart + byteLength);
+      let decoded = '';
+
+      if (tag === 0x9286 && slice.length >= 8) {
+        const prefix = readAscii(slice, 0, 8);
+        const body = slice.subarray(8);
+        if (prefix.startsWith('UNICODE')) {
+          decoded = decodeUtf16(body, le);
+        } else if (prefix.startsWith('ASCII')) {
+          decoded = textDecoderUtf8.decode(body);
+        } else {
+          decoded = textDecoderUtf8.decode(slice);
+        }
+      } else {
+        decoded = textDecoderUtf8.decode(slice);
+      }
+
+      classifyTextPayload(decoded, result);
+    }
+
+    const nextIfdPos = ifdOffset + 2 + entryCount * 12;
+    if (nextIfdPos + 4 <= tiff.length) {
+      const nextIfd = u32(nextIfdPos);
+      if (nextIfd > 0) readIfd(nextIfd, depth + 1);
+    }
+  };
+
+  readIfd(firstIfdOffset, 0);
+  return result;
+}
+
+// Build Little-Endian TIFF block encoding ComfyUI metadata in Make (0x010f), Model (0x0110), ImageDescription (0x010e)
+export function buildComfyTiffBytes(metadata: ComfyMetadata): Uint8Array {
+  const entries: Array<{ tag: number; type: number; payload: Uint8Array }> = [];
+
+  if (metadata.parameters) {
+    const bytes = textEncoderUtf8.encode(metadata.parameters + '\0');
+    entries.push({ tag: 0x010e, type: 2, payload: bytes });
+  }
+  if (metadata.promptJson) {
+    const bytes = textEncoderUtf8.encode(`Prompt: ${metadata.promptJson}\0`);
+    entries.push({ tag: 0x010f, type: 2, payload: bytes });
+  }
+  if (metadata.workflowJson) {
+    const bytes = textEncoderUtf8.encode(`Workflow: ${metadata.workflowJson}\0`);
+    entries.push({ tag: 0x0110, type: 2, payload: bytes });
+  }
+
+  // Fallback: if neither workflow nor prompt nor parameters existed, store any extraTextChunks in ImageDescription
+  if (entries.length === 0 && Object.keys(metadata.extraTextChunks).length > 0) {
+    const bytes = textEncoderUtf8.encode(JSON.stringify(metadata.extraTextChunks) + '\0');
+    entries.push({ tag: 0x010e, type: 2, payload: bytes });
+  }
+
+  // Sort tags ascending per TIFF 6.0 spec
+  entries.sort((a, b) => a.tag - b.tag);
+
+  const ifdStart = 8;
+  const ifdSize = 2 + entries.length * 12 + 4;
+  let dataCursor = ifdStart + ifdSize;
+
+  let totalDataSize = 0;
+  for (const e of entries) {
+    if (e.payload.length > 4) {
+      totalDataSize += e.payload.length + (e.payload.length % 2); // word-align
+    }
+  }
+
+  const out = new Uint8Array(dataCursor + totalDataSize);
+  // Header: "II" + 42 + offset 8
+  out[0] = 0x49;
+  out[1] = 0x49;
+  out[2] = 42;
+  out[3] = 0;
+  out[4] = 8;
+  out[5] = 0;
+  out[6] = 0;
+  out[7] = 0;
+
+  // Entry count (LE uint16)
+  out[ifdStart] = entries.length & 0xff;
+  out[ifdStart + 1] = (entries.length >>> 8) & 0xff;
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const pos = ifdStart + 2 + i * 12;
+    const count = e.payload.length;
+
+    // Tag
+    out[pos] = e.tag & 0xff;
+    out[pos + 1] = (e.tag >>> 8) & 0xff;
+    // Type
+    out[pos + 2] = e.type & 0xff;
+    out[pos + 3] = (e.type >>> 8) & 0xff;
+    // Count
+    out[pos + 4] = count & 0xff;
+    out[pos + 5] = (count >>> 8) & 0xff;
+    out[pos + 6] = (count >>> 16) & 0xff;
+    out[pos + 7] = (count >>> 24) & 0xff;
+
+    if (count <= 4) {
+      out.set(e.payload, pos + 8);
+    } else {
+      out[pos + 8] = dataCursor & 0xff;
+      out[pos + 9] = (dataCursor >>> 8) & 0xff;
+      out[pos + 10] = (dataCursor >>> 16) & 0xff;
+      out[pos + 11] = (dataCursor >>> 24) & 0xff;
+      out.set(e.payload, dataCursor);
+      dataCursor += count + (count % 2);
+    }
+  }
+
+  // Next IFD offset = 0 (already zeroed)
+  return out;
+}
+
+// ------------------- PNG Extraction & Injection -------------------
+
+export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
+  let workflowJson: string | undefined;
+  let promptJson: string | undefined;
+  let parameters: string | undefined;
+  const extraTextChunks: Record<string, string> = {};
+
+  if (bytes.length < 8) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'PNG' });
+  }
+
+  let offset = 8;
+  while (offset + 12 <= bytes.length) {
+    const length = readUint32BE(bytes, offset);
+    const type = readAscii(bytes, offset + 4, 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > bytes.length) break;
+
+    const data = bytes.subarray(dataStart, dataEnd);
+
+    if (type === 'tEXt') {
+      const nul = data.indexOf(0);
+      if (nul !== -1) {
+        const key = textDecoderLatin1.decode(data.subarray(0, nul));
+        const valBytes = data.subarray(nul + 1);
+        const val = textDecoderUtf8.decode(valBytes);
+        if (key === 'workflow') workflowJson = val;
+        else if (key === 'prompt') promptJson = val;
+        else if (key === 'parameters') parameters = val;
+        else extraTextChunks[key] = val;
+      }
+    } else if (type === 'zTXt') {
+      const nul = data.indexOf(0);
+      if (nul !== -1 && nul + 2 <= data.length) {
+        const key = textDecoderLatin1.decode(data.subarray(0, nul));
+        const compressed = data.subarray(nul + 2);
+        try {
+          const val = textDecoderUtf8.decode(inflate(compressed));
+          if (key === 'workflow') workflowJson = val;
+          else if (key === 'prompt') promptJson = val;
+          else if (key === 'parameters') parameters = val;
+          else extraTextChunks[key] = val;
+        } catch {
+          // ignore malformed compressed chunk
+        }
+      }
+    } else if (type === 'iTXt') {
+      const nul1 = data.indexOf(0);
+      if (nul1 !== -1 && nul1 + 3 <= data.length) {
+        const key = textDecoderLatin1.decode(data.subarray(0, nul1));
+        const compFlag = data[nul1 + 1];
+        let pos = nul1 + 3; // skip compFlag + compMethod
+        const nulLang = data.indexOf(0, pos);
+        if (nulLang !== -1) {
+          pos = nulLang + 1;
+          const nulTrans = data.indexOf(0, pos);
+          if (nulTrans !== -1) {
+            const rawVal = data.subarray(nulTrans + 1);
+            try {
+              const valBytes = compFlag === 1 ? inflate(rawVal) : rawVal;
+              const val = textDecoderUtf8.decode(valBytes);
+              if (key === 'workflow') workflowJson = val;
+              else if (key === 'prompt') promptJson = val;
+              else if (key === 'parameters') parameters = val;
+              else extraTextChunks[key] = val;
+            } catch {
+              // ignore malformed iTXt
+            }
+          }
+        }
+      }
+    } else if (type === 'eXIf') {
+      const exif = parseExifBlock(data);
+      if (exif.workflowJson && !workflowJson) workflowJson = exif.workflowJson;
+      if (exif.promptJson && !promptJson) promptJson = exif.promptJson;
+      if (exif.parameters && !parameters) parameters = exif.parameters;
+    }
+
+    offset = dataEnd + 4;
+    if (type === 'IEND') break;
+  }
+
+  return finalizeMetadata({
+    workflowJson,
+    promptJson,
+    parameters,
+    extraTextChunks,
+    rawContainer: 'PNG tEXt/iTXt',
+  });
+}
+
+function buildPngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + data.length);
+  writeUint32BE(chunk, 0, data.length);
+  writeAscii(chunk, 4, type);
+  chunk.set(data, 8);
+  const crc = crc32(chunk.subarray(4, 8 + data.length));
+  writeUint32BE(chunk, 8 + data.length, crc);
+  return chunk;
+}
+
+function buildPngTextOrITextChunk(keyword: string, value: string): Uint8Array {
+  const keyBytes = textEncoderUtf8.encode(keyword);
+  if (isPureAscii(value)) {
+    const valBytes = textEncoderUtf8.encode(value);
+    const data = new Uint8Array(keyBytes.length + 1 + valBytes.length);
+    data.set(keyBytes, 0);
+    data[keyBytes.length] = 0;
+    data.set(valBytes, keyBytes.length + 1);
+    return buildPngChunk('tEXt', data);
+  }
+  // Use iTXt for full UTF-8 preservation
+  const valBytes = textEncoderUtf8.encode(value);
+  // keyword \0 compFlag(0) compMethod(0) langTag(\0) transKeyword(\0) text
+  const data = new Uint8Array(keyBytes.length + 5 + valBytes.length);
+  data.set(keyBytes, 0);
+  data[keyBytes.length] = 0;
+  data[keyBytes.length + 1] = 0; // uncompressed
+  data[keyBytes.length + 2] = 0; // method
+  data[keyBytes.length + 3] = 0; // empty lang tag
+  data[keyBytes.length + 4] = 0; // empty translated keyword
+  data.set(valBytes, keyBytes.length + 5);
+  return buildPngChunk('iTXt', data);
+}
+
+export function injectPngMetadata(
+  pngBytes: Uint8Array,
+  metadata: ComfyMetadata,
+  stripNonComfyChunks = false
+): Uint8Array {
+  const chunks: Uint8Array[] = [PNG_SIGNATURE];
+  const metadataChunks: Uint8Array[] = [];
+
+  if (metadata.promptJson) {
+    metadataChunks.push(buildPngTextOrITextChunk('prompt', metadata.promptJson));
+  }
+  if (metadata.workflowJson) {
+    metadataChunks.push(buildPngTextOrITextChunk('workflow', metadata.workflowJson));
+  }
+  if (metadata.parameters) {
+    metadataChunks.push(buildPngTextOrITextChunk('parameters', metadata.parameters));
+  }
+  for (const [k, v] of Object.entries(metadata.extraTextChunks)) {
+    if (k !== 'prompt' && k !== 'workflow' && k !== 'parameters') {
+      metadataChunks.push(buildPngTextOrITextChunk(k, v));
+    }
+  }
+
+  let offset = 8;
+  let insertedMetadata = false;
+  const criticalOrAlpha = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS']);
+
+  while (offset + 12 <= pngBytes.length) {
+    const length = readUint32BE(pngBytes, offset);
+    const type = readAscii(pngBytes, offset + 4, 4);
+    const totalLen = 12 + length;
+    if (offset + totalLen > pngBytes.length) break;
+
+    const rawChunk = pngBytes.subarray(offset, offset + totalLen);
+    const isOldText = type === 'tEXt' || type === 'zTXt' || type === 'iTXt';
+
+    const shouldKeep =
+      !isOldText && (!stripNonComfyChunks || criticalOrAlpha.has(type));
+
+    if (shouldKeep) {
+      chunks.push(rawChunk);
+    }
+
+    if (type === 'IHDR' && !insertedMetadata) {
+      chunks.push(...metadataChunks);
+      insertedMetadata = true;
+    }
+
+    offset += totalLen;
+    if (type === 'IEND') break;
+  }
+
+  const totalSize = chunks.reduce((acc, c) => acc + c.length, 0);
+  const out = new Uint8Array(totalSize);
+  let cursor = 0;
+  for (const c of chunks) {
+    out.set(c, cursor);
+    cursor += c.length;
+  }
+  return out;
+}
+
+// ------------------- JPEG Extraction & Injection -------------------
+
+export function extractJpegMetadata(bytes: Uint8Array): ComfyMetadata {
+  const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
+  const extraTextChunks: Record<string, string> = {};
+
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'JPEG' });
+  }
+
+  let offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    const marker = bytes[offset + 1];
+    if (marker === 0xda || marker === 0xd9) break; // SOS or EOI
+    if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = readUint16BE(bytes, offset + 2);
+    if (segLen < 2 || offset + 2 + segLen > bytes.length) break;
+    const segData = bytes.subarray(offset + 4, offset + 2 + segLen);
+
+    if (marker === 0xe1) {
+      // APP1 EXIF
+      const exif = parseExifBlock(segData);
+      if (exif.workflowJson && !result.workflowJson) result.workflowJson = exif.workflowJson;
+      if (exif.promptJson && !result.promptJson) result.promptJson = exif.promptJson;
+      if (exif.parameters && !result.parameters) result.parameters = exif.parameters;
+    } else if (marker === 0xfe) {
+      // COM comment
+      const txt = textDecoderUtf8.decode(segData);
+      classifyTextPayload(txt, result);
+    }
+
+    offset += 2 + segLen;
+  }
+
+  return finalizeMetadata({
+    ...result,
+    extraTextChunks,
+    rawContainer: 'JPEG APP1 EXIF',
+  });
+}
+
+export function injectJpegMetadata(
+  jpegBytes: Uint8Array,
+  metadata: ComfyMetadata
+): { bytes: Uint8Array; exifLimitExceeded: boolean; warningMessage?: string } {
+  if (
+    jpegBytes.length < 4 ||
+    jpegBytes[0] !== 0xff ||
+    jpegBytes[1] !== 0xd8 ||
+    (!metadata.workflowJson && !metadata.promptJson && !metadata.parameters)
+  ) {
+    return { bytes: jpegBytes, exifLimitExceeded: false };
+  }
+
+  let exifLimitExceeded = false;
+  let warningMessage: string | undefined;
+
+  let tiffBytes = buildComfyTiffBytes(metadata);
+  const exifHeader = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]); // Exif\0\0
+  const maxPayload = 65535 - 2 - exifHeader.length;
+
+  if (tiffBytes.length > maxPayload) {
+    exifLimitExceeded = true;
+    // Try fitting Prompt + Parameters only if Workflow pushed APP1 over 64KB
+    const promptOnlyTiff = buildComfyTiffBytes({
+      ...metadata,
+      workflowJson: undefined,
+    });
+    if (promptOnlyTiff.length <= maxPayload && metadata.promptJson) {
+      tiffBytes = promptOnlyTiff;
+      warningMessage =
+        'Workflow JSON exceeded JPEG 64 KB EXIF limit; prompt kept in EXIF (use AVIF or PNG for full workflow).';
+    } else {
+      warningMessage =
+        'Metadata exceeded JPEG 64 KB EXIF limit; use AVIF or PNG to preserve full workflow.';
+      return { bytes: jpegBytes, exifLimitExceeded: true, warningMessage };
+    }
+  }
+
+  const app1Length = 2 + exifHeader.length + tiffBytes.length;
+  const app1Segment = new Uint8Array(2 + app1Length);
+  app1Segment[0] = 0xff;
+  app1Segment[1] = 0xe1;
+  writeUint16BE(app1Segment, 2, app1Length);
+  app1Segment.set(exifHeader, 4);
+  app1Segment.set(tiffBytes, 4 + exifHeader.length);
+
+  // Preserve SOI (2 bytes) + optional APP0 JFIF, strip existing Exif APP1 segments
+  const parts: Uint8Array[] = [jpegBytes.subarray(0, 2)];
+  let offset = 2;
+  let inserted = false;
+
+  while (offset < jpegBytes.length) {
+    if (jpegBytes[offset] !== 0xff) {
+      parts.push(jpegBytes.subarray(offset));
+      break;
+    }
+    const marker = jpegBytes[offset + 1];
+    if (marker === 0xda || marker === 0xd9) {
+      if (!inserted) {
+        parts.push(app1Segment);
+        inserted = true;
+      }
+      parts.push(jpegBytes.subarray(offset));
+      break;
+    }
+
+    if (offset + 4 > jpegBytes.length) {
+      parts.push(jpegBytes.subarray(offset));
+      break;
+    }
+    const segLen = readUint16BE(jpegBytes, offset + 2);
+    const totalSeg = 2 + segLen;
+    if (segLen < 2 || offset + totalSeg > jpegBytes.length) {
+      parts.push(jpegBytes.subarray(offset));
+      break;
+    }
+
+    // Keep APP0 first, insert APP1 immediately after APP0 (or before any other marker)
+    if (marker === 0xe0) {
+      parts.push(jpegBytes.subarray(offset, offset + totalSeg));
+      if (!inserted) {
+        parts.push(app1Segment);
+        inserted = true;
+      }
+    } else if (
+      marker === 0xe1 &&
+      segLen >= 8 &&
+      readAscii(jpegBytes, offset + 4, 4) === 'Exif'
+    ) {
+      // Skip old Exif APP1
+    } else {
+      if (!inserted) {
+        parts.push(app1Segment);
+        inserted = true;
+      }
+      parts.push(jpegBytes.subarray(offset, offset + totalSeg));
+    }
+
+    offset += totalSeg;
+  }
+
+  if (!inserted) parts.push(app1Segment);
+
+  const totalLen = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(totalLen);
+  let cursor = 0;
+  for (const p of parts) {
+    out.set(p, cursor);
+    cursor += p.length;
+  }
+  return { bytes: out, exifLimitExceeded, warningMessage };
+}
+
+// ------------------- WebP Extraction -------------------
+
+export function extractWebpMetadata(bytes: Uint8Array): ComfyMetadata {
+  const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
+  const extraTextChunks: Record<string, string> = {};
+
+  if (
+    bytes.length < 12 ||
+    readAscii(bytes, 0, 4) !== 'RIFF' ||
+    readAscii(bytes, 8, 4) !== 'WEBP'
+  ) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'WebP' });
+  }
+
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const fourCC = readAscii(bytes, offset, 4);
+    const size =
+      (bytes[offset + 4] |
+        (bytes[offset + 5] << 8) |
+        (bytes[offset + 6] << 16) |
+        (bytes[offset + 7] << 24)) >>>
+      0;
+    const dataStart = offset + 8;
+    if (dataStart + size > bytes.length) break;
+
+    if (fourCC === 'EXIF') {
+      const exif = parseExifBlock(bytes.subarray(dataStart, dataStart + size));
+      if (exif.workflowJson && !result.workflowJson) result.workflowJson = exif.workflowJson;
+      if (exif.promptJson && !result.promptJson) result.promptJson = exif.promptJson;
+      if (exif.parameters && !result.parameters) result.parameters = exif.parameters;
+    }
+
+    offset = dataStart + size + (size % 2);
+  }
+
+  return finalizeMetadata({
+    ...result,
+    extraTextChunks,
+    rawContainer: 'WebP EXIF',
+  });
+}
+
+// ------------------- AVIF (ISOBMFF) Extraction & Injection -------------------
+
+interface IsoBox {
+  type: string;
+  start: number;
+  end: number;
+  headerSize: number;
+  size: number;
+}
+
+function parseIsoBoxes(buf: Uint8Array, start: number, end: number): IsoBox[] {
+  const boxes: IsoBox[] = [];
+  let pos = start;
+  while (pos + 8 <= end) {
+    let size = readUint32BE(buf, pos);
+    const type = readAscii(buf, pos + 4, 4);
+    let headerSize = 8;
+    if (size === 1) {
+      if (pos + 16 > end) break;
+      size = readUintBE(buf, pos + 8, 8);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - pos;
+    }
+    if (size < headerSize || pos + size > end) break;
+    boxes.push({ type, start: pos, end: pos + size, headerSize, size });
+    pos += size;
+  }
+  return boxes;
+}
+
+export function extractAvifMetadata(bytes: Uint8Array): ComfyMetadata {
+  const result: { workflowJson?: string; promptJson?: string; parameters?: string } = {};
+  const extraTextChunks: Record<string, string> = {};
+
+  const topBoxes = parseIsoBoxes(bytes, 0, bytes.length);
+  const metaBox = topBoxes.find((b) => b.type === 'meta');
+  if (!metaBox) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'AVIF ISOBMFF' });
+  }
+
+  const metaBodyStart = metaBox.start + metaBox.headerSize + 4; // FullBox version+flags
+  const subBoxes = parseIsoBoxes(bytes, metaBodyStart, metaBox.end);
+
+  const iinfBox = subBoxes.find((b) => b.type === 'iinf');
+  const ilocBox = subBoxes.find((b) => b.type === 'iloc');
+  const idatBox = subBoxes.find((b) => b.type === 'idat');
+
+  if (!iinfBox || !ilocBox) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'AVIF ISOBMFF' });
+  }
+
+  // Find item_IDs of type 'Exif'
+  const exifItemIds: number[] = [];
+  const iinfStart = iinfBox.start + iinfBox.headerSize;
+  const iinfVersion = bytes[iinfStart];
+  let iinfPos = iinfStart + 4;
+  const entryCount =
+    iinfVersion === 0 ? readUint16BE(bytes, iinfPos) : readUint32BE(bytes, iinfPos);
+  iinfPos += iinfVersion === 0 ? 2 : 4;
+
+  const infeBoxes = parseIsoBoxes(bytes, iinfPos, iinfBox.end);
+  for (let i = 0; i < Math.min(entryCount, infeBoxes.length); i++) {
+    const infe = infeBoxes[i];
+    if (infe.type !== 'infe') continue;
+    const p = infe.start + infe.headerSize;
+    const ver = bytes[p];
+    if (ver >= 2) {
+      const idSize = ver === 2 ? 2 : 4;
+      const itemId = readUintBE(bytes, p + 4, idSize);
+      const itemType = readAscii(bytes, p + 4 + idSize + 2, 4);
+      if (itemType === 'Exif') {
+        exifItemIds.push(itemId);
+      }
+    }
+  }
+
+  if (exifItemIds.length === 0) {
+    return finalizeMetadata({ extraTextChunks, rawContainer: 'AVIF ISOBMFF' });
+  }
+
+  // Parse iloc to extract Exif payload
+  const ilocStart = ilocBox.start + ilocBox.headerSize;
+  const ilocVersion = bytes[ilocStart];
+  let p = ilocStart + 4;
+  const offSize = (bytes[p] >>> 4) & 0xf;
+  const lenSize = bytes[p] & 0xf;
+  const baseOffSize = (bytes[p + 1] >>> 4) & 0xf;
+  const idxSize = ilocVersion === 1 || ilocVersion === 2 ? bytes[p + 1] & 0xf : 0;
+  p += 2;
+
+  const itemIdSize = ilocVersion < 2 ? 2 : 4;
+  const itemCount = ilocVersion < 2 ? readUint16BE(bytes, p) : readUint32BE(bytes, p);
+  p += ilocVersion < 2 ? 2 : 4;
+
+  for (let i = 0; i < itemCount; i++) {
+    const itemId = readUintBE(bytes, p, itemIdSize);
+    p += itemIdSize;
+
+    let constructionMethod = 0;
+    if (ilocVersion === 1 || ilocVersion === 2) {
+      constructionMethod = bytes[p + 1] & 0x0f;
+      p += 2;
+    }
+
+    p += 2; // data_reference_index
+    const baseOffset = baseOffSize > 0 ? readUintBE(bytes, p, baseOffSize) : 0;
+    p += baseOffSize;
+
+    const extentCount = readUint16BE(bytes, p);
+    p += 2;
+
+    const chunks: Uint8Array[] = [];
+    for (let e = 0; e < extentCount; e++) {
+      if (idxSize > 0) p += idxSize;
+      const extOffset = offSize > 0 ? readUintBE(bytes, p, offSize) : 0;
+      p += offSize;
+      const extLen = lenSize > 0 ? readUintBE(bytes, p, lenSize) : 0;
+      p += lenSize;
+
+      if (exifItemIds.includes(itemId) && extLen > 0) {
+        const absOffset =
+          constructionMethod === 1 && idatBox
+            ? idatBox.start + idatBox.headerSize + baseOffset + extOffset
+            : baseOffset + extOffset;
+        if (absOffset + extLen <= bytes.length) {
+          chunks.push(bytes.subarray(absOffset, absOffset + extLen));
+        }
+      }
+    }
+
+    if (chunks.length > 0) {
+      const total = chunks.reduce((s, c) => s + c.length, 0);
+      const exifItem = new Uint8Array(total);
+      let cPos = 0;
+      for (const c of chunks) {
+        exifItem.set(c, cPos);
+        cPos += c.length;
+      }
+      if (exifItem.length > 4) {
+        const tiffHeaderOffset = readUint32BE(exifItem, 0);
+        const startAt = Math.min(4 + tiffHeaderOffset, exifItem.length);
+        const parsed = parseExifBlock(exifItem.subarray(startAt));
+        if (parsed.workflowJson && !result.workflowJson) result.workflowJson = parsed.workflowJson;
+        if (parsed.promptJson && !result.promptJson) result.promptJson = parsed.promptJson;
+        if (parsed.parameters && !result.parameters) result.parameters = parsed.parameters;
+      }
+    }
+  }
+
+  return finalizeMetadata({
+    ...result,
+    extraTextChunks,
+    rawContainer: 'AVIF ISOBMFF Exif',
+  });
+}
+
+function buildIsoFullBox(
+  type: string,
+  version: number,
+  flags: number,
+  body: Uint8Array
+): Uint8Array {
+  const out = new Uint8Array(12 + body.length);
+  writeUint32BE(out, 0, out.length);
+  writeAscii(out, 4, type);
+  out[8] = version & 0xff;
+  out[9] = (flags >>> 16) & 0xff;
+  out[10] = (flags >>> 8) & 0xff;
+  out[11] = flags & 0xff;
+  out.set(body, 12);
+  return out;
+}
+
+function buildIsoBox(type: string, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + body.length);
+  writeUint32BE(out, 0, out.length);
+  writeAscii(out, 4, type);
+  out.set(body, 8);
+  return out;
+}
+
+function concatBytes(arrays: Uint8Array[]): Uint8Array {
+  const total = arrays.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const a of arrays) {
+    out.set(a, pos);
+    pos += a.length;
+  }
+  return out;
+}
+
+/**
+ * Injects an ISOBMFF `Exif` metadata item into an encoded AVIF file cleanly:
+ * - Parses `meta` -> `pitm`, `iinf`, `iloc`, `iref`
+ * - Appends [uint32BE(0) + tiffBytes] to the end of `mdat`
+ * - Updates `iinf` (adds `infe` type `'Exif'`), `iref` (`cdsc` -> primaryItemId),
+ *   and rewrites `iloc` with shifted file offsets for all existing items + new Exif item.
+ */
+export function injectAvifMetadata(
+  avifBytes: Uint8Array,
+  metadata: ComfyMetadata
+): Uint8Array {
+  if (!metadata.workflowJson && !metadata.promptJson && !metadata.parameters) {
+    return avifBytes;
+  }
+
+  const topBoxes = parseIsoBoxes(avifBytes, 0, avifBytes.length);
+  const metaBox = topBoxes.find((b) => b.type === 'meta');
+  const mdatBox = topBoxes.find((b) => b.type === 'mdat');
+  if (!metaBox || !mdatBox) return avifBytes;
+
+  const metaBodyStart = metaBox.start + metaBox.headerSize + 4;
+  const subBoxes = parseIsoBoxes(avifBytes, metaBodyStart, metaBox.end);
+  const iinfBox = subBoxes.find((b) => b.type === 'iinf');
+  const ilocBox = subBoxes.find((b) => b.type === 'iloc');
+  const pitmBox = subBoxes.find((b) => b.type === 'pitm');
+  if (!iinfBox || !ilocBox) return avifBytes;
+
+  // Determine primary item ID
+  let primaryItemId = 1;
+  if (pitmBox) {
+    const pStart = pitmBox.start + pitmBox.headerSize;
+    const pVer = avifBytes[pStart];
+    primaryItemId =
+      pVer === 0
+        ? readUint16BE(avifBytes, pStart + 4)
+        : readUint32BE(avifBytes, pStart + 4);
+  }
+
+  // Parse existing iinf items to find max itemId
+  const iinfStart = iinfBox.start + iinfBox.headerSize;
+  const iinfVer = avifBytes[iinfStart];
+  let iinfCursor = iinfStart + 4;
+  const existingEntryCount =
+    iinfVer === 0
+      ? readUint16BE(avifBytes, iinfCursor)
+      : readUint32BE(avifBytes, iinfCursor);
+  iinfCursor += iinfVer === 0 ? 2 : 4;
+
+  const existingInfeSlices: Uint8Array[] = [];
+  let maxItemId = primaryItemId;
+  const infeBoxes = parseIsoBoxes(avifBytes, iinfCursor, iinfBox.end);
+  for (let i = 0; i < Math.min(existingEntryCount, infeBoxes.length); i++) {
+    const infe = infeBoxes[i];
+    existingInfeSlices.push(avifBytes.subarray(infe.start, infe.end));
+    const p = infe.start + infe.headerSize;
+    const ver = avifBytes[p];
+    if (ver >= 2) {
+      const id = ver === 2 ? readUint16BE(avifBytes, p + 4) : readUint32BE(avifBytes, p + 4);
+      if (id > maxItemId) maxItemId = id;
+    }
+  }
+
+  const exifItemId = maxItemId + 1;
+
+  // Build new `infe` box (version 2 if exifItemId <= 65535 else 3)
+  const useV3 = exifItemId > 0xffff;
+  const infeBody = new Uint8Array((useV3 ? 4 : 2) + 2 + 4 + 5);
+  let ip = 0;
+  if (useV3) {
+    writeUint32BE(infeBody, ip, exifItemId);
+    ip += 4;
+  } else {
+    writeUint16BE(infeBody, ip, exifItemId);
+    ip += 2;
+  }
+  writeUint16BE(infeBody, ip, 0); // protection_index
+  ip += 2;
+  writeAscii(infeBody, ip, 'Exif');
+  ip += 4;
+  writeAscii(infeBody, ip, 'Exif');
+  infeBody[ip + 4] = 0;
+
+  const newInfeBox = buildIsoFullBox('infe', useV3 ? 3 : 2, 0, infeBody);
+  const newIinfCount = existingInfeSlices.length + 1;
+  const newIinfCountBytes = new Uint8Array(iinfVer === 0 ? 2 : 4);
+  if (iinfVer === 0) writeUint16BE(newIinfCountBytes, 0, newIinfCount);
+  else writeUint32BE(newIinfCountBytes, 0, newIinfCount);
+
+  const newIinfBox = buildIsoFullBox(
+    'iinf',
+    iinfVer,
+    0,
+    concatBytes([newIinfCountBytes, ...existingInfeSlices, newInfeBox])
+  );
+
+  // Build Exif payload: 4-byte offset=0 + TIFF bytes
+  const tiffBytes = buildComfyTiffBytes(metadata);
+  const exifPayload = new Uint8Array(4 + tiffBytes.length);
+  writeUint32BE(exifPayload, 0, 0);
+  exifPayload.set(tiffBytes, 4);
+
+  // Parse existing iloc items
+  const ilocStart = ilocBox.start + ilocBox.headerSize;
+  const ilocVer = avifBytes[ilocStart];
+  let lp = ilocStart + 4;
+  const offSize = (avifBytes[lp] >>> 4) & 0xf;
+  const lenSize = avifBytes[lp] & 0xf;
+  const baseOffSize = (avifBytes[lp + 1] >>> 4) & 0xf;
+  const idxSize = ilocVer === 1 || ilocVer === 2 ? avifBytes[lp + 1] & 0xf : 0;
+  lp += 2;
+
+  const oldItemIdSize = ilocVer < 2 ? 2 : 4;
+  const oldItemCount =
+    ilocVer < 2 ? readUint16BE(avifBytes, lp) : readUint32BE(avifBytes, lp);
+  lp += ilocVer < 2 ? 2 : 4;
+
+  interface IlocItem {
+    itemId: number;
+    constructionMethod: number;
+    dataRefIndex: number;
+    baseOffset: number;
+    extents: Array<{ idx: number; offset: number; length: number }>;
+  }
+
+  const parsedIlocItems: IlocItem[] = [];
+  for (let i = 0; i < oldItemCount; i++) {
+    const itemId = readUintBE(avifBytes, lp, oldItemIdSize);
+    lp += oldItemIdSize;
+    let constructionMethod = 0;
+    if (ilocVer === 1 || ilocVer === 2) {
+      constructionMethod = avifBytes[lp + 1] & 0x0f;
+      lp += 2;
+    }
+    const dataRefIndex = readUint16BE(avifBytes, lp);
+    lp += 2;
+    const baseOffset = baseOffSize > 0 ? readUintBE(avifBytes, lp, baseOffSize) : 0;
+    lp += baseOffSize;
+    const extCount = readUint16BE(avifBytes, lp);
+    lp += 2;
+
+    const extents: Array<{ idx: number; offset: number; length: number }> = [];
+    for (let e = 0; e < extCount; e++) {
+      const idx = idxSize > 0 ? readUintBE(avifBytes, lp, idxSize) : 0;
+      lp += idxSize;
+      const offset = offSize > 0 ? readUintBE(avifBytes, lp, offSize) : 0;
+      lp += offSize;
+      const length = lenSize > 0 ? readUintBE(avifBytes, lp, lenSize) : 0;
+      lp += lenSize;
+      extents.push({ idx, offset, length });
+    }
+    parsedIlocItems.push({ itemId, constructionMethod, dataRefIndex, baseOffset, extents });
+  }
+
+  // Build or update `iref` with `cdsc` (Exif -> primaryItemId)
+  const existingIrefBox = subBoxes.find((b) => b.type === 'iref');
+  const irefUseLarge = exifItemId > 0xffff || primaryItemId > 0xffff;
+  const irefIdBytes = irefUseLarge ? 4 : 2;
+  const cdscBody = new Uint8Array(irefIdBytes + 2 + irefIdBytes);
+  writeUintBE(cdscBody, 0, irefIdBytes, exifItemId);
+  writeUint16BE(cdscBody, irefIdBytes, 1);
+  writeUintBE(cdscBody, irefIdBytes + 2, irefIdBytes, primaryItemId);
+  const cdscBox = buildIsoBox('cdsc', cdscBody);
+
+  let newIrefBox: Uint8Array;
+  if (existingIrefBox) {
+    const existingIrefBody = avifBytes.subarray(
+      existingIrefBox.start + existingIrefBox.headerSize + 4,
+      existingIrefBox.end
+    );
+    const ver = avifBytes[existingIrefBox.start + existingIrefBox.headerSize];
+    newIrefBox = buildIsoFullBox(
+      'iref',
+      ver,
+      0,
+      concatBytes([existingIrefBody, cdscBox])
+    );
+  } else {
+    newIrefBox = buildIsoFullBox('iref', irefUseLarge ? 1 : 0, 0, cdscBox);
+  }
+
+  // Compute new `iloc` box size before calculating exact byte shift
+  const outIlocVer = useV3 ? 2 : ilocVer;
+  const outItemIdSize = outIlocVer < 2 ? 2 : 4;
+  const outOffSize = Math.max(offSize, 4);
+  const outLenSize = Math.max(lenSize, 4);
+  const outBaseOffSize = baseOffSize; // keep existing baseOffset size (typically 0 or 4)
+  const outIdxSize = outIlocVer === 1 || outIlocVer === 2 ? idxSize : 0;
+
+  const newIlocItems: IlocItem[] = [
+    ...parsedIlocItems,
+    {
+      itemId: exifItemId,
+      constructionMethod: 0,
+      dataRefIndex: 0,
+      baseOffset: 0,
+      extents: [{ idx: 0, offset: 0, length: exifPayload.length }], // offset patched below
+    },
+  ];
+
+  const calcIlocBodySize = () => {
+    let size = 2 + (outIlocVer < 2 ? 2 : 4);
+    for (const item of newIlocItems) {
+      size += outItemIdSize;
+      if (outIlocVer === 1 || outIlocVer === 2) size += 2;
+      size += 2 + outBaseOffSize + 2;
+      size += item.extents.length * (outIdxSize + outOffSize + outLenSize);
+    }
+    return size;
+  };
+
+  const newIlocBoxSize = 12 + calcIlocBodySize();
+
+  // Assemble new `meta` box children
+  const metaChildren: Uint8Array[] = [];
+  let addedIref = false;
+  for (const sb of subBoxes) {
+    if (sb.type === 'iinf') {
+      metaChildren.push(newIinfBox);
+    } else if (sb.type === 'iloc') {
+      // placeholder length accounted for via newIlocBoxSize
+      metaChildren.push(new Uint8Array(newIlocBoxSize));
+    } else if (sb.type === 'iref') {
+      metaChildren.push(newIrefBox);
+      addedIref = true;
+    } else {
+      metaChildren.push(avifBytes.subarray(sb.start, sb.end));
+    }
+  }
+  if (!addedIref) {
+    metaChildren.push(newIrefBox);
+  }
+
+  const newMetaSize = 12 + metaChildren.reduce((s, c) => s + c.length, 0);
+  const metaDelta = newMetaSize - metaBox.size;
+
+  // Determine offset shift for items pointing at or after mdat (when meta precedes mdat)
+  const metaBeforeMdat = metaBox.start < mdatBox.start;
+  const shiftIfNeeded = (fileOff: number): number => {
+    if (metaBeforeMdat && fileOff >= metaBox.end) {
+      return fileOff + metaDelta;
+    }
+    return fileOff;
+  };
+
+  // New mdat box (original mdat contents + exifPayload at the end)
+  const mdatBody = avifBytes.subarray(mdatBox.start + mdatBox.headerSize, mdatBox.end);
+  const newMdatPayloadStartInFile =
+    mdatBox.start + (metaBeforeMdat ? metaDelta : 0) + 8; // standard 8-byte mdat header
+  const mdatHeaderDelta = 8 - mdatBox.headerSize;
+  const exifOffsetInFile = newMdatPayloadStartInFile + mdatBody.length;
+
+  // Shift all existing iloc items pointing to mdat payload
+  for (let i = 0; i < newIlocItems.length - 1; i++) {
+    const item = newIlocItems[i];
+    if (item.constructionMethod === 0) {
+      if (item.baseOffset > 0) {
+        item.baseOffset = shiftIfNeeded(item.baseOffset) + (item.baseOffset >= mdatBox.start ? mdatHeaderDelta : 0);
+      } else {
+        for (const ext of item.extents) {
+          if (ext.offset > 0) {
+            const isInMdat = ext.offset >= mdatBox.start && ext.offset < mdatBox.end;
+            ext.offset = shiftIfNeeded(ext.offset) + (isInMdat ? mdatHeaderDelta : 0);
+          }
+        }
+      }
+    }
+  }
+  // Set exact file offset for our appended Exif item
+  newIlocItems[newIlocItems.length - 1].extents[0].offset = exifOffsetInFile;
+
+  // Serialize `iloc`
+  const ilocBody = new Uint8Array(calcIlocBodySize());
+  let op = 0;
+  ilocBody[op++] = ((outOffSize & 0xf) << 4) | (outLenSize & 0xf);
+  ilocBody[op++] = ((outBaseOffSize & 0xf) << 4) | (outIdxSize & 0xf);
+  if (outIlocVer < 2) {
+    writeUint16BE(ilocBody, op, newIlocItems.length);
+    op += 2;
+  } else {
+    writeUint32BE(ilocBody, op, newIlocItems.length);
+    op += 4;
+  }
+
+  for (const item of newIlocItems) {
+    writeUintBE(ilocBody, op, outItemIdSize, item.itemId);
+    op += outItemIdSize;
+    if (outIlocVer === 1 || outIlocVer === 2) {
+      ilocBody[op++] = 0;
+      ilocBody[op++] = item.constructionMethod & 0x0f;
+    }
+    writeUint16BE(ilocBody, op, item.dataRefIndex);
+    op += 2;
+    if (outBaseOffSize > 0) {
+      writeUintBE(ilocBody, op, outBaseOffSize, item.baseOffset);
+      op += outBaseOffSize;
+    }
+    writeUint16BE(ilocBody, op, item.extents.length);
+    op += 2;
+    for (const ext of item.extents) {
+      if (outIdxSize > 0) {
+        writeUintBE(ilocBody, op, outIdxSize, ext.idx);
+        op += outIdxSize;
+      }
+      writeUintBE(ilocBody, op, outOffSize, ext.offset);
+      op += outOffSize;
+      writeUintBE(ilocBody, op, outLenSize, ext.length);
+      op += outLenSize;
+    }
+  }
+
+  const finalIlocBox = buildIsoFullBox('iloc', outIlocVer, 0, ilocBody);
+
+  // Replace placeholder iloc in metaChildren
+  const finalMetaChildren = metaChildren.map((child, idx) =>
+    subBoxes[idx]?.type === 'iloc' ? finalIlocBox : child
+  );
+  // Find exact index if iloc wasn't at same index
+  let ilocIdx = 0;
+  for (const sb of subBoxes) {
+    if (sb.type === 'iloc') break;
+    ilocIdx++;
+  }
+  if (ilocIdx < finalMetaChildren.length) {
+    finalMetaChildren[ilocIdx] = finalIlocBox;
+  }
+
+  const finalMetaBox = buildIsoFullBox('meta', 0, 0, concatBytes(finalMetaChildren));
+  const finalMdatBox = buildIsoBox('mdat', concatBytes([mdatBody, exifPayload]));
+
+  const outBoxes: Uint8Array[] = [];
+  for (const tb of topBoxes) {
+    if (tb.type === 'meta') outBoxes.push(finalMetaBox);
+    else if (tb.type === 'mdat') outBoxes.push(finalMdatBox);
+    else outBoxes.push(avifBytes.subarray(tb.start, tb.end));
+  }
+
+  return concatBytes(outBoxes);
+}
+
+// ------------------- Unified Extractor -------------------
+
+export function extractComfyMetadata(
+  bytes: Uint8Array,
+  filename?: string
+): { format: SourceFormat; metadata: ComfyMetadata } {
+  const format = detectSourceFormat(bytes, filename);
+  switch (format) {
+    case 'png':
+      return { format, metadata: extractPngMetadata(bytes) };
+    case 'jpeg':
+      return { format, metadata: extractJpegMetadata(bytes) };
+    case 'webp':
+      return { format, metadata: extractWebpMetadata(bytes) };
+    case 'avif':
+      return { format, metadata: extractAvifMetadata(bytes) };
+    default:
+      return {
+        format,
+        metadata: finalizeMetadata({ extraTextChunks: {}, rawContainer: 'Unknown' }),
+      };
+  }
+}

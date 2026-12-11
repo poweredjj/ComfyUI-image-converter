@@ -1,0 +1,6 @@
+{
+  "name": "ComfyUI Image Converter",
+  "description": "Batch convert ComfyUI PNG, JPEG, and AVIF images while preserving full workflow and prompt metadata.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

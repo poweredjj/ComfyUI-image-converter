@@ -1,0 +1,503 @@
+import React from 'react';
+import { RotateCcw, ShieldCheck } from 'lucide-react';
+import { formatBytes } from '../lib/fileScanner';
+import type {
+  CompressionSettings,
+  StorageSummary,
+  TargetFormat,
+} from '../types/converter';
+
+interface SettingsPanelProps {
+  settings: CompressionSettings;
+  storageSummary: StorageSummary;
+  onChange: (next: CompressionSettings) => void;
+  onReset: () => void;
+}
+
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({
+  settings,
+  storageSummary,
+  onChange,
+  onReset,
+}) => {
+  const setFormat = (format: TargetFormat) => {
+    onChange({ ...settings, format });
+  };
+
+  // Map internal speed (0 best .. 10 fastest) to user-friendly Effort (1 fastest .. 10 best)
+  const effortValue = 10 - settings.avif.speed;
+
+  return (
+    <aside className="w-[300px] xl:w-[320px] shrink-0 border-l border-[#262C36] bg-[#13161C] flex flex-col min-h-0">
+      <div className="px-4 py-3 border-b border-[#262C36] flex items-center justify-between shrink-0">
+        <h2 className="font-display text-sm font-semibold text-[#E6EAF0]">
+          Compression Settings
+        </h2>
+        <button
+          type="button"
+          onClick={onReset}
+          className="text-xs text-[#8E97A4] hover:text-[#E6EAF0] transition-colors inline-flex items-center gap-1 cursor-pointer"
+          title="Reset to default settings"
+        >
+          <RotateCcw className="w-3 h-3" />
+          Reset
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-5 min-h-0">
+        {/* Output Format Switcher */}
+        <div className="space-y-2">
+          <label className="block text-xs font-medium text-[#8E97A4]">
+            Output Format
+          </label>
+          <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+            {(['avif', 'jpeg', 'png'] as TargetFormat[]).map((fmt) => {
+              const active = settings.format === fmt;
+              return (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => setFormat(fmt)}
+                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  {fmt.toUpperCase()}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* AVIF Controls */}
+        {settings.format === 'avif' && (
+          <div className="space-y-4">
+            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
+              <span>Lossless AVIF</span>
+              <input
+                type="checkbox"
+                checked={settings.avif.lossless}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    avif: { ...settings.avif, lossless: e.target.checked },
+                  })
+                }
+                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
+              />
+            </label>
+
+            {!settings.avif.lossless && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#8E97A4]">Quality</span>
+                  <span className="font-mono text-[#E6EAF0]">
+                    {settings.avif.quality}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={15}
+                  max={100}
+                  step={1}
+                  value={settings.avif.quality}
+                  onChange={(e) =>
+                    onChange({
+                      ...settings,
+                      avif: {
+                        ...settings.avif,
+                        quality: Number(e.target.value),
+                      },
+                    })
+                  }
+                  className="w-full studio-slider"
+                />
+                <div className="flex justify-between text-[10px] text-[#6B7482]">
+                  <span>Smallest</span>
+                  <span>Balanced (70–80)</span>
+                  <span>Archival</span>
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8E97A4]">Encoder Effort</span>
+                <span className="font-mono text-[#E6EAF0]">
+                  {effortValue}/10
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={9}
+                step={1}
+                value={effortValue}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    avif: {
+                      ...settings.avif,
+                      speed: 10 - Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full studio-slider"
+              />
+              <div className="flex justify-between text-[10px] text-[#6B7482]">
+                <span>Fast Batch</span>
+                <span>Max Compression</span>
+              </div>
+            </div>
+
+            {!settings.avif.lossless && (
+              <div className="space-y-2">
+                <span className="block text-xs text-[#8E97A4]">
+                  Chroma Subsampling
+                </span>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...settings,
+                        avif: { ...settings.avif, subsample: '420' },
+                      })
+                    }
+                    className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                      settings.avif.subsample === '420'
+                        ? 'bg-[#252C38] text-[#E6EAF0]'
+                        : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                    }`}
+                  >
+                    4:2:0 (Compact)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...settings,
+                        avif: { ...settings.avif, subsample: '444' },
+                      })
+                    }
+                    className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                      settings.avif.subsample === '444'
+                        ? 'bg-[#252C38] text-[#E6EAF0]'
+                        : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                    }`}
+                  >
+                    4:4:4 (Sharp)
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* JPEG Controls */}
+        {settings.format === 'jpeg' && (
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8E97A4]">Quality</span>
+                <span className="font-mono text-[#E6EAF0]">
+                  {settings.jpeg.quality}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={20}
+                max={100}
+                step={1}
+                value={settings.jpeg.quality}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    jpeg: {
+                      ...settings.jpeg,
+                      quality: Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full studio-slider"
+              />
+              <div className="flex justify-between text-[10px] text-[#6B7482]">
+                <span>Compact</span>
+                <span>Balanced (85–92)</span>
+                <span>Max</span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <span className="block text-xs text-[#8E97A4]">
+                Chroma Subsampling
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      jpeg: { ...settings.jpeg, subsample: '420' },
+                    })
+                  }
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.jpeg.subsample === '420'
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  4:2:0 (Standard)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      jpeg: { ...settings.jpeg, subsample: '444' },
+                    })
+                  }
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.jpeg.subsample === '444'
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  4:4:4 (Crisp)
+                </button>
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
+              <span>Progressive Scan (MozJPEG)</span>
+              <input
+                type="checkbox"
+                checked={settings.jpeg.progressive}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    jpeg: {
+                      ...settings.jpeg,
+                      progressive: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
+              />
+            </label>
+          </div>
+        )}
+
+        {/* PNG Controls */}
+        {settings.format === 'png' && (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <span className="block text-xs text-[#8E97A4]">
+                Compression Mode
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      png: { ...settings.png, mode: 'lossless' },
+                    })
+                  }
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.png.mode === 'lossless'
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  Lossless
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...settings,
+                      png: { ...settings.png, mode: 'quantized' },
+                    })
+                  }
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.png.mode === 'quantized'
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  Quantized
+                </button>
+              </div>
+            </div>
+
+            {settings.png.mode === 'quantized' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[#8E97A4]">Palette Colors</span>
+                  <span className="font-mono text-[#E6EAF0]">
+                    {settings.png.maxColors}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={32}
+                  max={256}
+                  step={16}
+                  value={settings.png.maxColors}
+                  onChange={(e) =>
+                    onChange({
+                      ...settings,
+                      png: {
+                        ...settings.png,
+                        maxColors: Number(e.target.value),
+                      },
+                    })
+                  }
+                  className="w-full studio-slider"
+                />
+              </div>
+            )}
+
+            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
+              <span>Strip Non-Comfy Ancillary Chunks</span>
+              <input
+                type="checkbox"
+                checked={settings.png.stripNonComfyChunks}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    png: {
+                      ...settings.png,
+                      stripNonComfyChunks: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
+              />
+            </label>
+          </div>
+        )}
+
+        {/* Shared Resize & Concurrency */}
+        <div className="pt-4 border-t border-[#222832] space-y-4">
+          <div className="space-y-2">
+            <span className="block text-xs text-[#8E97A4]">Output Scale</span>
+            <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+              {([1, 0.75, 0.5] as const).map((sc) => (
+                <button
+                  key={sc}
+                  type="button"
+                  onClick={() => onChange({ ...settings, resizeScale: sc })}
+                  className={`py-1.5 text-xs font-mono font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.resizeScale === sc
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  {Math.round(sc * 100)}%
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <span className="block text-xs text-[#8E97A4]">
+              Batch Concurrency
+            </span>
+            <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+              {([1, 2, 4] as const).map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => onChange({ ...settings, concurrency: c })}
+                  className={`py-1.5 text-xs font-mono font-medium rounded-md transition-colors cursor-pointer ${
+                    settings.concurrency === c
+                      ? 'bg-[#252C38] text-[#E6EAF0]'
+                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                  }`}
+                >
+                  {c}×
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Calibrated Storage Estimate Card */}
+        <div className="pt-4 border-t border-[#222832] space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-[#E6EAF0]">
+              Forecasted Size (Estimate)
+            </span>
+            <span className="font-mono text-[#8E97A4]">
+              {storageSummary.isEstimating
+                ? '...'
+                : `${storageSummary.estimatedBpp.toFixed(2)} B/px`}
+            </span>
+          </div>
+          <div className="rounded-lg border border-[#242A33] bg-[#0F1217] p-3 space-y-1.5 text-xs">
+            <div className="flex justify-between">
+              <span className="text-[#8E97A4]">Est. Output Total</span>
+              <span className="font-mono text-[#E6EAF0]">
+                {storageSummary.isEstimating
+                  ? 'Calculating...'
+                  : formatBytes(storageSummary.estimatedTotalOutputBytes)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-[#8E97A4]">
+                {storageSummary.estimatedNetDeltaBytes >= 0
+                  ? 'Est. Space Saved'
+                  : 'Est. Added Space'}
+              </span>
+              <span
+                className={`font-mono ${
+                  storageSummary.estimatedNetDeltaBytes >= 0
+                    ? 'text-[#22C55E]'
+                    : 'text-[#F59E0B]'
+                }`}
+              >
+                {storageSummary.isEstimating
+                  ? '...'
+                  : `${
+                      storageSummary.estimatedNetDeltaBytes >= 0 ? '-' : '+'
+                    }${formatBytes(
+                      Math.abs(storageSummary.estimatedNetDeltaBytes)
+                    )} (${
+                      storageSummary.estimatedNetDeltaBytes >= 0 ? '-' : '+'
+                    }${Math.abs(storageSummary.estimatedDeltaPercent).toFixed(1)}%)`}
+              </span>
+            </div>
+            <p className="text-[10px] text-[#6B7482] pt-1 leading-relaxed">
+              Projection is an estimate derived from encoding an internal reference sample with your current settings plus actual queued metadata sizes.
+            </p>
+          </div>
+        </div>
+
+        {/* ComfyUI Metadata Compatibility Info */}
+        <div className="pt-3 border-t border-[#222832] space-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[#E6EAF0]">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+            <span>ComfyUI Workflow Preservation</span>
+          </div>
+          <p className="text-[11px] text-[#8E97A4] leading-relaxed">
+            {settings.format === 'avif' &&
+              'Embeds full workflow and prompt JSON inside an ISOBMFF Exif box (no 64 KB limit). Dragging output onto ComfyUI restores the node graph.'}
+            {settings.format === 'png' &&
+              'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI exports.'}
+            {settings.format === 'jpeg' &&
+              'Embeds Prompt & Workflow in JPEG APP1 EXIF tags. Note: JPEG APP1 has a 64 KB limit—very large workflows will trigger a warning.'}
+          </p>
+        </div>
+      </div>
+
+      {/* Footer note */}
+      <div className="px-4 py-2.5 border-t border-[#262C36] bg-[#101318] text-[11px] text-[#6B7482] shrink-0">
+        Settings saved automatically to browser storage
+      </div>
+    </aside>
+  );
+};

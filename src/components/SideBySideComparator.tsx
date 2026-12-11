@@ -1,0 +1,452 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  FileCode2,
+  Grid,
+  Maximize2,
+  Play,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { formatBytes } from '../lib/fileScanner';
+import type { ImageQueueItem } from '../types/converter';
+
+interface SideBySideComparatorProps {
+  item: ImageQueueItem | null;
+  isBusy: boolean;
+  onConvertSingle: (item: ImageQueueItem) => void;
+  onOpenMetadata: () => void;
+}
+
+export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
+  item,
+  isBusy,
+  onConvertSingle,
+  onOpenMetadata,
+}) => {
+  const leftPaneRef = useRef<HTMLDivElement>(null);
+  const [paneSize, setPaneSize] = useState({ width: 400, height: 400 });
+  const [zoomMode, setZoomMode] = useState<'fit' | 'custom'>('fit');
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [checkerboard, setCheckerboard] = useState(false);
+
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+  }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0 });
+
+  const imgWidth = item?.width || 1024;
+  const imgHeight = item?.height || 1024;
+
+  const computeFitTransform = useCallback(
+    (pw: number, ph: number, iw: number, ih: number) => {
+      const pad = 28;
+      const availW = Math.max(80, pw - pad * 2);
+      const availH = Math.max(80, ph - pad * 2);
+      const fitScale = Math.min(availW / iw, availH / ih);
+      const x = (pw - iw * fitScale) / 2;
+      const y = (ph - ih * fitScale) / 2;
+      return { scale: fitScale, x, y };
+    },
+    []
+  );
+
+  // Measure left pane container so synchronized fit & 1:1 centering stay exact
+  useLayoutEffect(() => {
+    const el = leftPaneRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      setPaneSize({ width: rect.width, height: rect.height });
+    };
+    updateSize();
+
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Re-fit when switching selected image or resizing while in fit mode
+  useEffect(() => {
+    if (!item) return;
+    if (zoomMode === 'fit') {
+      const fit = computeFitTransform(
+        paneSize.width,
+        paneSize.height,
+        item.width,
+        item.height
+      );
+      setScale(fit.scale);
+      setPan({ x: fit.x, y: fit.y });
+    }
+  }, [item?.id, item?.width, item?.height, paneSize.width, paneSize.height, zoomMode, computeFitTransform]);
+
+  // Reset to Fit when picking a different image
+  useEffect(() => {
+    setZoomMode('fit');
+  }, [item?.id]);
+
+  const applyZoomAtCenter = (targetScale: number) => {
+    const clamped = Math.max(0.05, Math.min(16, targetScale));
+    const cx = paneSize.width / 2;
+    const cy = paneSize.height / 2;
+    const imgX = (cx - pan.x) / scale;
+    const imgY = (cy - pan.y) / scale;
+    setZoomMode('custom');
+    setScale(clamped);
+    setPan({
+      x: cx - imgX * clamped,
+      y: cy - imgY * clamped,
+    });
+  };
+
+  const handleFit = () => {
+    setZoomMode('fit');
+    const fit = computeFitTransform(paneSize.width, paneSize.height, imgWidth, imgHeight);
+    setScale(fit.scale);
+    setPan({ x: fit.x, y: fit.y });
+  };
+
+  const handleOneToOne = () => {
+    applyZoomAtCenter(1);
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!item) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cursorX = e.clientX - rect.left;
+    const cursorY = e.clientY - rect.top;
+
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const nextScale = Math.max(0.05, Math.min(16, scale * factor));
+    const imgX = (cursorX - pan.x) / scale;
+    const imgY = (cursorY - pan.y) / scale;
+
+    setZoomMode('custom');
+    setScale(nextScale);
+    setPan({
+      x: cursorX - imgX * nextScale,
+      y: cursorY - imgY * nextScale,
+    });
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!item || e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: pan.x,
+      origPanY: pan.y,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    setZoomMode('custom');
+    setPan({
+      x: dragRef.current.origPanX + dx,
+      y: dragRef.current.origPanY + dy,
+    });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragRef.current.active) {
+      dragRef.current.active = false;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  if (!item) {
+    return (
+      <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col items-center justify-center p-8 text-center">
+        <div className="max-w-md space-y-3">
+          <h2 className="font-display text-lg font-semibold text-[#E6EAF0]">
+            Side-by-Side Compression Inspector
+          </h2>
+          <p className="text-sm text-[#8E97A4] leading-relaxed">
+            Add ComfyUI images or output folders on the left to inspect original vs. compressed pixels side-by-side at 1:1 native zoom and verify embedded workflow preservation.
+          </p>
+          <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[#6B7482] font-mono">
+            <span>PNG tEXt/iTXt</span>
+            <span aria-hidden="true">·</span>
+            <span>JPEG APP1 EXIF</span>
+            <span aria-hidden="true">·</span>
+            <span>AVIF ISOBMFF Exif</span>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  const hasConverted = Boolean(item.convertedUrl);
+  const sizeDiffBytes =
+    item.convertedSize !== undefined ? item.sourceSize - item.convertedSize : null;
+  const sizeDiffPct =
+    item.convertedSize !== undefined && item.sourceSize > 0
+      ? ((item.sourceSize - item.convertedSize) / item.sourceSize) * 100
+      : null;
+
+  const zoomPercent = Math.round(scale * 100);
+  const pixelated = scale >= 2;
+
+  return (
+    <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0">
+      {/* Comparator Toolbar */}
+      <div className="h-12 shrink-0 border-b border-[#262C36] bg-[#101318] px-4 flex items-center justify-between gap-4">
+        {/* Left: File & Size Comparison */}
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="text-xs font-medium text-[#E6EAF0] truncate max-w-[220px]">
+            {item.name}
+          </span>
+          <span className="text-xs font-mono text-[#8E97A4] shrink-0">
+            {item.width}×{item.height}
+          </span>
+          {sizeDiffBytes !== null && sizeDiffPct !== null && (
+            <span
+              className={`text-xs font-mono shrink-0 ${
+                sizeDiffBytes >= 0 ? 'text-[#22C55E]' : 'text-[#F59E0B]'
+              }`}
+            >
+              {formatBytes(item.sourceSize)} → {formatBytes(item.convertedSize!)} (
+              {sizeDiffBytes >= 0 ? '-' : '+'}
+              {Math.abs(sizeDiffPct).toFixed(1)}%)
+            </span>
+          )}
+        </div>
+
+        {/* Right: Synchronized Zoom & Inspection Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenMetadata}
+            className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#232934] border border-[#2A303C] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer mr-1"
+            title="Inspect extracted ComfyUI workflow & prompt metadata"
+          >
+            <FileCode2 className="w-3.5 h-3.5 text-[#4A9EFF]" />
+            Metadata
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCheckerboard((v) => !v)}
+            className={`p-1.5 rounded-md border transition-colors cursor-pointer ${
+              checkerboard
+                ? 'bg-[#4A9EFF]/15 border-[#4A9EFF]/50 text-[#4A9EFF]'
+                : 'bg-[#1A1E26] border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0]'
+            }`}
+            title="Toggle transparency checkerboard"
+          >
+            <Grid className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5">
+            <button
+              type="button"
+              onClick={handleFit}
+              className={`px-2 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                zoomMode === 'fit'
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1">
+                <Maximize2 className="w-3 h-3" />
+                Fit
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOneToOne}
+              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                zoomMode === 'custom' && Math.abs(scale - 1) < 0.01
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title="1:1 native pixel zoom (100%)"
+            >
+              1:1
+            </button>
+            <button
+              type="button"
+              onClick={() => applyZoomAtCenter(2)}
+              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                zoomMode === 'custom' && Math.abs(scale - 2) < 0.01
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+            >
+              200%
+            </button>
+            <button
+              type="button"
+              onClick={() => applyZoomAtCenter(4)}
+              className={`px-2 py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                zoomMode === 'custom' && Math.abs(scale - 4) < 0.01
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+            >
+              400%
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => applyZoomAtCenter(scale / 1.25)}
+            className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+            title="Zoom out"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <span className="w-12 text-center text-xs font-mono text-[#E6EAF0]">
+            {zoomPercent}%
+          </span>
+          <button
+            type="button"
+            onClick={() => applyZoomAtCenter(scale * 1.25)}
+            className="p-1.5 rounded-md bg-[#1A1E26] border border-[#2A303C] text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+            title="Zoom in"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Synchronized Side-by-Side Panes */}
+      <div className="flex-1 min-h-0 grid grid-cols-2 divide-x divide-[#262C36]">
+        {/* Left Pane: Original */}
+        <div className="relative flex flex-col min-h-0 overflow-hidden">
+          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">
+            <span className="font-medium text-[#E6EAF0]">
+              Original · {item.sourceFormat.toUpperCase()}
+            </span>
+            <span className="font-mono text-[#8E97A4]">
+              {formatBytes(item.sourceSize)}
+            </span>
+          </div>
+          <div
+            ref={leftPaneRef}
+            onWheel={handleWheel}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+              checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+            }`}
+          >
+            <img
+              src={item.sourceUrl}
+              alt={`Original ${item.name}`}
+              draggable={false}
+              referrerPolicy="no-referrer"
+              style={{
+                width: `${item.width}px`,
+                height: `${item.height}px`,
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                transformOrigin: '0 0',
+                imageRendering: pixelated ? 'pixelated' : 'auto',
+              }}
+              className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+            />
+          </div>
+        </div>
+
+        {/* Right Pane: Converted */}
+        <div className="relative flex flex-col min-h-0 overflow-hidden">
+          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">
+            <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5">
+              <span>
+                Converted
+                {item.convertedFormat
+                  ? ` · ${item.convertedFormat.toUpperCase()}`
+                  : ''}
+              </span>
+              {item.metadataVerified && hasConverted && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E]">
+                  <CheckCircle2 className="w-3 h-3" />
+                  Workflow Verified
+                </span>
+              )}
+            </span>
+            <span className="font-mono text-[#8E97A4]">
+              {item.convertedSize !== undefined
+                ? `${item.convertedWidth ?? item.width}×${item.convertedHeight ?? item.height} · ${formatBytes(item.convertedSize)}`
+                : 'Not converted'}
+            </span>
+          </div>
+
+          {hasConverted ? (
+            <div
+              onWheel={handleWheel}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+                checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+              }`}
+            >
+              <img
+                src={item.convertedUrl}
+                alt={`Converted ${item.name}`}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={{
+                  width: `${item.width}px`,
+                  height: `${item.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transformOrigin: '0 0',
+                  imageRendering: pixelated ? 'pixelated' : 'auto',
+                }}
+                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+              />
+            </div>
+          ) : (
+            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                No converted preview yet
+              </p>
+              <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
+                Convert this image to inspect compressed output pixel-for-pixel against the original at 1:1 zoom.
+              </p>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onConvertSingle(item)}
+                className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                Convert Preview
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Subtle Bottom Helper Strip */}
+      <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between text-[11px] text-[#6B7482]">
+        <span>Drag either pane to pan synchronously · Scroll wheel to zoom</span>
+        <span className="font-mono">
+          {item.metadata.hasWorkflow
+            ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`
+            : 'No ComfyUI workflow detected'}
+        </span>
+      </div>
+    </main>
+  );
+};

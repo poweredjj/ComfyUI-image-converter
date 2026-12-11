@@ -1,0 +1,98 @@
+export type TargetFormat = 'avif' | 'jpeg' | 'png';
+export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
+
+export interface ComfyMetadata {
+  workflowJson?: string;
+  promptJson?: string;
+  parameters?: string;
+  extraTextChunks: Record<string, string>;
+  hasWorkflow: boolean;
+  hasPrompt: boolean;
+  rawContainer: string;
+  nodeCount?: number;
+  detectedModel?: string;
+  totalMetadataBytes: number;
+}
+
+export interface AvifSettings {
+  quality: number; // 1..100
+  speed: number; // 0..10 (0 = slowest/best, 10 = fastest)
+  subsample: '420' | '444';
+  lossless: boolean;
+}
+
+export interface JpegSettings {
+  quality: number; // 1..100
+  progressive: boolean;
+  subsample: '420' | '444';
+}
+
+export interface PngSettings {
+  mode: 'lossless' | 'quantized';
+  maxColors: number; // 16..256 when quantized
+  stripNonComfyChunks: boolean;
+}
+
+export interface CompressionSettings {
+  format: TargetFormat;
+  avif: AvifSettings;
+  jpeg: JpegSettings;
+  png: PngSettings;
+  resizeScale: 1 | 0.75 | 0.5;
+  concurrency: 1 | 2 | 4;
+}
+
+export type ConversionStatus =
+  | 'idle'
+  | 'queued'
+  | 'converting'
+  | 'converted'
+  | 'warning'
+  | 'error';
+
+export interface ImageQueueItem {
+  id: string;
+  name: string;
+  relativePath: string;
+  sourceFile: File;
+  sourceUrl: string;
+  sourceFormat: SourceFormat;
+  sourceSize: number;
+  width: number;
+  height: number;
+  metadata: ComfyMetadata;
+  status: ConversionStatus;
+  statusMessage?: string;
+  convertedBlob?: Blob;
+  convertedUrl?: string;
+  convertedFormat?: TargetFormat;
+  convertedSize?: number;
+  convertedWidth?: number;
+  convertedHeight?: number;
+  metadataVerified: boolean;
+  settingsSignature?: string;
+}
+
+export interface OperationState {
+  active: boolean;
+  kind: 'idle' | 'scanning' | 'converting' | 'zipping';
+  label: string;
+  completed: number;
+  total: number;
+  currentFileName: string;
+}
+
+export interface StorageSummary {
+  convertedSourceBytes: number;
+  convertedOutputBytes: number;
+  actualNetDeltaBytes: number; // positive = saved, negative = added
+  actualDeltaPercent: number;
+  convertedCount: number;
+  estimatedTotalSourceBytes: number;
+  estimatedTotalOutputBytes: number;
+  estimatedNetDeltaBytes: number; // positive = saved, negative = added
+  estimatedDeltaPercent: number;
+  estimatedBpp: number;
+  isEstimating: boolean;
+  sampleFormat: TargetFormat;
+}
