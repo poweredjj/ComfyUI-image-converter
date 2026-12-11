@@ -7,15 +7,16 @@ import {
   injectJpegMetadata,
   injectPngMetadata,
 } from './comfyMetadata';
+import { getSettingsSignature } from './settingsStorage';
 import type {
   ComfyMetadata,
   CompressionSettings,
   TargetFormat,
 } from '../types/converter';
 
-export interface EncodedResult {
-  blob: Blob;
-  bytes: Uint8Array;
+export interface WorkerEncodedPayload {
+  buffer: ArrayBuffer;
+  mimeType: string;
   width: number;
   height: number;
   format: TargetFormat;
@@ -23,7 +24,11 @@ export interface EncodedResult {
   warningMessage?: string;
 }
 
-function getMimeType(format: TargetFormat): string {
+const SAMPLE_SIZE = 192;
+let cachedSampleImageData: ImageData | null = null;
+const bppCache = new Map<string, number>();
+
+export function getTargetMimeType(format: TargetFormat): string {
   switch (format) {
     case 'avif':
       return 'image/avif';
@@ -34,7 +39,7 @@ function getMimeType(format: TargetFormat): string {
   }
 }
 
-export async function decodeFileToImageData(
+export async function decodeFileToImageDataWorkerSafe(
   file: File,
   resizeScale: number
 ): Promise<{ imageData: ImageData; width: number; height: number }> {
@@ -42,6 +47,22 @@ export async function decodeFileToImageData(
   const targetWidth = Math.max(1, Math.round(bitmap.width * resizeScale));
   const targetHeight = Math.max(1, Math.round(bitmap.height * resizeScale));
 
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(targetWidth, targetHeight);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      bitmap.close();
+      throw new Error('Unable to acquire OffscreenCanvas 2D context');
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+    bitmap.close();
+    const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
+    return { imageData, width: targetWidth, height: targetHeight };
+  }
+
+  // Fallback for environments without OffscreenCanvas (only possible on main thread)
   const canvas = document.createElement('canvas');
   canvas.width = targetWidth;
   canvas.height = targetHeight;
@@ -50,12 +71,10 @@ export async function decodeFileToImageData(
     bitmap.close();
     throw new Error('Unable to acquire 2D canvas context');
   }
-
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
   bitmap.close();
-
   const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
   return { imageData, width: targetWidth, height: targetHeight };
 }
@@ -65,6 +84,15 @@ async function encodeViaCanvasFallback(
   mime: string,
   quality01: number
 ): Promise<Uint8Array> {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(imageData.width, imageData.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('OffscreenCanvas unavailable');
+    ctx.putImageData(imageData, 0, 0);
+    const blob = await canvas.convertToBlob({ type: mime, quality: quality01 });
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = imageData.width;
   canvas.height = imageData.height;
@@ -82,7 +110,7 @@ async function encodeViaCanvasFallback(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-export async function encodeRawImageData(
+export async function encodeRawImageDataCore(
   imageData: ImageData,
   settings: CompressionSettings
 ): Promise<Uint8Array> {
@@ -97,7 +125,6 @@ export async function encodeRawImageData(
       });
       return new Uint8Array(buffer);
     } catch {
-      // Fallback to native canvas AVIF encoder if available in browser
       return encodeViaCanvasFallback(
         imageData,
         'image/avif',
@@ -124,7 +151,6 @@ export async function encodeRawImageData(
     }
   }
 
-  // PNG via UPNG-js (lossless cnum=0 or quantized palette)
   const cnum = settings.png.mode === 'quantized' ? settings.png.maxColors : 0;
   const rgbaCopy = new Uint8Array(imageData.data.length);
   rgbaCopy.set(imageData.data);
@@ -137,17 +163,17 @@ export async function encodeRawImageData(
   return new Uint8Array(pngArrayBuffer);
 }
 
-export async function convertComfyImage(
+export async function convertComfyImageCore(
   sourceFile: File,
   metadata: ComfyMetadata,
   settings: CompressionSettings
-): Promise<EncodedResult> {
-  const { imageData, width, height } = await decodeFileToImageData(
+): Promise<WorkerEncodedPayload> {
+  const { imageData, width, height } = await decodeFileToImageDataWorkerSafe(
     sourceFile,
     settings.resizeScale
   );
 
-  const rawEncoded = await encodeRawImageData(imageData, settings);
+  const rawEncoded = await encodeRawImageDataCore(imageData, settings);
 
   let finalBytes: Uint8Array = rawEncoded;
   let warningMessage: string | undefined;
@@ -168,7 +194,6 @@ export async function convertComfyImage(
     finalBytes = injectAvifMetadata(rawEncoded, metadata);
   }
 
-  // Round-trip metadata verification on the actual converted binary
   let metadataVerified = true;
   if (metadata.hasWorkflow || metadata.hasPrompt || metadata.parameters) {
     const verify = extractComfyMetadata(
@@ -187,15 +212,73 @@ export async function convertComfyImage(
 
   const copied = new Uint8Array(finalBytes.length);
   copied.set(finalBytes);
-  const blob = new Blob([copied.buffer], { type: getMimeType(settings.format) });
 
   return {
-    blob,
-    bytes: finalBytes,
+    buffer: copied.buffer,
+    mimeType: getTargetMimeType(settings.format),
     width,
     height,
     format: settings.format,
     metadataVerified,
     warningMessage,
   };
+}
+
+function getInternalCalibrationSample(): ImageData {
+  if (cachedSampleImageData) return cachedSampleImageData;
+
+  const data = new Uint8ClampedArray(SAMPLE_SIZE * SAMPLE_SIZE * 4);
+  for (let y = 0; y < SAMPLE_SIZE; y++) {
+    for (let x = 0; x < SAMPLE_SIZE; x++) {
+      const idx = (y * SAMPLE_SIZE + x) * 4;
+      const nx = x / SAMPLE_SIZE;
+      const ny = y / SAMPLE_SIZE;
+
+      const dx = nx - 0.45;
+      const dy = ny - 0.4;
+      const radial = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy) * 1.8);
+      const wave =
+        Math.sin(nx * 24) * Math.cos(ny * 20) * 18 +
+        Math.sin((nx + ny) * 42) * 10;
+      const edgeMask = nx > 0.28 && nx < 0.72 && ny > 0.25 && ny < 0.78 ? 1 : 0;
+      const hash = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+      const grain = ((hash - Math.floor(hash)) - 0.5) * 14;
+
+      data[idx] = Math.min(
+        255,
+        Math.max(0, 42 + radial * 150 + edgeMask * 38 + wave + grain)
+      );
+      data[idx + 1] = Math.min(
+        255,
+        Math.max(0, 48 + ny * 95 + radial * 85 + edgeMask * 18 + wave * 0.6 + grain)
+      );
+      data[idx + 2] = Math.min(
+        255,
+        Math.max(0, 65 + (1 - nx) * 110 + radial * 70 - edgeMask * 12 + grain)
+      );
+      data[idx + 3] = 255;
+    }
+  }
+
+  cachedSampleImageData = new ImageData(data, SAMPLE_SIZE, SAMPLE_SIZE);
+  return cachedSampleImageData;
+}
+
+export async function measureSampleBytesPerPixelCore(
+  settings: CompressionSettings
+): Promise<number> {
+  const sig = getSettingsSignature(settings);
+  const cached = bppCache.get(sig);
+  if (cached !== undefined) return cached;
+
+  const sample = getInternalCalibrationSample();
+  const sampleBytes = await encodeRawImageDataCore(sample, {
+    ...settings,
+    resizeScale: 1,
+  });
+
+  const payloadBytes = Math.max(256, sampleBytes.length - 350);
+  const bpp = payloadBytes / (SAMPLE_SIZE * SAMPLE_SIZE);
+  bppCache.set(sig, bpp);
+  return bpp;
 }

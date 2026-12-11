@@ -133,51 +133,63 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                       : 'hover:bg-[#171B22]'
                   }`}
                 >
-                  {/* Name Column */}
-                  <div className="min-w-0 pr-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`text-xs font-medium truncate ${
-                          isSelected ? 'text-white' : 'text-[#E6EAF0]'
-                        }`}
-                        title={item.relativePath}
-                      >
-                        {item.name}
-                      </span>
+                  {/* Thumbnail + Name Column */}
+                  <div className="min-w-0 pr-2 flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-md overflow-hidden shrink-0 bg-[#0B0D11] border border-[#242A33]">
+                      <img
+                        src={item.sourceUrl}
+                        alt={item.name}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
                     </div>
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#8E97A4] font-mono truncate">
-                      <span>{formatBytes(item.sourceSize)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {item.metadata.hasWorkflow
-                          ? 'Workflow'
-                          : item.metadata.hasPrompt
-                            ? 'Prompt'
-                            : 'No workflow'}
-                      </span>
-                      {deltaText ? (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className={
-                              (item.convertedSize ?? 0) <= item.sourceSize
-                                ? 'text-[#22C55E]'
-                                : 'text-[#F59E0B]'
-                            }
-                          >
-                            {deltaText}
-                          </span>
-                        </>
-                      ) : null}
-                    </div>
-                    {hasFolder && (
-                      <div
-                        className="text-[10px] text-[#6B7482] truncate"
-                        title={folderPrefix}
-                      >
-                        {folderPrefix}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`text-xs font-medium truncate ${
+                            isSelected ? 'text-white' : 'text-[#E6EAF0]'
+                          }`}
+                          title={item.relativePath}
+                        >
+                          {item.name}
+                        </span>
                       </div>
-                    )}
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#8E97A4] font-mono truncate">
+                        <span>{formatBytes(item.sourceSize)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {item.metadata.hasWorkflow
+                            ? 'Workflow'
+                            : item.metadata.hasPrompt
+                              ? 'Prompt'
+                              : 'No workflow'}
+                        </span>
+                        {deltaText ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                (item.convertedSize ?? 0) <= item.sourceSize
+                                  ? 'text-[#22C55E]'
+                                  : 'text-[#F59E0B]'
+                              }
+                            >
+                              {deltaText}
+                            </span>
+                          </>
+                        ) : null}
+                      </div>
+                      {hasFolder && (
+                        <div
+                          className="text-[10px] text-[#6B7482] truncate"
+                          title={folderPrefix}
+                        >
+                          {folderPrefix}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Converted Column (checkmark if yes) */}

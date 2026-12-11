@@ -6,15 +6,16 @@ import { QueuePanel } from './components/QueuePanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
-import { extractComfyMetadata } from './lib/comfyMetadata';
 import {
   type DiscoveredFile,
-  readImageDimensions,
   replaceExtension,
   scanDataTransfer,
   scanFileList,
 } from './lib/fileScanner';
-import { convertComfyImage } from './lib/imageEncoder';
+import {
+  convertImageInWorker,
+  inspectImageInWorker,
+} from './lib/workerPool';
 import {
   DEFAULT_SETTINGS,
   getSettingsSignature,
@@ -176,15 +177,8 @@ export default function App() {
         const batchResults = await Promise.all(
           slice.map(async ({ file, relativePath }) => {
             try {
-              const buffer = new Uint8Array(await file.arrayBuffer());
-              const { format, metadata } = extractComfyMetadata(
-                buffer,
-                file.name
-              );
-              const dims = await readImageDimensions(file).catch(() => ({
-                width: 1024,
-                height: 1024,
-              }));
+              const { format, metadata, width, height } =
+                await inspectImageInWorker(file, settings.concurrency);
               const sourceUrl = URL.createObjectURL(file);
               const item: ImageQueueItem = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
@@ -194,8 +188,8 @@ export default function App() {
                 sourceUrl,
                 sourceFormat: format,
                 sourceSize: file.size,
-                width: dims.width,
-                height: dims.height,
+                width,
+                height,
                 metadata,
                 status: 'idle',
                 metadataVerified: false,
@@ -232,7 +226,7 @@ export default function App() {
 
       setOperation(IDLE_OPERATION);
     },
-    []
+    [settings.concurrency]
   );
 
   const handleDropDataTransfer = useCallback(
@@ -301,6 +295,7 @@ export default function App() {
       item: ImageQueueItem,
       activeSettings: CompressionSettings,
       sig: string,
+      channel: 'preview' | 'batch',
       abortIfStaleSig = false
     ) => {
       setItems((prev) =>
@@ -312,10 +307,11 @@ export default function App() {
       );
 
       try {
-        const result = await convertComfyImage(
+        const result = await convertImageInWorker(
           item.sourceFile,
           item.metadata,
-          activeSettings
+          activeSettings,
+          channel
         );
         if (abortIfStaleSig && sig !== latestSigRef.current) {
           return;
@@ -367,10 +363,10 @@ export default function App() {
   const handleConvertSingle = async (item: ImageQueueItem) => {
     if (operation.active) return;
     const sig = getSettingsSignature(settings);
-    await convertItemWithSettings(item, settings, sig);
+    await convertItemWithSettings(item, settings, sig, 'preview');
   };
 
-  // Automatically generate/update preview whenever selected image or settings change
+  // Automatically generate/update preview in background worker whenever selected image or settings change
   const currentSettingsSig = getSettingsSignature(settings);
   useEffect(() => {
     if (operation.active || !selectedId) return;
@@ -384,7 +380,6 @@ export default function App() {
       return;
     }
 
-    // Immediate on first preview for newly selected image; short debounce when tweaking sliders
     const delay = target.convertedUrl ? 220 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsRef.current.find((it) => it.id === selectedId);
@@ -395,7 +390,13 @@ export default function App() {
       ) {
         return;
       }
-      void convertItemWithSettings(latest, settings, currentSettingsSig, true);
+      void convertItemWithSettings(
+        latest,
+        settings,
+        currentSettingsSig,
+        'preview',
+        true
+      );
     }, delay);
 
     return () => window.clearTimeout(timer);
@@ -405,7 +406,6 @@ export default function App() {
     if (operation.active || items.length === 0) return;
 
     const sig = getSettingsSignature(settings);
-    // Prioritize unconverted/stale items; if all are already converted under current settings, reconvert all
     const staleOrPending = items.filter(
       (it) =>
         (it.status !== 'converted' && it.status !== 'warning') ||
@@ -447,7 +447,7 @@ export default function App() {
           currentFileName: target.name,
         }));
 
-        await convertItemWithSettings(target, settings, sig);
+        await convertItemWithSettings(target, settings, sig, 'batch');
         completed++;
 
         setOperation((prev) => ({
