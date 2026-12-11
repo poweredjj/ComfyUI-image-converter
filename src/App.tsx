@@ -17,6 +17,7 @@ import {
   BatchCancelledError,
   cancelThumbnailsForIds,
   convertImageInWorker,
+  detectComputeCapabilitiesInWorker,
   enqueueThumbnailInWorker,
   inspectImageInWorker,
   setBatchConversionPriority,
@@ -33,6 +34,7 @@ import {
 } from './lib/storageEstimator';
 import type {
   CompressionSettings,
+  ComputeCapabilities,
   ImageQueueItem,
   OperationState,
 } from './types/converter';
@@ -67,9 +69,12 @@ export default function App() {
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
 
-  // Calibrated internal sample estimate state
+  // Calibrated internal sample estimate & worker GPU capabilities
   const [estimatedBpp, setEstimatedBpp] = useState<number>(0.18);
   const [isEstimating, setIsEstimating] = useState<boolean>(true);
+  const [capabilities, setCapabilities] = useState<ComputeCapabilities | null>(
+    null
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -87,6 +92,21 @@ export default function App() {
       folderInputRef.current.setAttribute('webkitdirectory', '');
       folderInputRef.current.setAttribute('directory', '');
     }
+  }, []);
+
+  // Probe worker GPU/WebCodecs capabilities once on mount
+  useEffect(() => {
+    let active = true;
+    void detectComputeCapabilitiesInWorker()
+      .then((caps) => {
+        if (active) setCapabilities(caps);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Persist compression settings to localStorage whenever changed
@@ -118,7 +138,8 @@ export default function App() {
     };
   }, [
     settings.format,
-    settings.avif.quality,
+    settings.engine,
+    settings.avif.crf,
     settings.avif.speed,
     settings.avif.subsample,
     settings.avif.lossless,
@@ -654,14 +675,58 @@ export default function App() {
 
     let completed = 0;
     const total = targets.length;
+    const totalPixels = targets.reduce(
+      (sum, it) =>
+        sum +
+        Math.max(
+          1,
+          it.width * it.height * settings.resizeScale * settings.resizeScale
+        ),
+      0
+    );
+    let completedPixels = 0;
+    const startedAt = Date.now();
+    let currentFileName = targets[0]?.name || '';
+
+    const computeTiming = () => {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedSeconds = elapsedMs / 1000;
+      let etaSeconds: number | null = null;
+      if (completed > 0 && completedPixels > 0) {
+        const remainingPixels = Math.max(0, totalPixels - completedPixels);
+        const msPerPixel = elapsedMs / completedPixels;
+        etaSeconds = (remainingPixels * msPerPixel) / 1000;
+      }
+      return { elapsedSeconds, etaSeconds };
+    };
+
     setOperation({
       active: true,
       kind: 'converting',
-      label: `Converting batch to ${settings.format.toUpperCase()}`,
+      label: `Converting (${settings.engine.toUpperCase()}) to ${settings.format.toUpperCase()}`,
       completed: 0,
       total,
-      currentFileName: targets[0]?.name || '',
+      currentFileName,
+      startedAt,
+      elapsedSeconds: 0,
+      etaSeconds: null,
     });
+
+    const etaTimer = window.setInterval(() => {
+      if (cancelBatchRef.current) return;
+      const { elapsedSeconds, etaSeconds } = computeTiming();
+      setOperation((prev) =>
+        prev.active && prev.kind === 'converting'
+          ? {
+              ...prev,
+              completed,
+              currentFileName,
+              elapsedSeconds,
+              etaSeconds,
+            }
+          : prev
+      );
+    }, 500);
 
     let cursor = 0;
     const workerCount = Math.min(settings.concurrency, targets.length);
@@ -672,18 +737,29 @@ export default function App() {
         const target = targets[index];
         if (!target) break;
 
+        currentFileName = target.name;
         setOperation((prev) => ({
           ...prev,
-          currentFileName: target.name,
+          currentFileName,
         }));
 
         await convertItemWithSettings(target, settings, sig, 'batch');
         completed++;
+        completedPixels += Math.max(
+          1,
+          target.width *
+            target.height *
+            settings.resizeScale *
+            settings.resizeScale
+        );
 
+        const { elapsedSeconds, etaSeconds } = computeTiming();
         setOperation((prev) => ({
           ...prev,
           completed,
           currentFileName: target.name,
+          elapsedSeconds,
+          etaSeconds,
         }));
       }
     };
@@ -692,6 +768,7 @@ export default function App() {
     try {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     } finally {
+      window.clearInterval(etaTimer);
       setBatchConversionPriority(false);
     }
 
@@ -926,6 +1003,7 @@ export default function App() {
         <SettingsPanel
           settings={settings}
           storageSummary={storageSummary}
+          capabilities={capabilities}
           isBusy={operation.active}
           onChange={handleSettingsChange}
           onReset={handleResetSettings}

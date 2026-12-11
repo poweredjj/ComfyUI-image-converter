@@ -1,12 +1,13 @@
 import type { CompressionSettings } from '../types/converter';
 
-const STORAGE_KEY = 'comfyui_image_converter_settings_v1';
+const STORAGE_KEY = 'comfyui_image_converter_settings_v2';
+const LEGACY_STORAGE_KEY = 'comfyui_image_converter_settings_v1';
 
 export const DEFAULT_SETTINGS: CompressionSettings = {
   format: 'avif',
   avif: {
-    quality: 72,
-    speed: 6,
+    crf: 18,
+    speed: 8,
     subsample: '420',
     lossless: false,
   },
@@ -21,7 +22,8 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
     stripNonComfyChunks: false,
   },
   resizeScale: 1,
-  concurrency: 2,
+  concurrency: 4,
+  engine: 'gpu',
   thumbnailSize: 'm',
   splitDirection: 'vertical',
 };
@@ -29,8 +31,35 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
 export function loadSettings(): CompressionSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      // Carry over non-compression UI preferences from v1 if present, applying new compression defaults (AVIF + CRF 18)
+      const legacyRaw = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        return {
+          ...DEFAULT_SETTINGS,
+          thumbnailSize:
+            legacy.thumbnailSize === 's' ||
+            legacy.thumbnailSize === 'm' ||
+            legacy.thumbnailSize === 'l'
+              ? legacy.thumbnailSize
+              : DEFAULT_SETTINGS.thumbnailSize,
+          splitDirection:
+            legacy.splitDirection === 'vertical' ||
+            legacy.splitDirection === 'horizontal'
+              ? legacy.splitDirection
+              : DEFAULT_SETTINGS.splitDirection,
+        };
+      }
+      return DEFAULT_SETTINGS;
+    }
     const parsed = JSON.parse(raw);
+    const rawCrf = parsed?.avif?.crf;
+    const clampedCrf =
+      typeof rawCrf === 'number' && Number.isFinite(rawCrf)
+        ? Math.max(0, Math.min(63, Math.round(rawCrf)))
+        : DEFAULT_SETTINGS.avif.crf;
+
     return {
       format:
         parsed.format === 'avif' || parsed.format === 'jpeg' || parsed.format === 'png'
@@ -39,6 +68,7 @@ export function loadSettings(): CompressionSettings {
       avif: {
         ...DEFAULT_SETTINGS.avif,
         ...(parsed.avif || {}),
+        crf: clampedCrf,
       },
       jpeg: {
         ...DEFAULT_SETTINGS.jpeg,
@@ -55,9 +85,16 @@ export function loadSettings(): CompressionSettings {
           ? parsed.resizeScale
           : DEFAULT_SETTINGS.resizeScale,
       concurrency:
-        parsed.concurrency === 1 || parsed.concurrency === 2 || parsed.concurrency === 4
+        parsed.concurrency === 1 ||
+        parsed.concurrency === 2 ||
+        parsed.concurrency === 4 ||
+        parsed.concurrency === 8
           ? parsed.concurrency
           : DEFAULT_SETTINGS.concurrency,
+      engine:
+        parsed.engine === 'gpu' || parsed.engine === 'cpu'
+          ? parsed.engine
+          : DEFAULT_SETTINGS.engine,
       thumbnailSize:
         parsed.thumbnailSize === 's' ||
         parsed.thumbnailSize === 'm' ||
@@ -85,6 +122,7 @@ export function saveSettings(settings: CompressionSettings): void {
 export function getSettingsSignature(settings: CompressionSettings): string {
   return JSON.stringify({
     format: settings.format,
+    engine: settings.engine,
     avif: settings.avif,
     jpeg: settings.jpeg,
     png: settings.png,

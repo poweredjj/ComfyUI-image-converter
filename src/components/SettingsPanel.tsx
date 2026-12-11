@@ -1,8 +1,9 @@
 import React from 'react';
-import { RotateCcw, ShieldCheck } from 'lucide-react';
+import { Cpu, RotateCcw, ShieldCheck, Zap } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
 import type {
   CompressionSettings,
+  ComputeCapabilities,
   StorageSummary,
   TargetFormat,
 } from '../types/converter';
@@ -10,6 +11,7 @@ import type {
 interface SettingsPanelProps {
   settings: CompressionSettings;
   storageSummary: StorageSummary;
+  capabilities: ComputeCapabilities | null;
   isBusy: boolean;
   onChange: (next: CompressionSettings) => void;
   onReset: () => void;
@@ -18,6 +20,7 @@ interface SettingsPanelProps {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   settings,
   storageSummary,
+  capabilities,
   isBusy,
   onChange,
   onReset,
@@ -76,6 +79,62 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         </div>
 
+        {/* Compute Engine Switcher (GPU vs CPU) */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-[#8E97A4]">Compute Engine</span>
+            <span className="text-[10px] font-mono text-[#6B7482]">
+              {settings.engine === 'gpu'
+                ? capabilities?.hasHardwareAv1
+                  ? 'WebGL2 + HW AV1'
+                  : capabilities?.hasWebGL2
+                    ? 'WebGL2 + Native'
+                    : 'Native Accelerated'
+                : 'WASM Multi-Thread'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onChange({ ...settings, engine: 'gpu' })}
+              className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 flex items-center justify-center gap-1.5 ${
+                settings.engine === 'gpu'
+                  ? 'bg-[#252C38] text-[#4A9EFF]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title="Use WebGL2 GPU scaling, zero-readback canvas, WebCodecs AV1, and native browser encoders"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              GPU
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onChange({ ...settings, engine: 'cpu' })}
+              className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 flex items-center justify-center gap-1.5 ${
+                settings.engine === 'cpu'
+                  ? 'bg-[#252C38] text-[#E6EAF0]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title="Use deterministic CPU WebAssembly encoders (libaom, MozJPEG, UPNG)"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              CPU (WASM)
+            </button>
+          </div>
+          <p className="text-[10px] text-[#6B7482] leading-relaxed">
+            {settings.engine === 'gpu'
+              ? settings.format === 'avif' &&
+                !settings.avif.lossless &&
+                !capabilities?.hasWebCodecsAv1 &&
+                !capabilities?.hasNativeAvifBlob
+                ? 'WebGL2 scaling active. Browser lacks WebCodecs AV1; AVIF uses fast WASM fallback.'
+                : 'Uses WebGL2 GPU scaling & hardware/native codecs for maximum speed.'
+              : 'Uses software WASM codecs (supports MozJPEG progressive, quantized PNG, lossless AVIF).'}
+          </p>
+        </div>
+
         {/* AVIF Controls */}
         {settings.format === 'avif' && (
           <div className="space-y-4">
@@ -97,32 +156,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             {!settings.avif.lossless && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#8E97A4]">Quality</span>
+                  <span className="text-[#8E97A4]">CRF (Constant Rate Factor)</span>
                   <span className="font-mono text-[#E6EAF0]">
-                    {settings.avif.quality}
+                    {settings.avif.crf}
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={15}
-                  max={100}
+                  min={0}
+                  max={63}
                   step={1}
-                  value={settings.avif.quality}
+                  value={settings.avif.crf}
                   onChange={(e) =>
                     onChange({
                       ...settings,
                       avif: {
                         ...settings.avif,
-                        quality: Number(e.target.value),
+                        crf: Number(e.target.value),
                       },
                     })
                   }
                   className="w-full studio-slider"
                 />
                 <div className="flex justify-between text-[10px] text-[#6B7482]">
-                  <span>Smallest</span>
-                  <span>Balanced (70–80)</span>
-                  <span>Archival</span>
+                  <span>0 (Lossless)</span>
+                  <span>18 (Default)</span>
+                  <span>63 (Smallest)</span>
                 </div>
               </div>
             )}
@@ -412,8 +471,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <span className="block text-xs text-[#8E97A4]">
               Batch Concurrency
             </span>
-            <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-              {([1, 2, 4] as const).map((c) => (
+            <div className="grid grid-cols-4 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+              {([1, 2, 4, 8] as const).map((c) => (
                 <button
                   key={c}
                   type="button"

@@ -1,12 +1,14 @@
 import { extractComfyMetadata } from '../lib/comfyMetadata';
 import {
   convertComfyImageCore,
+  detectComputeCapabilitiesCore,
   generateThumbnailCore,
   measureSampleBytesPerPixelCore,
 } from '../lib/encodeCore';
 import type {
   ComfyMetadata,
   CompressionSettings,
+  ComputeCapabilities,
   SourceFormat,
 } from '../types/converter';
 
@@ -33,6 +35,10 @@ export type WorkerRequest =
       type: 'thumbnail';
       file: File;
       maxDim?: number;
+    }
+  | {
+      id: number;
+      type: 'capabilities';
     };
 
 export type WorkerResponse =
@@ -75,6 +81,12 @@ export type WorkerResponse =
         buffer: ArrayBuffer;
         mimeType: string;
       };
+    }
+  | {
+      id: number;
+      type: 'capabilities';
+      ok: true;
+      capabilities: ComputeCapabilities;
     }
   | {
       id: number;
@@ -149,6 +161,18 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         payload,
       };
       (self as unknown as Worker).postMessage(response, [payload.buffer]);
+      return;
+    }
+
+    if (msg.type === 'capabilities') {
+      const capabilities = await detectComputeCapabilitiesCore();
+      const response: WorkerResponse = {
+        id: msg.id,
+        type: 'capabilities',
+        ok: true,
+        capabilities,
+      };
+      (self as unknown as Worker).postMessage(response);
     }
   } catch (err) {
     const response: WorkerResponse = {

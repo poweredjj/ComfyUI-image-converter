@@ -1,6 +1,7 @@
 import { extractComfyMetadata } from './comfyMetadata';
 import {
   convertComfyImageCore,
+  detectComputeCapabilitiesCore,
   generateThumbnailCore,
   measureSampleBytesPerPixelCore,
 } from './encodeCore';
@@ -8,6 +9,7 @@ import { readImageDimensions } from './fileScanner';
 import type {
   ComfyMetadata,
   CompressionSettings,
+  ComputeCapabilities,
   SourceFormat,
   TargetFormat,
 } from '../types/converter';
@@ -102,7 +104,7 @@ class ManagedWorker {
 let nextRequestId = 1;
 let previewWorker: ManagedWorker | null = null;
 const batchWorkers: ManagedWorker[] = [];
-const MAX_BATCH_WORKERS = 4;
+const MAX_BATCH_WORKERS = 8;
 
 // Priority gate: image conversions (preview & batch) and metadata reads take priority over thumbnails
 let activeHighPriorityTasks = 0;
@@ -293,6 +295,18 @@ export async function estimateBppInWorker(
     throw new Error('Unexpected worker estimate response');
   }
   return res.bpp;
+}
+
+export async function detectComputeCapabilitiesInWorker(): Promise<ComputeCapabilities> {
+  if (!supportsWorkers()) {
+    return detectComputeCapabilitiesCore();
+  }
+  const worker = getPreviewWorker();
+  const res = await worker.run({ type: 'capabilities' }, nextRequestId++);
+  if (res.type !== 'capabilities' || !res.ok) {
+    return detectComputeCapabilitiesCore();
+  }
+  return res.capabilities;
 }
 
 export async function inspectImageInWorker(

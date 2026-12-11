@@ -2,6 +2,14 @@ export type TargetFormat = 'avif' | 'jpeg' | 'png';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
 export type ThumbnailSize = 's' | 'm' | 'l';
 export type SplitDirection = 'vertical' | 'horizontal';
+export type ComputeEngine = 'gpu' | 'cpu';
+
+export interface ComputeCapabilities {
+  hasWebGL2: boolean;
+  hasWebCodecsAv1: boolean;
+  hasHardwareAv1: boolean;
+  hasNativeAvifBlob: boolean;
+}
 
 export interface ComfyMetadata {
   workflowJson?: string;
@@ -17,7 +25,7 @@ export interface ComfyMetadata {
 }
 
 export interface AvifSettings {
-  quality: number; // 1..100
+  crf: number; // 0..63 (lower = higher quality, default 18)
   speed: number; // 0..10 (0 = slowest/best, 10 = fastest)
   subsample: '420' | '444';
   lossless: boolean;
@@ -41,7 +49,8 @@ export interface CompressionSettings {
   jpeg: JpegSettings;
   png: PngSettings;
   resizeScale: 1 | 0.75 | 0.5;
-  concurrency: 1 | 2 | 4;
+  concurrency: 1 | 2 | 4 | 8;
+  engine: ComputeEngine;
   thumbnailSize: ThumbnailSize;
   splitDirection: SplitDirection;
 }
@@ -94,6 +103,9 @@ export interface OperationState {
   completed: number;
   total: number;
   currentFileName: string;
+  startedAt?: number;
+  elapsedSeconds?: number;
+  etaSeconds?: number | null;
 }
 
 export interface StorageSummary {

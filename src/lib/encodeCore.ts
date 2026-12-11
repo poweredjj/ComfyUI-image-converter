@@ -11,6 +11,7 @@ import { getSettingsSignature } from './settingsStorage';
 import type {
   ComfyMetadata,
   CompressionSettings,
+  ComputeCapabilities,
   TargetFormat,
 } from '../types/converter';
 
@@ -27,6 +28,24 @@ export interface WorkerEncodedPayload {
 const SAMPLE_SIZE = 192;
 let cachedSampleImageData: ImageData | null = null;
 const bppCache = new Map<string, number>();
+let cachedCapabilities: ComputeCapabilities | null = null;
+
+// Persistent per-worker WebGL2 resources (avoids exhausting browser WebGL contexts)
+interface WebGL2Pipeline {
+  canvas: OffscreenCanvas;
+  gl: WebGL2RenderingContext;
+  program: WebGLProgram;
+  texture: WebGLTexture;
+  vao: WebGLVertexArrayObject;
+}
+
+let glPipeline: WebGL2Pipeline | null = null;
+let glPipelineFailed = false;
+
+export function avifCrfToQuality(crf: number): number {
+  const clamped = Math.max(0, Math.min(63, crf));
+  return Math.max(0, Math.min(100, Math.round(100 - (clamped / 63) * 100)));
+}
 
 export function getTargetMimeType(format: TargetFormat): string {
   switch (format) {
@@ -38,6 +57,556 @@ export function getTargetMimeType(format: TargetFormat): string {
       return 'image/png';
   }
 }
+
+function getWebGL2Pipeline(width: number, height: number): WebGL2Pipeline | null {
+  if (glPipelineFailed || typeof OffscreenCanvas === 'undefined') {
+    return null;
+  }
+
+  if (!glPipeline) {
+    try {
+      const canvas = new OffscreenCanvas(width, height);
+      const gl = canvas.getContext('webgl2', {
+        alpha: true,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance',
+      });
+      if (!gl) {
+        glPipelineFailed = true;
+        return null;
+      }
+
+      const vsSrc = `#version 300 es
+        in vec2 aPos;
+        out vec2 vUv;
+        void main() {
+          gl_Position = vec4(aPos, 0.0, 1.0);
+          vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        }
+      `;
+      const fsSrc = `#version 300 es
+        precision highp float;
+        uniform sampler2D uTex;
+        in vec2 vUv;
+        out vec4 outColor;
+        void main() {
+          outColor = texture(uTex, vUv);
+        }
+      `;
+
+      const compileShader = (type: number, source: string) => {
+        const shader = gl.createShader(type);
+        if (!shader) throw new Error('Shader allocation failed');
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          const info = gl.getShaderInfoLog(shader);
+          gl.deleteShader(shader);
+          throw new Error(info || 'Shader compile failed');
+        }
+        return shader;
+      };
+
+      const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+      const program = gl.createProgram();
+      if (!program) throw new Error('Program allocation failed');
+      gl.attachShader(program, vs);
+      gl.attachShader(program, fs);
+      gl.linkProgram(program);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program) || 'Program link failed');
+      }
+
+      const vao = gl.createVertexArray();
+      const vbo = gl.createBuffer();
+      const texture = gl.createTexture();
+      if (!vao || !vbo || !texture) {
+        throw new Error('WebGL resource creation failed');
+      }
+
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+        gl.STATIC_DRAW
+      );
+      const loc = gl.getAttribLocation(program, 'aPos');
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+
+      glPipeline = { canvas, gl, program, texture, vao };
+    } catch {
+      glPipelineFailed = true;
+      return null;
+    }
+  }
+
+  if (glPipeline.canvas.width !== width) glPipeline.canvas.width = width;
+  if (glPipeline.canvas.height !== height) glPipeline.canvas.height = height;
+  return glPipeline;
+}
+
+function renderBitmapOnGpuCanvas(
+  bitmap: ImageBitmap,
+  targetWidth: number,
+  targetHeight: number
+): OffscreenCanvas | null {
+  const pipe = getWebGL2Pipeline(targetWidth, targetHeight);
+  if (!pipe) return null;
+
+  const { canvas, gl, program, texture, vao } = pipe;
+  const isDownscale = targetWidth < bitmap.width || targetHeight < bitmap.height;
+
+  gl.viewport(0, 0, targetWidth, targetHeight);
+  gl.disable(gl.BLEND);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  if (isDownscale) {
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  } else {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  }
+
+  gl.useProgram(program);
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindVertexArray(null);
+  gl.finish();
+
+  return canvas;
+}
+
+function renderBitmapOn2DOffscreenCanvas(
+  bitmap: ImageBitmap,
+  targetWidth: number,
+  targetHeight: number
+): OffscreenCanvas {
+  const canvas = new OffscreenCanvas(targetWidth, targetHeight);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Unable to acquire OffscreenCanvas 2D context');
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+  return canvas;
+}
+
+export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabilities> {
+  if (cachedCapabilities) return cachedCapabilities;
+
+  let hasWebGL2 = false;
+  let hasNativeAvifBlob = false;
+  let hasWebCodecsAv1 = false;
+  let hasHardwareAv1 = false;
+
+  if (typeof OffscreenCanvas !== 'undefined') {
+    try {
+      const c = new OffscreenCanvas(16, 16);
+      const gl = c.getContext('webgl2');
+      hasWebGL2 = Boolean(gl);
+    } catch {
+      hasWebGL2 = false;
+    }
+
+    try {
+      const c = new OffscreenCanvas(16, 16);
+      const ctx = c.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#4A9EFF';
+        ctx.fillRect(0, 0, 16, 16);
+        const blob = await c.convertToBlob({ type: 'image/avif', quality: 0.75 });
+        hasNativeAvifBlob = blob.type === 'image/avif';
+      }
+    } catch {
+      hasNativeAvifBlob = false;
+    }
+  }
+
+  if (typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined') {
+    const probes: Array<{
+      codec: string;
+      hardwareAcceleration: HardwareAcceleration;
+    }> = [
+      { codec: 'av01.0.08M.08', hardwareAcceleration: 'prefer-hardware' },
+      { codec: 'av01.0.04M.08', hardwareAcceleration: 'prefer-hardware' },
+    ];
+    for (const cfg of probes) {
+      try {
+        const res = await VideoEncoder.isConfigSupported({
+          codec: cfg.codec,
+          width: 512,
+          height: 512,
+          bitrate: 800_000,
+          framerate: 1,
+          hardwareAcceleration: cfg.hardwareAcceleration,
+        });
+        if (res.supported) {
+          hasHardwareAv1 = true;
+          hasWebCodecsAv1 = true;
+          break;
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    if (!hasWebCodecsAv1) {
+      try {
+        const res = await VideoEncoder.isConfigSupported({
+          codec: 'av01.0.08M.08',
+          width: 512,
+          height: 512,
+          bitrate: 800_000,
+          framerate: 1,
+          hardwareAcceleration: 'no-preference',
+        });
+        if (res.supported) {
+          hasWebCodecsAv1 = true;
+        }
+      } catch {
+        hasWebCodecsAv1 = false;
+      }
+    }
+  }
+
+  cachedCapabilities = {
+    hasWebGL2,
+    hasWebCodecsAv1,
+    hasHardwareAv1,
+    hasNativeAvifBlob,
+  };
+  return cachedCapabilities;
+}
+
+// ============================================================================
+// Minimal Spec-Compliant ISOBMFF AVIF Muxer for WebCodecs AV1 Keyframes
+// ============================================================================
+
+function u32be(val: number): Uint8Array {
+  return new Uint8Array([
+    (val >>> 24) & 0xff,
+    (val >>> 16) & 0xff,
+    (val >>> 8) & 0xff,
+    val & 0xff,
+  ]);
+}
+
+function u16be(val: number): Uint8Array {
+  return new Uint8Array([(val >>> 8) & 0xff, val & 0xff]);
+}
+
+function asciiBytes(str: string): Uint8Array {
+  const out = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) {
+    out[i] = str.charCodeAt(i) & 0xff;
+  }
+  return out;
+}
+
+function concatArrays(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function makeBox(type: string, ...parts: Uint8Array[]): Uint8Array {
+  const body = concatArrays(parts);
+  return concatArrays([u32be(8 + body.length), asciiBytes(type), body]);
+}
+
+function makeFullBox(
+  type: string,
+  version: number,
+  flags: number,
+  ...parts: Uint8Array[]
+): Uint8Array {
+  const vf = new Uint8Array([
+    version & 0xff,
+    (flags >>> 16) & 0xff,
+    (flags >>> 8) & 0xff,
+    flags & 0xff,
+  ]);
+  return makeBox(type, vf, ...parts);
+}
+
+function buildAvifFromAv1Frame(
+  av1FrameBytes: Uint8Array,
+  width: number,
+  height: number,
+  av1CConfigBytes?: Uint8Array | null,
+  profile = 0,
+  levelIdx = 8
+): Uint8Array {
+  const ftyp = makeBox(
+    'ftyp',
+    asciiBytes('avif'),
+    u32be(0),
+    asciiBytes('avif'),
+    asciiBytes('mif1'),
+    asciiBytes('miaf'),
+    asciiBytes('MA1B')
+  );
+
+  const hdlr = makeFullBox(
+    'hdlr',
+    0,
+    0,
+    u32be(0),
+    asciiBytes('pict'),
+    new Uint8Array(12),
+    new Uint8Array([0])
+  );
+
+  const pitm = makeFullBox('pitm', 0, 0, u16be(1));
+
+  const infe = makeFullBox(
+    'infe',
+    2,
+    0,
+    u16be(1),
+    u16be(0),
+    asciiBytes('av01'),
+    asciiBytes('Image\0')
+  );
+  const iinf = makeFullBox('iinf', 0, 0, u16be(1), infe);
+
+  const ispe = makeFullBox('ispe', 0, 0, u32be(width), u32be(height));
+  const pixi = makeFullBox('pixi', 0, 0, new Uint8Array([3, 8, 8, 8]));
+
+  const rawAv1C =
+    av1CConfigBytes && av1CConfigBytes.length >= 4
+      ? av1CConfigBytes
+      : new Uint8Array([
+          0x81,
+          ((profile & 0x07) << 5) | (levelIdx & 0x1f),
+          profile === 1 ? 0x00 : 0x0c,
+          0x00,
+        ]);
+  const av1C = makeBox('av1C', rawAv1C);
+
+  const ipco = makeBox('ipco', ispe, pixi, av1C);
+  const ipma = makeFullBox(
+    'ipma',
+    0,
+    0,
+    u32be(1),
+    u16be(1),
+    new Uint8Array([3, 0x01, 0x02, 0x83])
+  );
+  const iprp = makeBox('iprp', ipco, ipma);
+
+  const buildMeta = (mdatDataOffset: number) => {
+    const iloc = makeFullBox(
+      'iloc',
+      0,
+      0,
+      new Uint8Array([0x44, 0x00]),
+      u16be(1),
+      u16be(1),
+      u16be(0),
+      u16be(1),
+      u32be(mdatDataOffset),
+      u32be(av1FrameBytes.length)
+    );
+    return makeFullBox('meta', 0, 0, hdlr, pitm, iloc, iinf, iprp);
+  };
+
+  // First pass to compute exact byte length of meta box, then populate true mdat data offset
+  const probeMeta = buildMeta(0);
+  const mdatDataOffset = ftyp.length + probeMeta.length + 8;
+  const finalMeta = buildMeta(mdatDataOffset);
+  const mdat = makeBox('mdat', av1FrameBytes);
+
+  return concatArrays([ftyp, finalMeta, mdat]);
+}
+
+async function encodeCanvasWithWebCodecsAv1(
+  source: OffscreenCanvas | ImageBitmap,
+  width: number,
+  height: number,
+  crf: number,
+  subsample: '420' | '444'
+): Promise<Uint8Array | null> {
+  if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+    return null;
+  }
+
+  const pixels = width * height;
+  const levelIdx = pixels <= 921_600 ? 4 : pixels <= 2_228_224 ? 8 : 12;
+  const levelHex = levelIdx === 4 ? '04' : levelIdx === 8 ? '08' : '12';
+  const profile = subsample === '444' ? 1 : 0;
+  const codecCandidates =
+    profile === 1
+      ? [`av01.1.${levelHex}M.08`, `av01.0.${levelHex}M.08`]
+      : [`av01.0.${levelHex}M.08`, 'av01.0.13M.08'];
+
+  const accelOrder: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  const clampedCrf = Math.max(0, Math.min(63, crf));
+  const qIndex = Math.max(1, Math.min(255, Math.round((clampedCrf / 63) * 255)));
+  const qualityEquiv = avifCrfToQuality(clampedCrf);
+  const fallbackBitrate = Math.max(
+    250_000,
+    Math.round(pixels * (qualityEquiv / 100) * 1.8)
+  );
+
+  let chosenConfig: VideoEncoderConfig | null = null;
+  let usesQuantizer = false;
+
+  for (const accel of accelOrder) {
+    for (const codec of codecCandidates) {
+      try {
+        const qCfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrateMode: 'quantizer',
+          framerate: 1,
+          hardwareAcceleration: accel,
+        };
+        const supQ = await VideoEncoder.isConfigSupported(qCfg);
+        if (supQ.supported && supQ.config) {
+          chosenConfig = supQ.config;
+          usesQuantizer = true;
+          break;
+        }
+      } catch {
+        // ignore unsupported config
+      }
+
+      try {
+        const bCfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrate: fallbackBitrate,
+          framerate: 1,
+          hardwareAcceleration: accel,
+        };
+        const supB = await VideoEncoder.isConfigSupported(bCfg);
+        if (supB.supported && supB.config) {
+          chosenConfig = supB.config;
+          usesQuantizer = false;
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (chosenConfig) break;
+  }
+
+  if (!chosenConfig) return null;
+
+  let frame: VideoFrame | null = null;
+  let encoder: VideoEncoder | null = null;
+
+  try {
+    let encodedBytes: Uint8Array | null = null;
+    let av1CDesc: Uint8Array | null = null;
+    let encodeError: Error | null = null;
+
+    encoder = new VideoEncoder({
+      output: (chunk, metadata) => {
+        const out = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(out);
+        encodedBytes = out;
+        const desc = metadata?.decoderConfig?.description;
+        if (desc) {
+          if (ArrayBuffer.isView(desc)) {
+            const viewCopy = new Uint8Array(desc.byteLength);
+            viewCopy.set(new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength));
+            av1CDesc = viewCopy;
+          } else {
+            const bufCopy = new Uint8Array(desc.byteLength);
+            bufCopy.set(new Uint8Array(desc));
+            av1CDesc = bufCopy;
+          }
+        }
+      },
+      error: (err) => {
+        encodeError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+
+    encoder.configure(chosenConfig);
+    frame = new VideoFrame(source, { timestamp: 0 });
+    const encodeOptions: VideoEncoderEncodeOptions & { av1?: { quantizer: number } } =
+      usesQuantizer
+        ? { keyFrame: true, av1: { quantizer: qIndex } }
+        : { keyFrame: true };
+
+    encoder.encode(frame, encodeOptions);
+    await encoder.flush();
+
+    if (encodeError || !encodedBytes) {
+      return null;
+    }
+
+    const usedProfile = chosenConfig.codec.startsWith('av01.1') ? 1 : 0;
+    const avifBytes = buildAvifFromAv1Frame(
+      encodedBytes,
+      width,
+      height,
+      av1CDesc,
+      usedProfile,
+      levelIdx
+    );
+
+    // Round-trip sanity check with browser decoder to guarantee valid AVIF output
+    const checkBuffer = new ArrayBuffer(avifBytes.byteLength);
+    new Uint8Array(checkBuffer).set(avifBytes);
+    const checkBmp = await createImageBitmap(
+      new Blob([checkBuffer], { type: 'image/avif' })
+    );
+    const ok = checkBmp.width === width && checkBmp.height === height;
+    checkBmp.close();
+
+    return ok ? avifBytes : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      frame?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (encoder && encoder.state !== 'closed') {
+        encoder.close();
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ============================================================================
+// Standard Canvas / CPU ImageData Decoding & Encoding Paths
+// ============================================================================
 
 export async function decodeFileToImageDataWorkerSafe(
   file: File,
@@ -54,15 +623,16 @@ export async function decodeFileToImageDataWorkerSafe(
       bitmap.close();
       throw new Error('Unable to acquire OffscreenCanvas 2D context');
     }
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    if (resizeScale !== 1) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+    }
     ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
     bitmap.close();
     const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
     return { imageData, width: targetWidth, height: targetHeight };
   }
 
-  // Fallback for environments without OffscreenCanvas (only possible on main thread)
   const canvas = document.createElement('canvas');
   canvas.width = targetWidth;
   canvas.height = targetHeight;
@@ -71,18 +641,36 @@ export async function decodeFileToImageDataWorkerSafe(
     bitmap.close();
     throw new Error('Unable to acquire 2D canvas context');
   }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  if (resizeScale !== 1) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+  }
   ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
   bitmap.close();
   const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
   return { imageData, width: targetWidth, height: targetHeight };
 }
 
+async function encodeViaOffscreenBlobStrict(
+  canvas: OffscreenCanvas,
+  mime: string,
+  quality01?: number
+): Promise<Uint8Array | null> {
+  try {
+    const blob = await canvas.convertToBlob({ type: mime, quality: quality01 });
+    if (blob.type !== mime) {
+      return null;
+    }
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
 async function encodeViaCanvasFallback(
   imageData: ImageData,
   mime: string,
-  quality01: number
+  quality01?: number
 ): Promise<Uint8Array> {
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(imageData.width, imageData.height);
@@ -115,9 +703,10 @@ export async function encodeRawImageDataCore(
   settings: CompressionSettings
 ): Promise<Uint8Array> {
   if (settings.format === 'avif') {
+    const mappedQuality = avifCrfToQuality(settings.avif.crf);
     try {
       const buffer = await encodeAvif(imageData, {
-        quality: settings.avif.lossless ? 100 : settings.avif.quality,
+        quality: settings.avif.lossless ? 100 : mappedQuality,
         speed: settings.avif.speed,
         subsample: settings.avif.subsample === '444' || settings.avif.lossless ? 3 : 1,
         lossless: settings.avif.lossless,
@@ -128,7 +717,7 @@ export async function encodeRawImageDataCore(
       return encodeViaCanvasFallback(
         imageData,
         'image/avif',
-        settings.avif.quality / 100
+        mappedQuality / 100
       );
     }
   }
@@ -163,17 +752,101 @@ export async function encodeRawImageDataCore(
   return new Uint8Array(pngArrayBuffer);
 }
 
+async function encodeFastGpuPath(
+  sourceFile: File,
+  settings: CompressionSettings
+): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+  if (typeof OffscreenCanvas === 'undefined') {
+    return null;
+  }
+
+  // Quantized PNG & lossless AVIF require exact palette/lossless CPU encoders
+  if (
+    (settings.format === 'png' && settings.png.mode === 'quantized') ||
+    (settings.format === 'avif' && settings.avif.lossless)
+  ) {
+    return null;
+  }
+
+  const bitmap = await createImageBitmap(sourceFile);
+  const width = Math.max(1, Math.round(bitmap.width * settings.resizeScale));
+  const height = Math.max(1, Math.round(bitmap.height * settings.resizeScale));
+
+  try {
+    // Render on GPU WebGL2 canvas (with mipmap hardware downscale when scaled) or 2D OffscreenCanvas
+    const gpuCanvas =
+      renderBitmapOnGpuCanvas(bitmap, width, height) ??
+      renderBitmapOn2DOffscreenCanvas(bitmap, width, height);
+
+    if (settings.format === 'png') {
+      const pngBytes = await encodeViaOffscreenBlobStrict(gpuCanvas, 'image/png');
+      if (pngBytes) return { bytes: pngBytes, width, height };
+      return null;
+    }
+
+    if (settings.format === 'jpeg') {
+      const jpegBytes = await encodeViaOffscreenBlobStrict(
+        gpuCanvas,
+        'image/jpeg',
+        settings.jpeg.quality / 100
+      );
+      if (jpegBytes) return { bytes: jpegBytes, width, height };
+      return null;
+    }
+
+    if (settings.format === 'avif') {
+      const mappedQuality = avifCrfToQuality(settings.avif.crf);
+      const nativeAvif = await encodeViaOffscreenBlobStrict(
+        gpuCanvas,
+        'image/avif',
+        mappedQuality / 100
+      );
+      if (nativeAvif) return { bytes: nativeAvif, width, height };
+
+      const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
+        gpuCanvas,
+        width,
+        height,
+        settings.avif.crf,
+        settings.avif.subsample
+      );
+      if (webCodecsAvif) return { bytes: webCodecsAvif, width, height };
+      return null;
+    }
+
+    return null;
+  } finally {
+    bitmap.close();
+  }
+}
+
 export async function convertComfyImageCore(
   sourceFile: File,
   metadata: ComfyMetadata,
   settings: CompressionSettings
 ): Promise<WorkerEncodedPayload> {
-  const { imageData, width, height } = await decodeFileToImageDataWorkerSafe(
-    sourceFile,
-    settings.resizeScale
-  );
+  let rawEncoded: Uint8Array | null = null;
+  let width = 0;
+  let height = 0;
 
-  const rawEncoded = await encodeRawImageDataCore(imageData, settings);
+  if (settings.engine === 'gpu') {
+    const gpuResult = await encodeFastGpuPath(sourceFile, settings);
+    if (gpuResult) {
+      rawEncoded = gpuResult.bytes;
+      width = gpuResult.width;
+      height = gpuResult.height;
+    }
+  }
+
+  if (!rawEncoded) {
+    const decoded = await decodeFileToImageDataWorkerSafe(
+      sourceFile,
+      settings.resizeScale
+    );
+    width = decoded.width;
+    height = decoded.height;
+    rawEncoded = await encodeRawImageDataCore(decoded.imageData, settings);
+  }
 
   let finalBytes: Uint8Array = rawEncoded;
   let warningMessage: string | undefined;
@@ -272,10 +945,54 @@ export async function measureSampleBytesPerPixelCore(
   if (cached !== undefined) return cached;
 
   const sample = getInternalCalibrationSample();
-  const sampleBytes = await encodeRawImageDataCore(sample, {
-    ...settings,
-    resizeScale: 1,
-  });
+  let sampleBytes: Uint8Array | null = null;
+
+  if (
+    settings.engine === 'gpu' &&
+    typeof OffscreenCanvas !== 'undefined' &&
+    !(settings.format === 'png' && settings.png.mode === 'quantized') &&
+    !(settings.format === 'avif' && settings.avif.lossless)
+  ) {
+    const canvas = new OffscreenCanvas(SAMPLE_SIZE, SAMPLE_SIZE);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.putImageData(sample, 0, 0);
+      if (settings.format === 'png') {
+        sampleBytes = await encodeViaOffscreenBlobStrict(canvas, 'image/png');
+      } else if (settings.format === 'jpeg') {
+        sampleBytes = await encodeViaOffscreenBlobStrict(
+          canvas,
+          'image/jpeg',
+          settings.jpeg.quality / 100
+        );
+      } else if (settings.format === 'avif') {
+        const mappedQuality = avifCrfToQuality(settings.avif.crf);
+        sampleBytes =
+          (await encodeViaOffscreenBlobStrict(
+            canvas,
+            'image/avif',
+            mappedQuality / 100
+          )) ??
+          (await encodeCanvasWithWebCodecsAv1(
+            canvas,
+            SAMPLE_SIZE,
+            SAMPLE_SIZE,
+            settings.avif.crf,
+            settings.avif.subsample
+          ));
+      }
+    }
+  }
+
+  if (!sampleBytes) {
+    // Keep estimation sample snappy even when user sets max AVIF effort (speed 0)
+    const fastSampleSettings: CompressionSettings = {
+      ...settings,
+      resizeScale: 1,
+      avif: { ...settings.avif, speed: Math.max(settings.avif.speed, 6) },
+    };
+    sampleBytes = await encodeRawImageDataCore(sample, fastSampleSettings);
+  }
 
   const payloadBytes = Math.max(256, sampleBytes.length - 350);
   const bpp = payloadBytes / (SAMPLE_SIZE * SAMPLE_SIZE);
@@ -339,4 +1056,3 @@ export async function generateThumbnailCore(
   });
   return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/jpeg' };
 }
-

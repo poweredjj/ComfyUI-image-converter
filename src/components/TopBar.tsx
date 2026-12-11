@@ -12,6 +12,17 @@ interface TopBarProps {
   onCancelOperation: () => void;
 }
 
+function formatDurationCompact(totalSec: number): string {
+  const sec = Math.max(0, Math.round(totalSec));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return `${mins}m ${remSec.toString().padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m`;
+}
+
 export const TopBar: React.FC<TopBarProps> = ({
   operation,
   totalItems,
@@ -25,6 +36,18 @@ export const TopBar: React.FC<TopBarProps> = ({
     operation.total > 0
       ? Math.min(100, Math.round((operation.completed / operation.total) * 100))
       : 0;
+
+  const etaLabel =
+    operation.kind === 'converting'
+      ? operation.etaSeconds !== undefined && operation.etaSeconds !== null
+        ? `~${formatDurationCompact(operation.etaSeconds)} left`
+        : 'Estimating ETA...'
+      : null;
+
+  const elapsedLabel =
+    operation.kind === 'converting' && operation.elapsedSeconds !== undefined
+      ? formatDurationCompact(operation.elapsedSeconds)
+      : null;
 
   return (
     <header className="h-14 shrink-0 border-b border-[#262C36] bg-[#13161C] px-5 flex items-center justify-between gap-8">
@@ -54,6 +77,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                   {operation.total > 0
                     ? `${operation.completed}/${operation.total} · ${pct}%`
                     : `${operation.completed} found`}
+                  {etaLabel ? (
+                    <span className="text-[#E6EAF0]"> · {etaLabel}</span>
+                  ) : null}
+                  {elapsedLabel ? (
+                    <span className="text-[#6B7482]"> ({elapsedLabel})</span>
+                  ) : null}
                 </span>
               </div>
               <div className="h-1.5 w-full bg-[#1F242D] rounded-full overflow-hidden">
