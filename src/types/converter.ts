@@ -1,6 +1,7 @@
 export type TargetFormat = 'avif' | 'jpeg' | 'png';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
 export type ThumbnailSize = 's' | 'm' | 'l';
+export type SplitDirection = 'vertical' | 'horizontal';
 
 export interface ComfyMetadata {
   workflowJson?: string;
@@ -42,6 +43,7 @@ export interface CompressionSettings {
   resizeScale: 1 | 0.75 | 0.5;
   concurrency: 1 | 2 | 4;
   thumbnailSize: ThumbnailSize;
+  splitDirection: SplitDirection;
 }
 
 export type ConversionStatus =

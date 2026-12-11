@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Columns2,
   FileCode2,
   Grid,
   Loader2,
   Maximize2,
   Play,
+  Rows2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
-import type { ImageQueueItem } from '../types/converter';
+import type { ImageQueueItem, SplitDirection } from '../types/converter';
 
 interface SideBySideComparatorProps {
   item: ImageQueueItem | null;
   isBusy: boolean;
+  splitDirection: SplitDirection;
+  onSplitDirectionChange: (direction: SplitDirection) => void;
   onConvertSingle: (item: ImageQueueItem) => void;
   onOpenMetadata: () => void;
 }
@@ -22,6 +26,8 @@ interface SideBySideComparatorProps {
 export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   item,
   isBusy,
+  splitDirection,
+  onSplitDirectionChange,
   onConvertSingle,
   onOpenMetadata,
 }) => {
@@ -76,7 +82,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     return () => observer.disconnect();
   }, [hasItem]);
 
-  // Re-fit when switching selected image or resizing while in fit mode
+  // Re-fit when switching selected image, toggling split direction, or resizing while in fit mode
   useEffect(() => {
     if (!item) return;
     if (zoomMode === 'fit') {
@@ -87,7 +93,16 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       setScale(fit.scale);
       setPan({ x: fit.x, y: fit.y });
     }
-  }, [item?.id, item?.width, item?.height, paneSize.width, paneSize.height, zoomMode, computeFitTransform]);
+  }, [
+    item?.id,
+    item?.width,
+    item?.height,
+    paneSize.width,
+    paneSize.height,
+    splitDirection,
+    zoomMode,
+    computeFitTransform,
+  ]);
 
   // Reset to Fit when picking a different image
   useEffect(() => {
@@ -222,7 +237,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   return (
     <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0">
       {/* Comparator Toolbar */}
-      <div className="h-12 shrink-0 border-b border-[#262C36] bg-[#101318] px-4 flex items-center justify-between gap-4">
+      <div className="min-h-12 py-1.5 shrink-0 border-b border-[#262C36] bg-[#101318] px-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
         {/* Left: File & Size Comparison */}
         <div className="flex items-center gap-3 min-w-0">
           <span className="text-xs font-medium text-[#E6EAF0] truncate max-w-[220px]">
@@ -245,7 +260,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
 
         {/* Right: Synchronized Zoom & Inspection Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
             onClick={onOpenMetadata}
@@ -268,6 +283,39 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           >
             <Grid className="w-3.5 h-3.5" />
           </button>
+
+          <div
+            className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5"
+            role="group"
+            aria-label="Split layout direction"
+          >
+            <button
+              type="button"
+              onClick={() => onSplitDirectionChange('vertical')}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                splitDirection === 'vertical'
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title="Vertical split (side-by-side)"
+              aria-label="Vertical split"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onSplitDirectionChange('horizontal')}
+              className={`p-1 rounded transition-colors cursor-pointer ${
+                splitDirection === 'horizontal'
+                  ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                  : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+              }`}
+              title="Horizontal split (top & bottom)"
+              aria-label="Horizontal split"
+            >
+              <Rows2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
           <div className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5">
             <button
@@ -342,8 +390,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
       </div>
 
-      {/* Synchronized Side-by-Side Panes */}
-      <div className="flex-1 min-h-0 grid grid-cols-2 divide-x divide-[#262C36]">
+      {/* Synchronized Split Panes */}
+      <div
+        className={`flex-1 min-h-0 grid ${
+          splitDirection === 'vertical'
+            ? 'grid-cols-2 divide-x divide-[#262C36]'
+            : 'grid-rows-2 divide-y divide-[#262C36]'
+        }`}
+      >
         {/* Left Pane: Original */}
         <div className="relative flex flex-col min-h-0 overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between text-xs">

@@ -23,6 +23,7 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   resizeScale: 1,
   concurrency: 2,
   thumbnailSize: 'm',
+  splitDirection: 'vertical',
 };
 
 export function loadSettings(): CompressionSettings {
@@ -63,6 +64,10 @@ export function loadSettings(): CompressionSettings {
         parsed.thumbnailSize === 'l'
           ? parsed.thumbnailSize
           : DEFAULT_SETTINGS.thumbnailSize,
+      splitDirection:
+        parsed.splitDirection === 'vertical' || parsed.splitDirection === 'horizontal'
+          ? parsed.splitDirection
+          : DEFAULT_SETTINGS.splitDirection,
     };
   } catch {
     return DEFAULT_SETTINGS;

@@ -915,6 +915,10 @@ export default function App() {
         <SideBySideComparator
           item={selectedItem}
           isBusy={operation.active}
+          splitDirection={settings.splitDirection}
+          onSplitDirectionChange={(splitDirection) =>
+            setSettings((prev) => ({ ...prev, splitDirection }))
+          }
           onConvertSingle={handleConvertSingle}
           onOpenMetadata={() => setMetadataModalOpen(true)}
         />
