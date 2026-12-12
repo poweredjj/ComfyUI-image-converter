@@ -1,5 +1,8 @@
 import JSZip from 'jszip';
-import { extractComfyMetadata } from './comfyMetadata';
+import {
+  extractComfyMetadata,
+  extractImageDimensionsFromBytes,
+} from './comfyMetadata';
 import {
   convertComfyImageCore,
   detectComputeCapabilitiesCore,
@@ -55,8 +58,12 @@ type WorkerRequestPayload = DistributiveOmit<WorkerRequest, 'id'>;
 
 class ManagedWorker {
   private worker: Worker;
-  private pending = new Map<number, PendingTask>();
+  private pending = new Map<
+    number,
+    PendingTask & { timer?: ReturnType<typeof setTimeout> }
+  >();
   public activeCount = 0;
+  public dead = false;
 
   constructor() {
     this.worker = new Worker(
@@ -67,6 +74,7 @@ class ManagedWorker {
       const res = event.data;
       const task = this.pending.get(res.id);
       if (!task) return;
+      if (task.timer !== undefined) clearTimeout(task.timer);
       this.pending.delete(res.id);
       this.activeCount = Math.max(0, this.activeCount - 1);
       if (res.ok) {
@@ -75,29 +83,80 @@ class ManagedWorker {
         task.reject(new Error(res.error));
       }
     };
-    this.worker.onerror = (err) => {
-      const error = new Error(err.message || 'Background worker error');
+    const failAll = (message: string) => {
+      this.dead = true;
+      const error = new Error(message);
       for (const task of this.pending.values()) {
+        if (task.timer !== undefined) clearTimeout(task.timer);
         task.reject(error);
       }
       this.pending.clear();
       this.activeCount = 0;
     };
+    this.worker.onerror = (err) => {
+      failAll(err.message || 'Background worker error');
+    };
+    this.worker.onmessageerror = () => {
+      failAll('Worker message deserialization failed');
+    };
   }
 
-  run(req: WorkerRequestPayload, nextId: number): Promise<WorkerResponse> {
+  run(
+    req: WorkerRequestPayload,
+    nextId: number,
+    timeoutMs?: number
+  ): Promise<WorkerResponse> {
+    if (this.dead) {
+      return Promise.reject(new Error('Background worker is no longer active'));
+    }
     this.activeCount++;
     const fullReq = { ...req, id: nextId } as WorkerRequest;
     return new Promise((resolve, reject) => {
-      this.pending.set(nextId, { resolve, reject });
-      this.worker.postMessage(fullReq);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const pendingTask = this.pending.get(nextId);
+          if (!pendingTask) return;
+          this.pending.delete(nextId);
+          this.activeCount = Math.max(0, this.activeCount - 1);
+          this.dead = true;
+          try {
+            this.worker.terminate();
+          } catch {
+            // ignore
+          }
+          for (const other of this.pending.values()) {
+            if (other.timer !== undefined) clearTimeout(other.timer);
+            other.reject(new Error('Background worker timed out'));
+          }
+          this.pending.clear();
+          this.activeCount = 0;
+          reject(new Error('Background worker timed out'));
+        }, timeoutMs);
+      }
+      this.pending.set(nextId, { resolve, reject, timer });
+      try {
+        this.worker.postMessage(fullReq);
+      } catch (err) {
+        if (timer !== undefined) clearTimeout(timer);
+        this.pending.delete(nextId);
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        this.dead = true;
+        reject(err instanceof Error ? err : new Error('Failed to post message to worker'));
+      }
     });
   }
 
   terminate(reason: string): void {
-    this.worker.terminate();
+    this.dead = true;
+    try {
+      this.worker.terminate();
+    } catch {
+      // ignore
+    }
     const err = new BatchCancelledError(reason);
     for (const task of this.pending.values()) {
+      if (task.timer !== undefined) clearTimeout(task.timer);
       task.reject(err);
     }
     this.pending.clear();
@@ -129,7 +188,7 @@ function supportsWorkers(): boolean {
 }
 
 function getPreviewWorker(): ManagedWorker {
-  if (!previewWorker) {
+  if (!previewWorker || previewWorker.dead) {
     previewWorker = new ManagedWorker();
   }
   return previewWorker;
@@ -137,6 +196,11 @@ function getPreviewWorker(): ManagedWorker {
 
 function getLeastBusyBatchWorker(targetPoolSize: number): ManagedWorker {
   const limit = Math.max(1, Math.min(MAX_BATCH_WORKERS, targetPoolSize));
+  for (let i = 0; i < batchWorkers.length; i++) {
+    if (batchWorkers[i].dead) {
+      batchWorkers[i] = new ManagedWorker();
+    }
+  }
   while (batchWorkers.length < limit) {
     batchWorkers.push(new ManagedWorker());
   }
@@ -313,32 +377,50 @@ export async function detectComputeCapabilitiesInWorker(): Promise<ComputeCapabi
   return res.capabilities;
 }
 
+async function inspectImageMainThreadFallback(
+  file: File
+): Promise<BackgroundInspectResult> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const { format, metadata } = extractComfyMetadata(bytes, file.name);
+  if (file.lastModified) {
+    metadata.timestamps = {
+      ...(metadata.timestamps || {}),
+      lastModified: metadata.timestamps?.lastModified ?? file.lastModified,
+    };
+  }
+  const headerDims = extractImageDimensionsFromBytes(bytes, format);
+  if (headerDims) {
+    return { format, metadata, width: headerDims.width, height: headerDims.height };
+  }
+  const dims = await readImageDimensions(file).catch(() => ({
+    width: 1024,
+    height: 1024,
+  }));
+  return { format, metadata, width: dims.width, height: dims.height };
+}
+
 export async function inspectImageInWorker(
   file: File,
   poolSize = 2
 ): Promise<BackgroundInspectResult> {
   if (!supportsWorkers()) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const { format, metadata } = extractComfyMetadata(bytes, file.name);
-    if (file.lastModified) {
-      metadata.timestamps = {
-        ...(metadata.timestamps || {}),
-        lastModified: metadata.timestamps?.lastModified ?? file.lastModified,
-      };
-    }
-    const dims = await readImageDimensions(file).catch(() => ({
-      width: 1024,
-      height: 1024,
-    }));
-    return { format, metadata, width: dims.width, height: dims.height };
+    return inspectImageMainThreadFallback(file);
   }
 
-  const worker = getLeastBusyBatchWorker(poolSize);
-  const res = await worker.run({ type: 'inspect', file }, nextRequestId++);
-  if (res.type !== 'inspect' || !res.ok) {
-    throw new Error('Unexpected worker inspect response');
+  const cappedPool = Math.max(2, Math.min(6, poolSize));
+  const worker = getLeastBusyBatchWorker(cappedPool);
+  try {
+    const res = await worker.run({ type: 'inspect', file }, nextRequestId++, 8000);
+    if (res.type !== 'inspect' || !res.ok) {
+      throw new Error('Unexpected worker inspect response');
+    }
+    return res.payload;
+  } catch (err) {
+    if (err instanceof BatchCancelledError) {
+      throw err;
+    }
+    return inspectImageMainThreadFallback(file);
   }
-  return res.payload;
 }
 
 export interface ZipStreamSession {

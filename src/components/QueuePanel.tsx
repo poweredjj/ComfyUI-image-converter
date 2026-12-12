@@ -147,7 +147,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   }
 
   return (
-    <aside className="w-[400px] xl:w-[430px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
+    <aside className="w-[400px] xl:w-[430px] min-w-0 shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 overflow-hidden relative">
       {/* Panel Title & Minimize Header */}
       <div className="px-4 py-3 border-b border-[#262C36] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -233,7 +233,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       </div>
 
       {/* Table Header */}
-      <div className="grid grid-cols-[1fr_64px_64px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
+      <div className="grid grid-cols-[minmax(0,1fr)_64px_64px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
         <span>Name</span>
         <span className="text-center">Converted</span>
         <span className="text-right">Download</span>
@@ -278,7 +278,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                     else rowRefs.current.delete(item.id);
                   }}
                   onClick={() => onSelect(item.id)}
-                  className={`group grid grid-cols-[1fr_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
+                  className={`group grid grid-cols-[minmax(0,1fr)_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
                       ? 'bg-[#1B2432] border-[#4A9EFF]/50'
                       : 'bg-[#141820] hover:bg-[#181D26]'

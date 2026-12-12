@@ -61,7 +61,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Zone 2: Live Operation Name & Progress Bar */}
       <div className="flex-1 max-w-xl min-w-0 flex items-center justify-center">
         {operation.active ? (
-          <div className="w-full flex items-center gap-3">
+          <div className="w-full min-w-0 flex items-center gap-3">
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
                 <span className="text-[#E6EAF0] font-medium truncate">

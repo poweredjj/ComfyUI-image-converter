@@ -132,6 +132,156 @@ export function detectSourceFormat(bytes: Uint8Array, filename?: string): Source
   return 'unknown';
 }
 
+export function extractImageDimensionsFromBytes(
+  bytes: Uint8Array,
+  formatHint?: SourceFormat
+): { width: number; height: number } | null {
+  const format =
+    formatHint && formatHint !== 'unknown'
+      ? formatHint
+      : detectSourceFormat(bytes);
+
+  if (format === 'png') {
+    // Signature (8) + IHDR len (4) + "IHDR" (4) + width (4) + height (4)
+    if (bytes.length >= 24 && readAscii(bytes, 12, 4) === 'IHDR') {
+      const width = readUint32BE(bytes, 16);
+      const height = readUint32BE(bytes, 20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+
+  if (format === 'jpeg') {
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+    let offset = 2;
+    while (offset + 4 <= bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset + 1 < bytes.length && bytes[offset + 1] === 0xff) {
+        offset++;
+      }
+      if (offset + 1 >= bytes.length) break;
+      const marker = bytes[offset + 1];
+      if (marker === 0xda || marker === 0xd9) break;
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      if (offset + 4 > bytes.length) break;
+      const segLen = readUint16BE(bytes, offset + 2);
+      if (segLen < 2 || offset + 2 + segLen > bytes.length) break;
+
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7 && offset + 9 <= bytes.length) {
+        const height = readUint16BE(bytes, offset + 5);
+        const width = readUint16BE(bytes, offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += 2 + segLen;
+    }
+    return null;
+  }
+
+  if (format === 'webp') {
+    if (
+      bytes.length < 30 ||
+      readAscii(bytes, 0, 4) !== 'RIFF' ||
+      readAscii(bytes, 8, 4) !== 'WEBP'
+    ) {
+      return null;
+    }
+    let offset = 12;
+    while (offset + 8 <= bytes.length) {
+      const fourCC = readAscii(bytes, offset, 4);
+      const size =
+        (bytes[offset + 4] |
+          (bytes[offset + 5] << 8) |
+          (bytes[offset + 6] << 16) |
+          (bytes[offset + 7] << 24)) >>>
+        0;
+      const dataStart = offset + 8;
+      if (dataStart + size > bytes.length) break;
+
+      if (fourCC === 'VP8X' && size >= 10) {
+        const w =
+          1 +
+          (bytes[dataStart + 4] |
+            (bytes[dataStart + 5] << 8) |
+            (bytes[dataStart + 6] << 16));
+        const h =
+          1 +
+          (bytes[dataStart + 7] |
+            (bytes[dataStart + 8] << 8) |
+            (bytes[dataStart + 9] << 16));
+        if (w > 0 && h > 0) return { width: w, height: h };
+      } else if (fourCC === 'VP8 ' && size >= 10) {
+        if (
+          bytes[dataStart + 3] === 0x9d &&
+          bytes[dataStart + 4] === 0x01 &&
+          bytes[dataStart + 5] === 0x2a
+        ) {
+          const w = (bytes[dataStart + 6] | (bytes[dataStart + 7] << 8)) & 0x3fff;
+          const h = (bytes[dataStart + 8] | (bytes[dataStart + 9] << 8)) & 0x3fff;
+          if (w > 0 && h > 0) return { width: w, height: h };
+        }
+      } else if (fourCC === 'VP8L' && size >= 5 && bytes[dataStart] === 0x2f) {
+        const bits =
+          (bytes[dataStart + 1] |
+            (bytes[dataStart + 2] << 8) |
+            (bytes[dataStart + 3] << 16) |
+            (bytes[dataStart + 4] << 24)) >>>
+          0;
+        const w = (bits & 0x3fff) + 1;
+        const h = ((bits >>> 14) & 0x3fff) + 1;
+        if (w > 0 && h > 0) return { width: w, height: h };
+      }
+      offset = dataStart + size + (size % 2);
+    }
+    return null;
+  }
+
+  if (format === 'avif') {
+    const topBoxes = parseIsoBoxes(bytes, 0, bytes.length);
+    const metaBox = topBoxes.find((b) => b.type === 'meta');
+    if (!metaBox) return null;
+    const subBoxes = parseIsoBoxes(
+      bytes,
+      metaBox.start + metaBox.headerSize + 4,
+      metaBox.end
+    );
+    const iprpBox = subBoxes.find((b) => b.type === 'iprp');
+    if (!iprpBox) return null;
+    const iprpSub = parseIsoBoxes(
+      bytes,
+      iprpBox.start + iprpBox.headerSize,
+      iprpBox.end
+    );
+    const ipcoBox = iprpSub.find((b) => b.type === 'ipco');
+    if (!ipcoBox) return null;
+    const ipcoSub = parseIsoBoxes(
+      bytes,
+      ipcoBox.start + ipcoBox.headerSize,
+      ipcoBox.end
+    );
+    const ispeBox = ipcoSub.find((b) => b.type === 'ispe');
+    if (ispeBox && ispeBox.size >= ispeBox.headerSize + 12) {
+      const p = ispeBox.start + ispeBox.headerSize;
+      const width = readUint32BE(bytes, p + 4);
+      const height = readUint32BE(bytes, p + 8);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+
+  return null;
+}
+
 function summarizeWorkflowStats(workflowJson?: string, promptJson?: string): {
   nodeCount?: number;
   detectedModel?: string;
@@ -369,16 +519,46 @@ function classifyTextPayload(
   }
 }
 
-function decodeUtf16(bytes: Uint8Array, littleEndian: boolean): string {
-  const codeUnits: number[] = [];
-  for (let i = 0; i + 1 < bytes.length; i += 2) {
-    const u = littleEndian
-      ? bytes[i] | (bytes[i + 1] << 8)
-      : (bytes[i] << 8) | bytes[i + 1];
-    if (u === 0) break;
-    codeUnits.push(u);
+function decodeUtf16(bytes: Uint8Array, tiffLittleEndian: boolean): string {
+  if (bytes.length < 2) return '';
+  let start = 0;
+  let le = tiffLittleEndian;
+
+  // Respect explicit UTF-16 BOM if present
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    le = false;
+    start = 2;
+  } else if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    le = true;
+    start = 2;
+  } else {
+    // Auto-detect UTF-16BE vs UTF-16LE (Auto1111 piexif often writes UTF-16BE inside II TIFF)
+    let evenZeros = 0;
+    let oddZeros = 0;
+    const probeLen = Math.min(bytes.length - 1, 64);
+    for (let i = 0; i + 1 < probeLen; i += 2) {
+      if (bytes[i] === 0 && bytes[i + 1] !== 0) evenZeros++;
+      if (bytes[i + 1] === 0 && bytes[i] !== 0) oddZeros++;
+    }
+    if (evenZeros > oddZeros * 2 && evenZeros >= 2) le = false;
+    else if (oddZeros > evenZeros * 2 && oddZeros >= 2) le = true;
   }
-  return String.fromCharCode(...codeUnits);
+
+  const out: string[] = [];
+  const chunk: number[] = [];
+  for (let i = start; i + 1 < bytes.length; i += 2) {
+    const u = le ? bytes[i] | (bytes[i + 1] << 8) : (bytes[i] << 8) | bytes[i + 1];
+    if (u === 0) break;
+    chunk.push(u);
+    if (chunk.length >= 4096) {
+      out.push(String.fromCharCode(...chunk));
+      chunk.length = 0;
+    }
+  }
+  if (chunk.length > 0) {
+    out.push(String.fromCharCode(...chunk));
+  }
+  return out.join('');
 }
 
 // Parse TIFF / EXIF binary block (with or without leading "Exif\0\0")
@@ -451,7 +631,9 @@ export function parseExifBlock(rawBytes: Uint8Array): {
     }
     visited.add(ifdOffset);
 
-    const entryCount = u16(ifdOffset);
+    const rawEntryCount = u16(ifdOffset);
+    const maxPossibleEntries = Math.floor((tiff.length - ifdOffset - 2) / 12);
+    const entryCount = Math.min(rawEntryCount, Math.max(0, maxPossibleEntries), 4096);
     for (let i = 0; i < entryCount; i++) {
       const entryPos = ifdOffset + 2 + i * 12;
       if (entryPos + 12 > tiff.length) break;
@@ -556,14 +738,14 @@ export function parseExifBlock(rawBytes: Uint8Array): {
           result.workflowJson === prevWorkflow &&
           result.promptJson === prevPrompt
         ) {
-          const cleaned = decoded.replace(/\0+$/, '').trim();
-          const lower = cleaned.toLowerCase();
+          const withoutNuls = decoded.replace(/\0+$/, '');
+          const trimmedLower = withoutNuls.trim().toLowerCase();
           if (
-            cleaned.length > 0 &&
-            !lower.startsWith('workflow:') &&
-            !lower.startsWith('prompt:')
+            withoutNuls.trim().length > 0 &&
+            !trimmedLower.startsWith('workflow:') &&
+            !trimmedLower.startsWith('prompt:')
           ) {
-            result.parameters = cleaned;
+            result.parameters = withoutNuls;
           }
         }
         continue;
@@ -797,29 +979,31 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
       const nul = data.indexOf(0);
       if (nul !== -1) {
         const key = textDecoderLatin1.decode(data.subarray(0, nul));
+        const keyLower = key.toLowerCase();
         const valBytes = data.subarray(nul + 1);
-        const val = textDecoderUtf8.decode(valBytes);
-        if (key === 'workflow') workflowJson = val;
-        else if (key === 'prompt') promptJson = val;
-        else if (key === 'parameters') parameters = val;
+        const val = textDecoderUtf8.decode(valBytes).replace(/\0+$/, '');
+        if (keyLower === 'workflow') workflowJson = val;
+        else if (keyLower === 'prompt') promptJson = val;
+        else if (keyLower === 'parameters') parameters = val;
         else {
           extraTextChunks[key] = val;
-          if (key === 'Creation Time') timestamps.creationTimeText = val;
+          if (keyLower === 'creation time') timestamps.creationTimeText = val;
         }
       }
     } else if (type === 'zTXt') {
       const nul = data.indexOf(0);
       if (nul !== -1 && nul + 2 <= data.length) {
         const key = textDecoderLatin1.decode(data.subarray(0, nul));
+        const keyLower = key.toLowerCase();
         const compressed = data.subarray(nul + 2);
         try {
-          const val = textDecoderUtf8.decode(inflate(compressed));
-          if (key === 'workflow') workflowJson = val;
-          else if (key === 'prompt') promptJson = val;
-          else if (key === 'parameters') parameters = val;
+          const val = textDecoderUtf8.decode(inflate(compressed)).replace(/\0+$/, '');
+          if (keyLower === 'workflow') workflowJson = val;
+          else if (keyLower === 'prompt') promptJson = val;
+          else if (keyLower === 'parameters') parameters = val;
           else {
             extraTextChunks[key] = val;
-            if (key === 'Creation Time') timestamps.creationTimeText = val;
+            if (keyLower === 'creation time') timestamps.creationTimeText = val;
           }
         } catch {
           // ignore malformed compressed chunk
@@ -829,6 +1013,7 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
       const nul1 = data.indexOf(0);
       if (nul1 !== -1 && nul1 + 3 <= data.length) {
         const key = textDecoderLatin1.decode(data.subarray(0, nul1));
+        const keyLower = key.toLowerCase();
         const compFlag = data[nul1 + 1];
         let pos = nul1 + 3; // skip compFlag + compMethod
         const nulLang = data.indexOf(0, pos);
@@ -839,13 +1024,13 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
             const rawVal = data.subarray(nulTrans + 1);
             try {
               const valBytes = compFlag === 1 ? inflate(rawVal) : rawVal;
-              const val = textDecoderUtf8.decode(valBytes);
-              if (key === 'workflow') workflowJson = val;
-              else if (key === 'prompt') promptJson = val;
-              else if (key === 'parameters') parameters = val;
+              const val = textDecoderUtf8.decode(valBytes).replace(/\0+$/, '');
+              if (keyLower === 'workflow') workflowJson = val;
+              else if (keyLower === 'prompt') promptJson = val;
+              else if (keyLower === 'parameters') parameters = val;
               else {
                 extraTextChunks[key] = val;
-                if (key === 'Creation Time') timestamps.creationTimeText = val;
+                if (keyLower === 'creation time') timestamps.creationTimeText = val;
               }
             } catch {
               // ignore malformed iTXt
@@ -867,6 +1052,7 @@ export function extractPngMetadata(bytes: Uint8Array): ComfyMetadata {
       if (exif.workflowJson && !workflowJson) workflowJson = exif.workflowJson;
       if (exif.promptJson && !promptJson) promptJson = exif.promptJson;
       if (exif.parameters && !parameters) parameters = exif.parameters;
+      Object.assign(extraTextChunks, exif.extraTextChunks);
       if (exif.timestamps.exifDateTime && !timestamps.exifDateTime) {
         timestamps.exifDateTime = exif.timestamps.exifDateTime;
       }

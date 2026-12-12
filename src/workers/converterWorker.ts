@@ -1,4 +1,7 @@
-import { extractComfyMetadata } from '../lib/comfyMetadata';
+import {
+  extractComfyMetadata,
+  extractImageDimensionsFromBytes,
+} from '../lib/comfyMetadata';
 import {
   convertComfyImageCore,
   detectComputeCapabilitiesCore,
@@ -139,29 +142,54 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           lastModified: metadata.timestamps?.lastModified ?? msg.file.lastModified,
         };
       }
-      let width = 1024;
-      let height = 1024;
+
+      const headerDims = extractImageDimensionsFromBytes(bytes, format);
+      let width = headerDims?.width ?? 1024;
+      let height = headerDims?.height ?? 1024;
       let thumbnailBuffer: ArrayBuffer | undefined;
       let thumbnailMimeType: string | undefined;
 
       if (typeof createImageBitmap === 'function') {
-        try {
+        let timedOut = false;
+        const bitmapTask = (async () => {
           const bmp = await createImageBitmap(msg.file);
+          if (timedOut) {
+            bmp.close();
+            return;
+          }
           width = bmp.width;
           height = bmp.height;
           try {
             const thumb = await generateThumbnailFromBitmapCore(bmp, 224);
-            thumbnailBuffer = thumb.buffer;
-            thumbnailMimeType = thumb.mimeType;
+            if (!timedOut) {
+              thumbnailBuffer = thumb.buffer;
+              thumbnailMimeType = thumb.mimeType;
+            }
           } catch {
             // ignore thumbnail error
           } finally {
             bmp.close();
           }
-        } catch {
-          // fallback dimensions if bitmap decode fails
+        })();
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            bitmapTask.catch(() => {
+              // fallback to headerDims if bitmap decode fails
+            }),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, 2500);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
         }
       }
+
       const response: WorkerResponse = {
         id: msg.id,
         type: 'inspect',

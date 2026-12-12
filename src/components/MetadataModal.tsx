@@ -103,7 +103,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-3.5 border-b border-[#262C36] flex items-center justify-between gap-4 shrink-0">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h3 className="font-display text-sm font-semibold text-[#E6EAF0] truncate">
               Metadata Inspector · {item.name}
             </h3>

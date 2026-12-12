@@ -452,33 +452,48 @@ export default function App() {
       const flushTimer = window.setInterval(flushUi, 60);
 
       try {
-        await driveScan(
-          (discovered) => {
-            if (abortController.signal.aborted) return;
-            discoveredCount++;
-            pendingQueue.push(discovered);
-            if (!lastFileName) lastFileName = discovered.file.name;
-            pumpInspectors();
-          },
-          (textDiscovered) => {
-            if (abortController.signal.aborted) return;
-            const task = (async () => {
-              try {
-                const content = await textDiscovered.file.text();
-                if (abortController.signal.aborted) return;
-                const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
-                const record = parseSidecarRecord(cleanPath, content);
-                if (record) {
-                  sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
+        try {
+          await driveScan(
+            (discovered) => {
+              if (abortController.signal.aborted) return;
+              discoveredCount++;
+              pendingQueue.push(discovered);
+              if (!lastFileName) lastFileName = discovered.file.name;
+              pumpInspectors();
+            },
+            (textDiscovered) => {
+              if (abortController.signal.aborted) return;
+              const task = (async () => {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  const content = await Promise.race([
+                    textDiscovered.file.text(),
+                    new Promise<string>((_, reject) => {
+                      timer = setTimeout(
+                        () => reject(new Error('Sidecar read timeout')),
+                        4000
+                      );
+                    }),
+                  ]);
+                  if (abortController.signal.aborted) return;
+                  const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
+                  const record = parseSidecarRecord(cleanPath, content);
+                  if (record) {
+                    sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
+                  }
+                } catch {
+                  // ignore unreadable or timed out text file
+                } finally {
+                  if (timer !== undefined) clearTimeout(timer);
                 }
-              } catch {
-                // ignore unreadable text file
-              }
-            })();
-            textReadPromises.push(task);
-          },
-          abortController.signal
-        );
+              })();
+              textReadPromises.push(task);
+            },
+            abortController.signal
+          );
+        } catch {
+          // Ensure already-discovered files still finish inspection even if scan throws
+        }
 
         scanFinished = true;
         checkDone();
@@ -1377,7 +1392,10 @@ export default function App() {
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsGlobalDragging(false);
-    if (e.dataTransfer && e.dataTransfer.items?.length > 0) {
+    if (
+      e.dataTransfer &&
+      (e.dataTransfer.items?.length > 0 || e.dataTransfer.files?.length > 0)
+    ) {
       void handleDropDataTransfer(e.dataTransfer);
     }
   };

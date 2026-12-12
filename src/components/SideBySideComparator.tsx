@@ -380,7 +380,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       <div className="shrink-0 bg-[#101318] border-b border-[#262C36]">
         {/* Row 1: Fixed-height File Info & Reserved Status/Message Slot */}
         <div className="h-9 px-4 border-b border-[#1B2029] flex items-center justify-between gap-3 overflow-hidden">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <span className="text-xs font-medium text-[#E6EAF0] truncate">
               {item.name}
             </span>
@@ -858,13 +858,13 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       )}
 
       {/* Subtle Bottom Helper Strip */}
-      <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between text-[11px] text-[#6B7482]">
-        <span>
+      <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between gap-3 overflow-hidden text-[11px] text-[#6B7482]">
+        <span className="truncate">
           {splitDirection === 'single'
             ? 'Hold left click for Before · Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'
             : 'Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'}
         </span>
-        <span className="font-mono">
+        <span className="font-mono shrink-0">
           {item.metadata.hasWorkflow
             ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`
             : item.metadata.hasPrompt
