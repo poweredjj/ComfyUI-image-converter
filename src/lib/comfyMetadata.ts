@@ -453,47 +453,53 @@ function classifyTextPayload(
     workflowJson?: string;
     promptJson?: string;
     parameters?: string;
-  }
-): void {
-  const trimmed = rawText.replace(/\0+$/, '').trim();
-  if (!trimmed) return;
+  },
+  preserveWhitespace = false
+): 'workflow' | 'prompt' | 'parameters' | 'none' {
+  const withoutNuls = rawText.replace(/\0+$/, '');
+  const trimmed = withoutNuls.trim();
+  if (!trimmed) return 'none';
 
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('workflow:')) {
     const body = trimmed.slice('workflow:'.length).trim();
     if (body && !target.workflowJson) target.workflowJson = body;
-    return;
+    return 'workflow';
   }
   if (lower.startsWith('prompt:')) {
     const body = trimmed.slice('prompt:'.length).trim();
     if (body && !target.promptJson) target.promptJson = body;
-    return;
+    return 'prompt';
   }
   if (lower.startsWith('parameters:')) {
-    const body = trimmed.slice('parameters:'.length).trim();
-    if (body && !target.parameters) target.parameters = body;
-    return;
+    const bodyRaw = withoutNuls.replace(/^\s*parameters:\s*/i, '');
+    const body = preserveWhitespace ? bodyRaw : bodyRaw.trim();
+    if (body.trim() && !target.parameters) target.parameters = body;
+    return 'parameters';
   }
 
   if (trimmed.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === 'object') {
+        let matched = false;
         if (parsed.workflow && !target.workflowJson) {
           target.workflowJson =
             typeof parsed.workflow === 'string'
               ? parsed.workflow
               : JSON.stringify(parsed.workflow);
+          matched = true;
         }
         if (parsed.prompt && !target.promptJson) {
           target.promptJson =
             typeof parsed.prompt === 'string'
               ? parsed.prompt
               : JSON.stringify(parsed.prompt);
+          matched = true;
         }
         if (Array.isArray(parsed.nodes) && !target.workflowJson) {
           target.workflowJson = trimmed;
-          return;
+          return 'workflow';
         }
         const firstVal = Object.values(parsed)[0] as Record<string, unknown> | undefined;
         if (
@@ -503,20 +509,33 @@ function classifyTextPayload(
           !target.promptJson
         ) {
           target.promptJson = trimmed;
-          return;
+          return 'prompt';
         }
+        if (matched) return 'workflow';
       }
     } catch {
       // not JSON
     }
   }
 
-  if (
-    (trimmed.includes('Steps:') || trimmed.includes('Sampler:')) &&
-    !target.parameters
-  ) {
-    target.parameters = trimmed;
+  if (trimmed.includes('Steps:') || trimmed.includes('Sampler:')) {
+    if (!target.parameters) {
+      target.parameters = preserveWhitespace ? withoutNuls : trimmed;
+    }
+    return 'parameters';
   }
+
+  return 'none';
+}
+
+function encodeUtf16BE(str: string): Uint8Array {
+  const out = new Uint8Array(str.length * 2);
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    out[i * 2] = (code >>> 8) & 0xff;
+    out[i * 2 + 1] = code & 0xff;
+  }
+  return out;
 }
 
 function decodeUtf16(bytes: Uint8Array, tiffLittleEndian: boolean): string {
@@ -532,10 +551,10 @@ function decodeUtf16(bytes: Uint8Array, tiffLittleEndian: boolean): string {
     le = true;
     start = 2;
   } else {
-    // Auto-detect UTF-16BE vs UTF-16LE (Auto1111 piexif often writes UTF-16BE inside II TIFF)
+    // Auto-detect UTF-16BE vs UTF-16LE (older A1111 files may write UTF-16BE inside II TIFF)
     let evenZeros = 0;
     let oddZeros = 0;
-    const probeLen = Math.min(bytes.length - 1, 64);
+    const probeLen = Math.min(bytes.length - 1, 4096);
     for (let i = 0; i + 1 < probeLen; i += 2) {
       if (bytes[i] === 0 && bytes[i + 1] !== 0) evenZeros++;
       if (bytes[i + 1] === 0 && bytes[i] !== 0) oddZeros++;
@@ -625,6 +644,28 @@ export function parseExifBlock(rawBytes: Uint8Array): {
   const firstIfdOffset = u32(4);
 
   const visited = new Set<number>();
+  let userCommentParameters: string | undefined;
+  let imageDescriptionFallback: string | undefined;
+  let xpCommentFallback: string | undefined;
+
+  const parseExtraPayload = (rawText: string): boolean => {
+    const trimmedExtra = rawText.replace(/\0+$/, '').trim();
+    if (!trimmedExtra.startsWith('ComfyExtra:')) return false;
+    try {
+      const parsedExtra = JSON.parse(trimmedExtra.slice('ComfyExtra:'.length));
+      if (parsedExtra && typeof parsedExtra === 'object') {
+        for (const [k, v] of Object.entries(parsedExtra)) {
+          if (typeof v === 'string') {
+            result.extraTextChunks[k] = v;
+          }
+        }
+      }
+    } catch {
+      // ignore malformed extra json
+    }
+    return true;
+  };
+
   const readIfd = (ifdOffset: number, depth: number) => {
     if (depth > 4 || ifdOffset <= 0 || ifdOffset + 2 > tiff.length || visited.has(ifdOffset)) {
       return;
@@ -665,7 +706,9 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         tag === 0x010f ||
         tag === 0x0110 ||
         tag === 0x010e ||
-        tag === 0x9286;
+        tag === 0x927c ||
+        tag === 0x9286 ||
+        tag === 0x9c9c;
       const isDateTag =
         tag === 0x0132 ||
         tag === 0x9003 ||
@@ -692,6 +735,9 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         } else {
           decoded = textDecoderUtf8.decode(slice);
         }
+      } else if (tag === 0x9c9c) {
+        // Windows XPComment is always UTF-16LE
+        decoded = decodeUtf16(slice, true);
       } else {
         decoded = textDecoderUtf8.decode(slice);
       }
@@ -710,43 +756,41 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         continue;
       }
 
+      if (tag === 0x927c) {
+        parseExtraPayload(decoded);
+        continue;
+      }
+
       if (tag === 0x9286) {
-        const trimmedExtra = decoded.replace(/\0+$/, '').trim();
-        if (trimmedExtra.startsWith('ComfyExtra:')) {
-          try {
-            const parsedExtra = JSON.parse(trimmedExtra.slice('ComfyExtra:'.length));
-            if (parsedExtra && typeof parsedExtra === 'object') {
-              for (const [k, v] of Object.entries(parsedExtra)) {
-                if (typeof v === 'string') {
-                  result.extraTextChunks[k] = v;
-                }
-              }
-            }
-          } catch {
-            // ignore malformed extra json
-          }
+        if (parseExtraPayload(decoded)) {
           continue;
         }
+        const withoutNuls = decoded.replace(/\0+$/, '');
+        const kind = classifyTextPayload(withoutNuls, result, true);
+        if (kind === 'parameters') {
+          userCommentParameters = withoutNuls.replace(/^\s*parameters:\s*/i, '');
+          result.parameters = userCommentParameters;
+        } else if (kind === 'none' && withoutNuls.trim().length > 0 && !userCommentParameters) {
+          // Preserve prompt-only or sidecar A1111 UserComment text verbatim
+          userCommentParameters = withoutNuls;
+        }
+        continue;
+      }
+
+      if (tag === 0x9c9c) {
+        const withoutNuls = decoded.replace(/\0+$/, '');
+        const kind = classifyTextPayload(withoutNuls, result, true);
+        if (kind === 'none' && withoutNuls.trim().length > 0 && !xpCommentFallback) {
+          xpCommentFallback = withoutNuls;
+        }
+        continue;
       }
 
       if (tag === 0x010e) {
-        const prevWorkflow = result.workflowJson;
-        const prevPrompt = result.promptJson;
-        classifyTextPayload(decoded, result);
-        if (
-          !result.parameters &&
-          result.workflowJson === prevWorkflow &&
-          result.promptJson === prevPrompt
-        ) {
-          const withoutNuls = decoded.replace(/\0+$/, '');
-          const trimmedLower = withoutNuls.trim().toLowerCase();
-          if (
-            withoutNuls.trim().length > 0 &&
-            !trimmedLower.startsWith('workflow:') &&
-            !trimmedLower.startsWith('prompt:')
-          ) {
-            result.parameters = withoutNuls;
-          }
+        const withoutNuls = decoded.replace(/\0+$/, '');
+        const kind = classifyTextPayload(withoutNuls, result, true);
+        if (kind === 'none' && withoutNuls.trim().length > 0 && !imageDescriptionFallback) {
+          imageDescriptionFallback = withoutNuls;
         }
         continue;
       }
@@ -762,6 +806,18 @@ export function parseExifBlock(rawBytes: Uint8Array): {
   };
 
   readIfd(firstIfdOffset, 0);
+
+  // Prefer A1111 UserComment (0x9286) over generic ImageDescription/XPComment fallbacks
+  if (userCommentParameters !== undefined) {
+    result.parameters = userCommentParameters;
+  } else if (!result.parameters) {
+    if (imageDescriptionFallback !== undefined) {
+      result.parameters = imageDescriptionFallback;
+    } else if (xpCommentFallback !== undefined) {
+      result.parameters = xpCommentFallback;
+    }
+  }
+
   return result;
 }
 
@@ -804,43 +860,30 @@ function serializeTiffWithIfds(
   }
 
   const out = new Uint8Array(dataCursor + totalDataSize);
-  // Header: "II" + 42 + offset 8
-  out[0] = 0x49;
-  out[1] = 0x49;
-  out[2] = 42;
-  out[3] = 0;
-  out[4] = 8;
+  // Big-Endian Motorola header ("MM" + 42 + offset 8) matches piexif / A1111 so
+  // ExifIFD.UserComment "UNICODE\0" + UTF-16BE is unambiguous in every EXIF reader.
+  out[0] = 0x4d;
+  out[1] = 0x4d;
+  writeUint16BE(out, 2, 42);
+  writeUint32BE(out, 4, 8);
 
   const writeIfdBlock = (ifdStart: number, entries: TiffEntry[]) => {
-    out[ifdStart] = entries.length & 0xff;
-    out[ifdStart + 1] = (entries.length >>> 8) & 0xff;
+    writeUint16BE(out, ifdStart, entries.length);
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       const pos = ifdStart + 2 + i * 12;
       const count = e.inlineLong !== undefined ? 1 : e.payload.length;
 
-      out[pos] = e.tag & 0xff;
-      out[pos + 1] = (e.tag >>> 8) & 0xff;
-      out[pos + 2] = e.type & 0xff;
-      out[pos + 3] = (e.type >>> 8) & 0xff;
-      out[pos + 4] = count & 0xff;
-      out[pos + 5] = (count >>> 8) & 0xff;
-      out[pos + 6] = (count >>> 16) & 0xff;
-      out[pos + 7] = (count >>> 24) & 0xff;
+      writeUint16BE(out, pos, e.tag);
+      writeUint16BE(out, pos + 2, e.type);
+      writeUint32BE(out, pos + 4, count);
 
       if (e.inlineLong !== undefined) {
-        const v = e.inlineLong >>> 0;
-        out[pos + 8] = v & 0xff;
-        out[pos + 9] = (v >>> 8) & 0xff;
-        out[pos + 10] = (v >>> 16) & 0xff;
-        out[pos + 11] = (v >>> 24) & 0xff;
+        writeUint32BE(out, pos + 8, e.inlineLong >>> 0);
       } else if (count <= 4) {
         out.set(e.payload, pos + 8);
       } else {
-        out[pos + 8] = dataCursor & 0xff;
-        out[pos + 9] = (dataCursor >>> 8) & 0xff;
-        out[pos + 10] = (dataCursor >>> 16) & 0xff;
-        out[pos + 11] = (dataCursor >>> 24) & 0xff;
+        writeUint32BE(out, pos + 8, dataCursor);
         out.set(e.payload, dataCursor);
         dataCursor += count + (count % 2);
       }
@@ -885,20 +928,50 @@ export function buildDatesOnlyTiffBytes(timestamps?: ImageTimestamps): Uint8Arra
   return serializeTiffWithIfds(ifd0, exif);
 }
 
-// Build Little-Endian TIFF block encoding ComfyUI metadata + EXIF dates + extra chunks
+export interface BuildTiffOptions {
+  includeExtraChunks?: boolean;
+  includeImageDescription?: boolean;
+  userCommentEncoding?: 'unicode' | 'ascii';
+}
+
+// Build Big-Endian ("MM") TIFF block encoding ComfyUI + A1111 metadata + EXIF dates + extra chunks
 export function buildComfyTiffBytes(
   metadata: ComfyMetadata,
-  includeExtraChunks = true
+  includeExtraChunksOrOptions: boolean | BuildTiffOptions = true
 ): Uint8Array {
+  const opts: BuildTiffOptions =
+    typeof includeExtraChunksOrOptions === 'boolean'
+      ? { includeExtraChunks: includeExtraChunksOrOptions }
+      : includeExtraChunksOrOptions;
+  const includeExtraChunks = opts.includeExtraChunks ?? true;
+  const includeImageDescription = opts.includeImageDescription ?? true;
+  const userCommentEncoding = opts.userCommentEncoding ?? 'unicode';
+
   const ifd0: TiffEntry[] = [];
   const exif: TiffEntry[] = [];
 
   if (metadata.parameters) {
-    ifd0.push({
-      tag: 0x010e,
-      type: 2,
-      payload: textEncoderUtf8.encode(metadata.parameters + '\0'),
-    });
+    // Standard Automatic1111 / Forge / Civitai / SD Prompt Reader location:
+    // ExifIFD.UserComment (0x9286) with "UNICODE\0" + UTF-16BE (matches piexif.helper.UserComment.dump).
+    const useAscii =
+      userCommentEncoding === 'ascii' && isPureAscii(metadata.parameters);
+    const prefix = textEncoderUtf8.encode(useAscii ? 'ASCII\0\0\0' : 'UNICODE\0');
+    const body = useAscii
+      ? textEncoderUtf8.encode(metadata.parameters)
+      : encodeUtf16BE(metadata.parameters);
+    const userCommentPayload = new Uint8Array(prefix.length + body.length);
+    userCommentPayload.set(prefix, 0);
+    userCommentPayload.set(body, prefix.length);
+    exif.push({ tag: 0x9286, type: 7, payload: userCommentPayload });
+
+    // Also mirror to IFD0.ImageDescription (0x010e) when allowed for tools that read it there
+    if (includeImageDescription) {
+      ifd0.push({
+        tag: 0x010e,
+        type: 2,
+        payload: textEncoderUtf8.encode(metadata.parameters + '\0'),
+      });
+    }
   }
   if (metadata.promptJson) {
     ifd0.push({
@@ -939,14 +1012,11 @@ export function buildComfyTiffBytes(
   }
 
   if (includeExtraChunks && Object.keys(metadata.extraTextChunks).length > 0) {
-    const prefix = textEncoderUtf8.encode('ASCII\0\0\0');
+    // Store extra chunks in MakerNote (0x927c) so UserComment (0x9286) stays dedicated to A1111 parameters
     const body = textEncoderUtf8.encode(
       `ComfyExtra:${JSON.stringify(metadata.extraTextChunks)}\0`
     );
-    const payload = new Uint8Array(prefix.length + body.length);
-    payload.set(prefix, 0);
-    payload.set(body, prefix.length);
-    exif.push({ tag: 0x9286, type: 7, payload });
+    exif.push({ tag: 0x927c, type: 7, payload: body });
   }
 
   return serializeTiffWithIfds(ifd0, exif);
@@ -1282,26 +1352,77 @@ export function injectJpegMetadata(
   const maxPayload = 65535 - 2 - exifHeader.length;
 
   if (tiffBytes.length > maxPayload) {
-    exifLimitExceeded = true;
-    // Try fitting Prompt + Parameters + Timestamps without Workflow if Workflow pushed APP1 over 64KB
-    const promptOnlyTiff = buildComfyTiffBytes(
-      { ...metadata, workflowJson: undefined },
-      false
-    );
-    if (promptOnlyTiff.length <= maxPayload && metadata.promptJson) {
-      tiffBytes = promptOnlyTiff;
-      warningMessage =
-        'Workflow JSON exceeded JPEG 64 KB EXIF limit; prompt kept in EXIF (use AVIF or PNG for full workflow).';
+    // 1. Try compacting without duplicate ImageDescription (keeping UserComment 0x9286 + workflow + prompt + extra)
+    const compactFullTiff = buildComfyTiffBytes(metadata, {
+      includeExtraChunks: true,
+      includeImageDescription: false,
+      userCommentEncoding: 'unicode',
+    });
+    const compactFullAsciiTiff =
+      compactFullTiff.length > maxPayload && metadata.parameters && isPureAscii(metadata.parameters)
+        ? buildComfyTiffBytes(metadata, {
+            includeExtraChunks: true,
+            includeImageDescription: false,
+            userCommentEncoding: 'ascii',
+          })
+        : null;
+
+    if (compactFullTiff.length <= maxPayload) {
+      tiffBytes = compactFullTiff;
+    } else if (compactFullAsciiTiff && compactFullAsciiTiff.length <= maxPayload) {
+      tiffBytes = compactFullAsciiTiff;
     } else {
-      const datesOnly = buildDatesOnlyTiffBytes(metadata.timestamps);
-      if (datesOnly && datesOnly.length <= maxPayload) {
-        tiffBytes = datesOnly;
-        warningMessage =
-          'Metadata exceeded JPEG 64 KB EXIF limit; only timestamps preserved (use AVIF or PNG for full workflow).';
+      exifLimitExceeded = true;
+      // 2. Try fitting Prompt + Parameters + Timestamps without Workflow / Extra if pushed over 64KB
+      const promptAndParamsFull = buildComfyTiffBytes(
+        { ...metadata, workflowJson: undefined },
+        { includeExtraChunks: false, includeImageDescription: true, userCommentEncoding: 'unicode' }
+      );
+      const promptAndParamsCompact =
+        promptAndParamsFull.length <= maxPayload
+          ? promptAndParamsFull
+          : buildComfyTiffBytes(
+              { ...metadata, workflowJson: undefined },
+              { includeExtraChunks: false, includeImageDescription: false, userCommentEncoding: 'unicode' }
+            );
+      const promptAndParamsAscii =
+        promptAndParamsCompact.length > maxPayload &&
+        metadata.parameters &&
+        isPureAscii(metadata.parameters)
+          ? buildComfyTiffBytes(
+              { ...metadata, workflowJson: undefined },
+              { includeExtraChunks: false, includeImageDescription: false, userCommentEncoding: 'ascii' }
+            )
+          : null;
+
+      if (
+        promptAndParamsCompact.length <= maxPayload &&
+        (metadata.promptJson || metadata.parameters)
+      ) {
+        tiffBytes = promptAndParamsCompact;
+        warningMessage = metadata.workflowJson
+          ? 'Workflow JSON exceeded JPEG 64 KB EXIF limit; prompt/parameters kept in EXIF (use AVIF or PNG for full workflow).'
+          : 'Extra metadata exceeded JPEG 64 KB EXIF limit; parameters kept in EXIF.';
+      } else if (
+        promptAndParamsAscii &&
+        promptAndParamsAscii.length <= maxPayload &&
+        (metadata.promptJson || metadata.parameters)
+      ) {
+        tiffBytes = promptAndParamsAscii;
+        warningMessage = metadata.workflowJson
+          ? 'Workflow JSON exceeded JPEG 64 KB EXIF limit; prompt/parameters kept in EXIF (use AVIF or PNG for full workflow).'
+          : 'Extra metadata exceeded JPEG 64 KB EXIF limit; parameters kept in EXIF.';
       } else {
-        warningMessage =
-          'Metadata exceeded JPEG 64 KB EXIF limit; use AVIF or PNG to preserve full workflow.';
-        return { bytes: jpegBytes, exifLimitExceeded: true, warningMessage };
+        const datesOnly = buildDatesOnlyTiffBytes(metadata.timestamps);
+        if (datesOnly && datesOnly.length <= maxPayload) {
+          tiffBytes = datesOnly;
+          warningMessage =
+            'Metadata exceeded JPEG 64 KB EXIF limit; only timestamps preserved (use AVIF or PNG for full metadata).';
+        } else {
+          warningMessage =
+            'Metadata exceeded JPEG 64 KB EXIF limit; use AVIF or PNG to preserve full metadata.';
+          return { bytes: jpegBytes, exifLimitExceeded: true, warningMessage };
+        }
       }
     }
   }

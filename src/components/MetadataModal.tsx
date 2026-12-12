@@ -41,9 +41,8 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
     }
   };
 
-  const hasExtraData = Boolean(
-    metadata.parameters || Object.keys(metadata.extraTextChunks).length
-  );
+  const hasExtraChunks = Object.keys(metadata.extraTextChunks).length > 0;
+  const hasExtraData = Boolean(metadata.parameters || hasExtraChunks);
 
   const hasActiveContent =
     activeTab === 'workflow'
@@ -57,14 +56,17 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
       ? formatPrettyJson(metadata.workflowJson)
       : activeTab === 'prompt'
         ? formatPrettyJson(metadata.promptJson)
-        : JSON.stringify(
-            {
-              parameters: metadata.parameters || null,
-              extraTextChunks: metadata.extraTextChunks,
-            },
-            null,
-            2
-          );
+        : metadata.parameters && !hasExtraChunks
+          ? metadata.parameters
+          : metadata.parameters && hasExtraChunks
+            ? `${metadata.parameters}\n\n--- Extra Metadata ---\n${JSON.stringify(
+                metadata.extraTextChunks,
+                null,
+                2
+              )}`
+            : hasExtraChunks
+              ? JSON.stringify(metadata.extraTextChunks, null, 2)
+              : 'Not present in this image.';
 
   const handleCopy = async () => {
     try {
@@ -79,9 +81,12 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
   const handleDownloadJson = () => {
     if (!hasActiveContent) return;
     const baseName = item.name.replace(/\.[^/.]+$/, '') || item.name;
-    const fileName = `${baseName}.json`;
+    const isPlainTextParams = activeTab === 'extra' && Boolean(metadata.parameters);
+    const fileName = `${baseName}.${isPlainTextParams ? 'txt' : 'json'}`;
     const blob = new Blob([currentContent], {
-      type: 'application/json;charset=utf-8',
+      type: isPlainTextParams
+        ? 'text/plain;charset=utf-8'
+        : 'application/json;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -128,7 +133,7 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
               [
                 ['workflow', 'Workflow JSON', metadata.hasWorkflow],
                 ['prompt', 'Prompt API JSON', metadata.hasPrompt],
-                ['extra', 'Parameters & Extra', hasExtraData],
+                ['extra', 'A1111 / Parameters', hasExtraData],
               ] as const
             ).map(([key, label, present]) => (
               <button

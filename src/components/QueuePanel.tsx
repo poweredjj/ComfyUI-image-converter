@@ -25,7 +25,9 @@ interface QueuePanelProps {
   items: ImageQueueItem[];
   selectedId: string | null;
   isBusy: boolean;
+  isScanning?: boolean;
   isConvertingBatch: boolean;
+  isConvertAndDownloadBusy?: boolean;
   thumbnailSize: ThumbnailSize;
   storageSummary: StorageSummary;
   isCollapsed: boolean;
@@ -87,7 +89,9 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   items,
   selectedId,
   isBusy,
+  isScanning = false,
   isConvertingBatch,
+  isConvertAndDownloadBusy,
   thumbnailSize,
   storageSummary,
   isCollapsed,
@@ -324,7 +328,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                             : item.metadata.hasPrompt
                               ? 'Prompt'
                               : item.metadata.parameters
-                                ? 'Info / Params'
+                                ? 'A1111'
                                 : Object.keys(item.metadata.extraTextChunks).length > 0
                                   ? 'Extra meta'
                                   : 'No metadata'}
@@ -368,7 +372,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                     {item.status === 'converted' && (
                       <span
                         className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#22C55E]/15 text-[#22C55E]"
-                        title="Converted · ComfyUI metadata & dates verified 1:1"
+                        title="Converted · Metadata & dates verified 1:1"
                       >
                         <Check className="w-4 h-4 stroke-[2.5]" />
                       </span>
@@ -537,13 +541,21 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
 
         <button
           type="button"
-          disabled={items.length === 0 || isBusy}
+          disabled={
+            items.length === 0 || (isConvertAndDownloadBusy ?? isBusy)
+          }
           onClick={onConvertAndDownloadAll}
           className="w-full py-2 px-3 rounded-md bg-[#1B283A] hover:bg-[#22344C] disabled:bg-[#191E27] disabled:opacity-45 border border-[#4A9EFF]/40 disabled:border-[#262C36] text-[#E6EAF0] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
-          title="Convert any missing or outdated images and stream all outputs directly into a fast STORE ZIP archive"
+          title={
+            isScanning
+              ? 'Start converting loaded images now and wait until all remaining incoming files finish loading before finalizing the ZIP'
+              : 'Convert any missing or outdated images and stream all outputs directly into a fast STORE ZIP archive'
+          }
         >
           <Archive className="w-3.5 h-3.5 text-[#4A9EFF]" />
-          Convert &amp; Download All
+          {isScanning && items.length > 0 && !(isConvertAndDownloadBusy ?? isBusy)
+            ? 'Convert & Download All (Wait for Scan)'
+            : 'Convert & Download All'}
         </button>
       </div>
     </aside>

@@ -211,6 +211,9 @@ export default function App() {
     null
   );
 
+  const [isScanning, setIsScanning] = useState(false);
+  const [isBatchZipActive, setIsBatchZipActive] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const cancelBatchRef = useRef<boolean>(false);
@@ -223,6 +226,22 @@ export default function App() {
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
   latestSigRef.current = getSettingsSignature(settings);
+  const isScanningRef = useRef<boolean>(false);
+  const isBatchZipActiveRef = useRef<boolean>(false);
+  const activeScanPromiseRef = useRef<Promise<unknown> | null>(null);
+  const scanWaitersRef = useRef<Set<() => void>>(new Set());
+
+  const notifyScanOrBatchWaiters = useCallback(() => {
+    const waiters = Array.from(scanWaitersRef.current);
+    scanWaitersRef.current.clear();
+    for (const wake of waiters) {
+      wake();
+    }
+  }, []);
+
+  useEffect(() => {
+    notifyScanOrBatchWaiters();
+  }, [items, isScanning, notifyScanOrBatchWaiters]);
 
   // Resolve active batch concurrency against probed CPU threads or selected GPU capacity
   const effectiveConcurrency = useMemo(() => {
@@ -405,15 +424,19 @@ export default function App() {
     ) => {
       const abortController = new AbortController();
       scanAbortRef.current = abortController;
+      isScanningRef.current = true;
+      setIsScanning(true);
 
-      setOperation({
-        active: true,
-        kind: 'scanning',
-        label: 'Scanning & reading images',
-        completed: 0,
-        total: 0,
-        currentFileName: '',
-      });
+      if (!isBatchZipActiveRef.current) {
+        setOperation({
+          active: true,
+          kind: 'scanning',
+          label: 'Scanning & reading images',
+          completed: 0,
+          total: 0,
+          currentFileName: '',
+        });
+      }
 
       const pendingQueue: DiscoveredFile[] = [];
       const readyBuffer: ImageQueueItem[] = [];
@@ -445,7 +468,11 @@ export default function App() {
       const flushUi = () => {
         if (readyBuffer.length > 0) {
           const batch = readyBuffer.splice(0, readyBuffer.length);
-          setItems((prev) => [...prev, ...batch]);
+          setItems((prev) => {
+            const next = [...prev, ...batch];
+            itemsRef.current = next;
+            return next;
+          });
           setSelectedId((prev) => prev ?? batch[0].id);
 
           for (const newItem of batch) {
@@ -456,19 +483,22 @@ export default function App() {
                   URL.revokeObjectURL(thumbUrl);
                   return;
                 }
-                setItems((prev) =>
-                  prev.map((it) => {
+                setItems((prev) => {
+                  const next = prev.map((it) => {
                     if (it.id !== newItem.id) return it;
                     if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
                     return { ...it, thumbnailUrl: thumbUrl };
-                  })
-                );
+                  });
+                  itemsRef.current = next;
+                  return next;
+                });
               });
             }
           }
+          notifyScanOrBatchWaiters();
         }
 
-        if (!abortController.signal.aborted) {
+        if (!abortController.signal.aborted && !isBatchZipActiveRef.current) {
           setOperation({
             active: true,
             kind: 'scanning',
@@ -494,6 +524,10 @@ export default function App() {
 
           void (async () => {
             try {
+              if (textReadPromises.length > 0) {
+                await Promise.allSettled([...textReadPromises]);
+                if (abortController.signal.aborted) return;
+              }
               const {
                 format,
                 metadata,
@@ -575,106 +609,125 @@ export default function App() {
 
       const flushTimer = window.setInterval(flushUi, 60);
 
-      try {
+      const runIngest = async () => {
         try {
-          await driveScan(
-            (discovered) => {
-              if (abortController.signal.aborted) return;
-              discoveredCount++;
-              pendingQueue.push(discovered);
-              if (!lastFileName) lastFileName = discovered.file.name;
-              pumpInspectors();
-            },
-            (textDiscovered) => {
-              if (abortController.signal.aborted) return;
-              const task = (async () => {
-                let timer: ReturnType<typeof setTimeout> | undefined;
-                try {
-                  const content = await Promise.race([
-                    textDiscovered.file.text(),
-                    new Promise<string>((_, reject) => {
-                      timer = setTimeout(
-                        () => reject(new Error('Sidecar read timeout')),
-                        4000
-                      );
-                    }),
-                  ]);
-                  if (abortController.signal.aborted) return;
-                  const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
-                  const record = parseSidecarRecord(cleanPath, content);
-                  if (record) {
-                    sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
+          try {
+            await driveScan(
+              (discovered) => {
+                if (abortController.signal.aborted) return;
+                discoveredCount++;
+                pendingQueue.push(discovered);
+                if (!lastFileName) lastFileName = discovered.file.name;
+                pumpInspectors();
+              },
+              (textDiscovered) => {
+                if (abortController.signal.aborted) return;
+                const task = (async () => {
+                  let timer: ReturnType<typeof setTimeout> | undefined;
+                  try {
+                    const content = await Promise.race([
+                      textDiscovered.file.text(),
+                      new Promise<string>((_, reject) => {
+                        timer = setTimeout(
+                          () => reject(new Error('Sidecar read timeout')),
+                          4000
+                        );
+                      }),
+                    ]);
+                    if (abortController.signal.aborted) return;
+                    const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
+                    const record = parseSidecarRecord(cleanPath, content);
+                    if (record) {
+                      sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
+                    }
+                  } catch {
+                    // ignore unreadable or timed out text file
+                  } finally {
+                    if (timer !== undefined) clearTimeout(timer);
                   }
-                } catch {
-                  // ignore unreadable or timed out text file
-                } finally {
-                  if (timer !== undefined) clearTimeout(timer);
+                })();
+                textReadPromises.push(task);
+              },
+              abortController.signal
+            );
+          } catch {
+            // Ensure already-discovered files still finish inspection even if scan throws
+          }
+
+          scanFinished = true;
+          checkDone();
+          await allDonePromise;
+          await Promise.all(textReadPromises);
+        } finally {
+          window.clearInterval(flushTimer);
+          abortController.signal.removeEventListener('abort', onAbort);
+          flushUi();
+
+          // Reconcile all sidecars against both newly added and pre-existing queue items
+          if (!abortController.signal.aborted && sidecarMapRef.current.size > 0) {
+            const allRecords = Array.from(sidecarMapRef.current.values());
+            setItems((prev) => {
+              const next = prev.map((it) => {
+                const sidecars = findSidecarsForImage(it.relativePath, allRecords);
+                if (!sidecars.txt && !sidecars.info) return it;
+                const nextMeta = mergeSidecarMetadata(it.metadata, sidecars);
+                if (nextMeta === it.metadata) return it;
+                if (isBatchZipActiveRef.current && it.status !== 'idle' && it.status !== 'queued') {
+                  return { ...it, metadata: nextMeta };
                 }
-              })();
-              textReadPromises.push(task);
-            },
-            abortController.signal
-          );
-        } catch {
-          // Ensure already-discovered files still finish inspection even if scan throws
+                if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+                if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+                return {
+                  ...it,
+                  metadata: nextMeta,
+                  status: 'idle' as const,
+                  statusMessage: undefined,
+                  convertedBlob: undefined,
+                  convertedUrl: undefined,
+                  convertedFormat: undefined,
+                  convertedSize: undefined,
+                  convertedWidth: undefined,
+                  convertedHeight: undefined,
+                  metadataVerified: false,
+                  settingsSignature: undefined,
+                  isPreviewing: false,
+                  previewUrl: undefined,
+                  previewFormat: undefined,
+                  previewSize: undefined,
+                  previewWidth: undefined,
+                  previewHeight: undefined,
+                  previewVerified: undefined,
+                  previewSettingsSignature: undefined,
+                  previewError: undefined,
+                };
+              });
+              itemsRef.current = next;
+              return next;
+            });
+          }
+
+          if (scanAbortRef.current === abortController) {
+            scanAbortRef.current = null;
+          }
+          if (activeScanPromiseRef.current === scanPromise) {
+            activeScanPromiseRef.current = null;
+          }
+          isScanningRef.current = false;
+          setIsScanning(false);
+          if (!isBatchZipActiveRef.current) {
+            setOperation(IDLE_OPERATION);
+          }
+          notifyScanOrBatchWaiters();
         }
 
-        scanFinished = true;
-        checkDone();
-        await allDonePromise;
-        await Promise.all(textReadPromises);
-      } finally {
-        window.clearInterval(flushTimer);
-        abortController.signal.removeEventListener('abort', onAbort);
-        flushUi();
+        return { addedCount, discoveredCount, readErrors };
+      };
 
-        // Reconcile all sidecars against both newly added and pre-existing queue items
-        if (!abortController.signal.aborted && sidecarMapRef.current.size > 0) {
-          const allRecords = Array.from(sidecarMapRef.current.values());
-          setItems((prev) =>
-            prev.map((it) => {
-              const sidecars = findSidecarsForImage(it.relativePath, allRecords);
-              if (!sidecars.txt && !sidecars.info) return it;
-              const nextMeta = mergeSidecarMetadata(it.metadata, sidecars);
-              if (nextMeta === it.metadata) return it;
-              if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
-              if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
-              return {
-                ...it,
-                metadata: nextMeta,
-                status: 'idle',
-                statusMessage: undefined,
-                convertedBlob: undefined,
-                convertedUrl: undefined,
-                convertedFormat: undefined,
-                convertedSize: undefined,
-                convertedWidth: undefined,
-                convertedHeight: undefined,
-                metadataVerified: false,
-                settingsSignature: undefined,
-                isPreviewing: false,
-                previewUrl: undefined,
-                previewFormat: undefined,
-                previewSize: undefined,
-                previewWidth: undefined,
-                previewHeight: undefined,
-                previewVerified: undefined,
-                previewSettingsSignature: undefined,
-                previewError: undefined,
-              };
-            })
-          );
-        }
-
-        if (scanAbortRef.current === abortController) {
-          scanAbortRef.current = null;
-        }
-        setOperation(IDLE_OPERATION);
-      }
-
-      return { addedCount, discoveredCount, readErrors };
+      const scanPromise = runIngest();
+      activeScanPromiseRef.current = scanPromise;
+      return scanPromise;
     },
-    [effectiveConcurrency]
+    [effectiveConcurrency, notifyScanOrBatchWaiters]
   );
 
   const handleDropSnapshot = useCallback(
@@ -1233,32 +1286,29 @@ export default function App() {
   };
 
   const handleConvertAndDownloadAll = async () => {
-    if (operation.active || items.length === 0) return;
-
-    const sig = getSettingsSignature(effectiveSettings);
-    const alreadyReady: ImageQueueItem[] = [];
-    const targets: ImageQueueItem[] = [];
-
-    for (const it of items) {
-      if (
-        (it.status === 'converted' || it.status === 'warning') &&
-        it.settingsSignature === sig &&
-        it.convertedBlob &&
-        it.convertedFormat
-      ) {
-        alreadyReady.push(it);
-      } else {
-        targets.push(it);
-      }
+    const canStartDuringScan =
+      isScanningRef.current || operation.kind === 'scanning';
+    if (
+      isBatchZipActiveRef.current ||
+      (operation.active && !canStartDuringScan) ||
+      itemsRef.current.length === 0
+    ) {
+      return;
     }
 
+    isBatchZipActiveRef.current = true;
+    setIsBatchZipActive(true);
     cancelBatchRef.current = false;
+
+    const sig = getSettingsSignature(effectiveSettings);
 
     let zipSession: ZipStreamSession | null = null;
     try {
       zipSession = await createZipStreamSession();
       zipSessionRef.current = zipSession;
     } catch {
+      isBatchZipActiveRef.current = false;
+      setIsBatchZipActive(false);
       return;
     }
 
@@ -1275,22 +1325,104 @@ export default function App() {
       );
     };
 
-    // Pack already-converted items right away on the background ZIP worker thread
-    for (const readyItem of alreadyReady) {
-      queueZipEntry(
-        readyItem,
-        readyItem.convertedBlob!,
-        readyItem.convertedFormat!
-      );
-    }
+    const handledIds = new Set<string>();
+    const pendingConvertQueue: ImageQueueItem[] = [];
+    let discoveredTargetCount = 0;
+    let packedReadyCount = 0;
+    let totalPixels = 0;
+    let completed = 0;
+    let completedPixels = 0;
+    let activeConvertWorkers = 0;
+    const startedAt = Date.now();
+    let currentFileName = '';
 
-    if (targets.length === 0) {
+    const collectNewItems = () => {
+      const newlyQueuedIds: string[] = [];
+      for (const it of itemsRef.current) {
+        if (handledIds.has(it.id)) continue;
+        handledIds.add(it.id);
+
+        if (
+          (it.status === 'converted' || it.status === 'warning') &&
+          it.settingsSignature === sig &&
+          it.convertedBlob &&
+          it.convertedFormat
+        ) {
+          packedReadyCount++;
+          queueZipEntry(it, it.convertedBlob, it.convertedFormat);
+        } else {
+          pendingConvertQueue.push(it);
+          discoveredTargetCount++;
+          totalPixels += Math.max(
+            1,
+            it.width *
+              it.height *
+              effectiveSettings.resizeScale *
+              effectiveSettings.resizeScale
+          );
+          if (!currentFileName) currentFileName = it.name;
+          newlyQueuedIds.push(it.id);
+        }
+      }
+
+      if (newlyQueuedIds.length > 0) {
+        const queuedSet = new Set(newlyQueuedIds);
+        setItems((prev) =>
+          prev.map((it) =>
+            queuedSet.has(it.id)
+              ? { ...it, status: 'queued', statusMessage: undefined }
+              : it
+          )
+        );
+      }
+    };
+
+    collectNewItems();
+
+    const computeTiming = () => {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedSeconds = elapsedMs / 1000;
+      let etaSeconds: number | null = null;
+      if (completed > 0 && completedPixels > 0 && !isScanningRef.current) {
+        const remainingPixels = Math.max(0, totalPixels - completedPixels);
+        const msPerPixel = elapsedMs / completedPixels;
+        etaSeconds = (remainingPixels * msPerPixel) / 1000;
+      }
+      return { elapsedSeconds, etaSeconds };
+    };
+
+    const updateConvertingOperation = (waitingForScan = false) => {
+      if (cancelBatchRef.current) return;
+      const { elapsedSeconds, etaSeconds } = computeTiming();
+      const totalForBar = Math.max(1, discoveredTargetCount);
+      setOperation({
+        active: true,
+        kind: 'converting',
+        label: waitingForScan
+          ? `Waiting for remaining files to load (${effectiveSettings.engine.toUpperCase()})`
+          : isScanningRef.current
+            ? `Converting & loading files (${effectiveSettings.engine.toUpperCase()})`
+            : `Converting & packing ZIP (${effectiveSettings.engine.toUpperCase()})`,
+        completed,
+        total: discoveredTargetCount > 0 ? totalForBar : 0,
+        currentFileName,
+        startedAt,
+        elapsedSeconds,
+        etaSeconds,
+      });
+    };
+
+    if (
+      discoveredTargetCount === 0 &&
+      !isScanningRef.current &&
+      activeScanPromiseRef.current === null
+    ) {
       setOperation({
         active: true,
         kind: 'zipping',
         label: 'Packaging STORE ZIP archive',
-        completed: alreadyReady.length,
-        total: alreadyReady.length,
+        completed: packedReadyCount,
+        total: packedReadyCount,
         currentFileName: '',
       });
       try {
@@ -1304,126 +1436,111 @@ export default function App() {
         }
       } finally {
         zipSessionRef.current = null;
+        isBatchZipActiveRef.current = false;
+        setIsBatchZipActive(false);
         setOperation(IDLE_OPERATION);
       }
       return;
     }
 
-    const targetIds = new Set(targets.map((t) => t.id));
-    setItems((prev) =>
-      prev.map((it) =>
-        targetIds.has(it.id)
-          ? { ...it, status: 'queued', statusMessage: undefined }
-          : it
-      )
-    );
-
-    let completed = 0;
-    const total = targets.length;
-    const totalPixels = targets.reduce(
-      (sum, it) =>
-        sum +
-        Math.max(
-          1,
-          it.width *
-            it.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        ),
-      0
-    );
-    let completedPixels = 0;
-    const startedAt = Date.now();
-    let currentFileName = targets[0]?.name || '';
-
-    const computeTiming = () => {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const elapsedSeconds = elapsedMs / 1000;
-      let etaSeconds: number | null = null;
-      if (completed > 0 && completedPixels > 0) {
-        const remainingPixels = Math.max(0, totalPixels - completedPixels);
-        const msPerPixel = elapsedMs / completedPixels;
-        etaSeconds = (remainingPixels * msPerPixel) / 1000;
-      }
-      return { elapsedSeconds, etaSeconds };
-    };
-
-    setOperation({
-      active: true,
-      kind: 'converting',
-      label: `Converting & packing ZIP (${effectiveSettings.engine.toUpperCase()})`,
-      completed: 0,
-      total,
-      currentFileName,
-      startedAt,
-      elapsedSeconds: 0,
-      etaSeconds: null,
-    });
+    updateConvertingOperation(false);
 
     const etaTimer = window.setInterval(() => {
       if (cancelBatchRef.current) return;
-      const { elapsedSeconds, etaSeconds } = computeTiming();
-      setOperation((prev) =>
-        prev.active && prev.kind === 'converting'
-          ? {
-              ...prev,
-              completed,
-              currentFileName,
-              elapsedSeconds,
-              etaSeconds,
-            }
-          : prev
-      );
+      const waiting =
+        activeConvertWorkers === 0 &&
+        pendingConvertQueue.length === 0 &&
+        (isScanningRef.current || activeScanPromiseRef.current !== null);
+      updateConvertingOperation(waiting);
     }, 500);
 
-    let cursor = 0;
-    const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
+    const waitForScanOrCancel = () =>
+      new Promise<void>((resolve) => {
+        if (cancelBatchRef.current) {
+          resolve();
+          return;
+        }
+        scanWaitersRef.current.add(resolve);
+      });
+
+    const workerCount = Math.max(1, effectiveSettings.concurrency);
 
     const runWorker = async () => {
-      while (cursor < targets.length && !cancelBatchRef.current) {
-        const index = cursor++;
-        const target = targets[index];
-        if (!target) break;
+      while (!cancelBatchRef.current) {
+        collectNewItems();
+        const target = pendingConvertQueue.shift();
+        if (target) {
+          activeConvertWorkers++;
+          currentFileName = target.name;
+          updateConvertingOperation(false);
 
-        currentFileName = target.name;
-        setOperation((prev) => ({
-          ...prev,
-          currentFileName,
-        }));
-
-        const res = await convertItemWithSettings(
-          target,
-          effectiveSettings,
-          sig,
-          'batch'
-        );
-        if (res && !cancelBatchRef.current) {
-          queueZipEntry(target, res.blob, res.format);
+          try {
+            const res = await convertItemWithSettings(
+              target,
+              effectiveSettings,
+              sig,
+              'batch'
+            );
+            if (res && !cancelBatchRef.current) {
+              queueZipEntry(target, res.blob, res.format);
+            }
+          } finally {
+            completed++;
+            completedPixels += Math.max(
+              1,
+              target.width *
+                target.height *
+                effectiveSettings.resizeScale *
+                effectiveSettings.resizeScale
+            );
+            activeConvertWorkers--;
+            currentFileName = target.name;
+            updateConvertingOperation(false);
+          }
+          continue;
         }
 
-        completed++;
-        completedPixels += Math.max(
-          1,
-          target.width *
-            target.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        );
+        if (isScanningRef.current || activeScanPromiseRef.current !== null) {
+          if (activeConvertWorkers === 0) {
+            updateConvertingOperation(true);
+          }
+          await waitForScanOrCancel();
+          continue;
+        }
 
-        const { elapsedSeconds, etaSeconds } = computeTiming();
-        setOperation((prev) => ({
-          ...prev,
-          completed,
-          currentFileName: target.name,
-          elapsedSeconds,
-          etaSeconds,
-        }));
+        collectNewItems();
+        if (pendingConvertQueue.length === 0) {
+          break;
+        }
       }
     };
 
     setBatchConversionPriority(true);
     try {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+      // Final safety barrier: if scan is somehow still settling, await it and convert any stragglers
+      while (
+        !cancelBatchRef.current &&
+        (isScanningRef.current || activeScanPromiseRef.current !== null)
+      ) {
+        if (activeScanPromiseRef.current) {
+          await activeScanPromiseRef.current;
+        }
+        collectNewItems();
+        if (pendingConvertQueue.length > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        } else {
+          break;
+        }
+      }
+
+      if (!cancelBatchRef.current) {
+        collectNewItems();
+        if (pendingConvertQueue.length > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        }
+      }
     } finally {
       window.clearInterval(etaTimer);
       setBatchConversionPriority(false);
@@ -1432,6 +1549,8 @@ export default function App() {
     if (cancelBatchRef.current) {
       zipSession.abort();
       zipSessionRef.current = null;
+      isBatchZipActiveRef.current = false;
+      setIsBatchZipActive(false);
       setItems((prev) =>
         prev.map((it) =>
           it.status === 'queued' || it.status === 'converting'
@@ -1455,8 +1574,8 @@ export default function App() {
         active: true,
         kind: 'zipping',
         label: 'Finalizing STORE ZIP archive',
-        completed: items.length,
-        total: items.length,
+        completed: itemsRef.current.length,
+        total: itemsRef.current.length,
         currentFileName: '',
       });
       await Promise.all(zipAddPromises);
@@ -1469,6 +1588,8 @@ export default function App() {
       // Ignore if aborted during finalization
     } finally {
       zipSessionRef.current = null;
+      isBatchZipActiveRef.current = false;
+      setIsBatchZipActive(false);
       setOperation(IDLE_OPERATION);
     }
   };
@@ -1479,6 +1600,9 @@ export default function App() {
     abortBatchConversions();
     zipSessionRef.current?.abort();
     zipSessionRef.current = null;
+    isBatchZipActiveRef.current = false;
+    setIsBatchZipActive(false);
+    notifyScanOrBatchWaiters();
     setOperation(IDLE_OPERATION);
   };
 
@@ -1736,7 +1860,12 @@ export default function App() {
           items={items}
           selectedId={selectedId}
           isBusy={operation.active}
+          isScanning={isScanning}
           isConvertingBatch={operation.active && operation.kind === 'converting'}
+          isConvertAndDownloadBusy={
+            isBatchZipActive ||
+            (operation.active && operation.kind !== 'scanning')
+          }
           thumbnailSize={settings.thumbnailSize}
           storageSummary={storageSummary}
           isCollapsed={leftPanelCollapsed}

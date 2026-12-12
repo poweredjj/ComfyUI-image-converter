@@ -608,7 +608,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
                     <CheckCircle2 className="w-3 h-3" />
-                    Workflow Verified
+                    {item.metadata.hasWorkflow
+                      ? 'Workflow Verified'
+                      : item.metadata.parameters
+                        ? 'A1111 Verified'
+                        : 'Metadata Verified'}
                   </span>
                 )}
               </span>
@@ -776,7 +780,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
                     <CheckCircle2 className="w-3 h-3" />
-                    Workflow Verified
+                    {item.metadata.hasWorkflow
+                      ? 'Workflow Verified'
+                      : item.metadata.parameters
+                        ? 'A1111 Verified'
+                        : 'Metadata Verified'}
                   </span>
                 )}
               </span>
@@ -869,10 +877,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`
             : item.metadata.hasPrompt
               ? 'Prompt API attached'
-              : item.metadata.parameters ||
-                  Object.keys(item.metadata.extraTextChunks).length > 0
-                ? 'Parameters / Info attached'
-                : 'No ComfyUI metadata detected'}
+              : item.metadata.parameters
+                ? 'A1111 parameters attached'
+                : Object.keys(item.metadata.extraTextChunks).length > 0
+                  ? 'Extra metadata attached'
+                  : 'No AI metadata detected'}
         </span>
       </div>
     </main>
