@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { AlertTriangle, FolderPlus, Upload, X } from 'lucide-react';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
 import {
+  captureDataTransferSnapshot,
+  type CapturedDataTransferSnapshot,
   type DiscoveredFile,
   findSidecarsForImage,
   parseSidecarRecord,
   replaceExtension,
-  scanDataTransfer,
+  scanCapturedDataTransfer,
+  type ScanDiagnostics,
   scanFileListWithSidecars,
   type SidecarTextRecord,
 } from './lib/fileScanner';
@@ -65,6 +68,84 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+interface DropNotice {
+  title: string;
+  message: string;
+  details?: string;
+  showAddFolderButton?: boolean;
+}
+
+function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
+  const errors = [
+    ...diag.entryReadErrors,
+    ...diag.handleErrors,
+    ...diag.fileReadErrors,
+  ].slice(0, 4);
+
+  const dirList =
+    diag.directoryNames.length > 0
+      ? diag.directoryNames.slice(0, 3).join(', ') +
+        (diag.directoryNames.length > 3 ? ` (+${diag.directoryNames.length - 3})` : '')
+      : '';
+
+  const detailsParts = [
+    `types=[${diag.types.join(',') || 'none'}]`,
+    `items=${diag.itemCount}`,
+    `files=${diag.filesLength}`,
+    `entryDirs=${diag.entryDirectoryCount}(${diag.entryFilesFound}f)`,
+    `handleDirs=${diag.handleDirectoryCount}(${diag.handleFilesFound}f)`,
+    `zeroByte=${diag.zeroByteFiles}`,
+    `other=${diag.unsupportedFiles}`,
+  ];
+  if (errors.length > 0) {
+    detailsParts.push(`errors=[${errors.join(' | ')}]`);
+  }
+  const details = detailsParts.join(' · ');
+
+  const looksLikeFolderDrop =
+    diag.directoryNames.length > 0 ||
+    diag.entryDirectoryCount > 0 ||
+    diag.handleDirectoryCount > 0 ||
+    (diag.zeroByteFiles > 0 && diag.unsupportedFiles === 0);
+
+  if (looksLikeFolderDrop) {
+    const folderLabel = dirList ? ` "${dirList}"` : '';
+    if (errors.length > 0) {
+      return {
+        title: `Could not read dropped folder${folderLabel}`,
+        message:
+          'The browser blocked or failed to read files from the dropped folder (common in embedded iframe previews or mapped/virtual drives). Use Add Folder to pick it directly.',
+        details,
+        showAddFolderButton: true,
+      };
+    }
+    return {
+      title: `Browser returned 0 readable files for folder${folderLabel}`,
+      message:
+        'Chromium often blocks folder drag-and-drop inside embedded previews or on certain mapped drives (e.g. V:\\) while still allowing direct file drops. Click Add Folder to load the folder via the system picker.',
+      details,
+      showAddFolderButton: true,
+    };
+  }
+
+  if (diag.unsupportedFiles > 0) {
+    return {
+      title: 'No supported images found',
+      message: `Skipped ${diag.unsupportedFiles} non-image file(s). Supported formats: PNG, JPEG, WebP, and AVIF.`,
+      details,
+      showAddFolderButton: false,
+    };
+  }
+
+  return {
+    title: 'Nothing imported from drop',
+    message:
+      'The browser did not expose readable image files from this drag-and-drop operation. Try dragging the files directly or use Add Folder / Add Files.',
+    details,
+    showAddFolderButton: true,
+  };
+}
+
 export default function App() {
   const [settings, setSettings] = useState<CompressionSettings>(() =>
     loadSettings()
@@ -74,6 +155,7 @@ export default function App() {
   const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const [dropNotice, setDropNotice] = useState<DropNotice | null>(null);
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('comfy-panel-left-collapsed') === '1';
@@ -551,16 +633,29 @@ export default function App() {
     [effectiveConcurrency]
   );
 
-  const handleDropDataTransfer = useCallback(
-    async (dt: DataTransfer) => {
+  const handleDropSnapshot = useCallback(
+    async (snapshot: CapturedDataTransferSnapshot) => {
       if (operation.active) return;
+      let diagnostics: ScanDiagnostics | null = null;
       await streamIngest((pushFile, pushTextFile, signal) =>
-        scanDataTransfer(dt, {
+        scanCapturedDataTransfer(snapshot, {
           onFile: pushFile,
           onTextFile: pushTextFile,
+          onDiagnostics: (d) => {
+            diagnostics = d;
+          },
           signal,
         })
       );
+
+      if (diagnostics) {
+        const finalDiag = diagnostics as ScanDiagnostics;
+        if (finalDiag.discoveredImages > 0) {
+          setDropNotice(null);
+        } else {
+          setDropNotice(buildEmptyDropNotice(finalDiag));
+        }
+      }
     },
     [streamIngest, operation.active]
   );
@@ -571,8 +666,17 @@ export default function App() {
     const files = e.target.files;
     if (files && files.length > 0 && !operation.active) {
       const { images, textFiles } = scanFileListWithSidecars(files);
+      const totalSelected = files.length;
       e.target.value = '';
       if (images.length > 0 || textFiles.length > 0) {
+        if (images.length > 0) {
+          setDropNotice(null);
+        } else {
+          setDropNotice({
+            title: 'No supported images found in selection',
+            message: `Loaded ${textFiles.length} sidecar text file(s), but none of the ${totalSelected} selected file(s) are PNG, JPEG, WebP, or AVIF images.`,
+          });
+        }
         await streamIngest(async (pushFile, pushTextFile, signal) => {
           for (const txtEntry of textFiles) {
             if (signal.aborted) break;
@@ -582,6 +686,11 @@ export default function App() {
             if (signal.aborted) break;
             pushFile(entry);
           }
+        });
+      } else {
+        setDropNotice({
+          title: 'No supported images found in selection',
+          message: `Skipped ${totalSelected} file(s). Supported formats: PNG, JPEG, WebP, and AVIF.`,
         });
       }
       return;
@@ -612,6 +721,7 @@ export default function App() {
     cancelThumbnailsForIds();
     pendingDownloadIdsRef.current.clear();
     sidecarMapRef.current.clear();
+    setDropNotice(null);
     for (const item of items) {
       URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -1357,8 +1467,21 @@ export default function App() {
   );
 
   const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
-    if (!dt?.types) return false;
-    return Array.from(dt.types).includes('Files');
+    if (!dt) return false;
+    if (dt.types) {
+      const types = Array.from(dt.types);
+      if (
+        types.some(
+          (t) => t.toLowerCase() === 'files' || t === 'application/x-moz-file'
+        )
+      ) {
+        return true;
+      }
+    }
+    if (dt.items && Array.from(dt.items).some((it) => it.kind === 'file')) {
+      return true;
+    }
+    return (dt.files?.length ?? 0) > 0;
   };
 
   const handleRootDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
@@ -1389,14 +1512,21 @@ export default function App() {
   };
 
   const handleRootDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const dt = e.nativeEvent?.dataTransfer ?? e.dataTransfer;
+    const snapshot = dt ? captureDataTransferSnapshot(dt) : null;
     e.preventDefault();
     dragDepthRef.current = 0;
     setIsGlobalDragging(false);
-    if (
-      e.dataTransfer &&
-      (e.dataTransfer.items?.length > 0 || e.dataTransfer.files?.length > 0)
-    ) {
-      void handleDropDataTransfer(e.dataTransfer);
+    if (!snapshot) return;
+    if (operation.active) {
+      setDropNotice({
+        title: 'Operation in progress',
+        message: 'Wait for the active scan or conversion to finish before dropping more files.',
+      });
+      return;
+    }
+    if (snapshot.items.length > 0 || snapshot.files.length > 0) {
+      void handleDropSnapshot(snapshot);
     }
   };
 
@@ -1421,6 +1551,10 @@ export default function App() {
         ref={folderInputRef}
         type="file"
         multiple
+        {...({
+          webkitdirectory: '',
+          directory: '',
+        } as React.InputHTMLAttributes<HTMLInputElement>)}
         onChange={handleFileInputChange}
         className="hidden"
       />
@@ -1435,6 +1569,48 @@ export default function App() {
         onClearQueue={handleClearQueue}
         onCancelOperation={handleCancelOperation}
       />
+
+      {dropNotice && (
+        <div className="shrink-0 bg-[#1B1812] border-b border-[#F59E0B]/40 px-4 py-2 flex items-center justify-between gap-4">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[#FDE68A] truncate">
+                {dropNotice.title}
+              </div>
+              <div className="text-xs text-[#D6C7A9] leading-snug">
+                {dropNotice.message}
+              </div>
+              {dropNotice.details && (
+                <div className="text-[10px] font-mono text-[#9CA3AF] mt-0.5 truncate">
+                  {dropNotice.details}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {dropNotice.showAddFolderButton && (
+              <button
+                type="button"
+                disabled={operation.active}
+                onClick={() => folderInputRef.current?.click()}
+                className="px-2.5 py-1 text-xs font-medium text-[#0C0E12] bg-[#F59E0B] hover:bg-[#FBBF24] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                Add Folder
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDropNotice(null)}
+              className="p-1 text-[#9CA3AF] hover:text-[#E6EAF0] rounded transition-colors cursor-pointer"
+              title="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Three-Pane Studio Workbench */}
       <div className="flex-1 min-h-0 flex">

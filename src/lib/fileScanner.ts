@@ -113,6 +113,8 @@ interface FileSystemFileHandleLike {
   kind: 'file';
   name: string;
   getFile: () => Promise<File>;
+  queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
+  requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
 }
 
 interface FileSystemDirectoryHandleLike {
@@ -120,6 +122,8 @@ interface FileSystemDirectoryHandleLike {
   name: string;
   values?: () => AsyncIterable<FileSystemFileHandleLike | FileSystemDirectoryHandleLike>;
   entries?: () => AsyncIterable<[string, FileSystemFileHandleLike | FileSystemDirectoryHandleLike]>;
+  queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
+  requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<'granted' | 'denied' | 'prompt'>;
 }
 
 type FileSystemHandleLike =
@@ -130,6 +134,123 @@ type DataTransferItemWithHandle = DataTransferItem & {
   getAsFileSystemHandle?: () => Promise<FileSystemHandleLike | null>;
 };
 
+export interface ScanDiagnostics {
+  types: string[];
+  itemCount: number;
+  fileItemCount: number;
+  filesLength: number;
+  directoryNames: string[];
+  entryDirectoryCount: number;
+  entryFilesFound: number;
+  entryReadErrors: string[];
+  handleDirectoryCount: number;
+  handleFilesFound: number;
+  handleErrors: string[];
+  directFilesCount: number;
+  fallbackFilesCount: number;
+  discoveredImages: number;
+  discoveredTextFiles: number;
+  unsupportedFiles: number;
+  zeroByteFiles: number;
+  fileReadErrors: string[];
+}
+
+export interface CapturedDataTransferItem {
+  kind: string;
+  type: string;
+  entry: FileSystemEntry | null;
+  entryError: string | null;
+  handlePromise: Promise<{ handle: FileSystemHandleLike | null; error: string | null }> | null;
+  directFile: File | null;
+  directFileError: string | null;
+}
+
+export interface CapturedDataTransferSnapshot {
+  types: string[];
+  items: CapturedDataTransferItem[];
+  files: File[];
+}
+
+function formatError(err: unknown): string {
+  if (err instanceof Error) {
+    return err.name && err.message
+      ? `${err.name}: ${err.message}`
+      : err.message || err.name;
+  }
+  return String(err);
+}
+
+function pushUniqueBounded(target: string[], value: string, limit = 12): void {
+  if (!value || target.length >= limit || target.includes(value)) return;
+  target.push(value);
+}
+
+export function captureDataTransferSnapshot(
+  dataTransfer: DataTransfer
+): CapturedDataTransferSnapshot {
+  const types = Array.from(dataTransfer.types || []);
+  const rawItems = Array.from(dataTransfer.items || []);
+  const capturedItems: CapturedDataTransferItem[] = [];
+
+  for (const item of rawItems) {
+    if (item.kind !== 'file') continue;
+
+    let entry: FileSystemEntry | null = null;
+    let entryError: string | null = null;
+    try {
+      if (typeof item.webkitGetAsEntry === 'function') {
+        entry = item.webkitGetAsEntry();
+      }
+    } catch (err) {
+      entry = null;
+      entryError = formatError(err);
+    }
+
+    let handlePromise: Promise<{
+      handle: FileSystemHandleLike | null;
+      error: string | null;
+    }> | null = null;
+    try {
+      const withHandle = item as DataTransferItemWithHandle;
+      if (typeof withHandle.getAsFileSystemHandle === 'function') {
+        handlePromise = withHandle
+          .getAsFileSystemHandle()
+          .then((handle) => ({ handle, error: null }))
+          .catch((err) => ({ handle: null, error: formatError(err) }));
+      }
+    } catch (err) {
+      handlePromise = Promise.resolve({
+        handle: null,
+        error: formatError(err),
+      });
+    }
+
+    let directFile: File | null = null;
+    let directFileError: string | null = null;
+    try {
+      if (!entry?.isDirectory && typeof item.getAsFile === 'function') {
+        directFile = item.getAsFile();
+      }
+    } catch (err) {
+      directFile = null;
+      directFileError = formatError(err);
+    }
+
+    capturedItems.push({
+      kind: item.kind,
+      type: item.type,
+      entry,
+      entryError,
+      handlePromise,
+      directFile,
+      directFileError,
+    });
+  }
+
+  const files = Array.from(dataTransfer.files || []);
+  return { types, items: capturedItems, files };
+}
+
 function readEntriesBatch(
   reader: FileSystemDirectoryReader
 ): Promise<FileSystemEntry[]> {
@@ -139,7 +260,8 @@ function readEntriesBatch(
 }
 
 async function readAllDirectoryEntries(
-  dirEntry: FileSystemDirectoryEntry
+  dirEntry: FileSystemDirectoryEntry,
+  diagnostics: ScanDiagnostics
 ): Promise<FileSystemEntry[]> {
   try {
     const reader = dirEntry.createReader();
@@ -148,26 +270,47 @@ async function readAllDirectoryEntries(
       let batch: FileSystemEntry[];
       try {
         batch = await readEntriesBatch(reader);
-      } catch {
+      } catch (err) {
+        pushUniqueBounded(
+          diagnostics.entryReadErrors,
+          `${dirEntry.name || 'folder'}: ${formatError(err)}`
+        );
         break;
       }
       if (!batch || batch.length === 0) break;
       all.push(...batch);
     }
     return all;
-  } catch {
+  } catch (err) {
+    pushUniqueBounded(
+      diagnostics.entryReadErrors,
+      `${dirEntry.name || 'folder'}: ${formatError(err)}`
+    );
     return [];
   }
 }
 
-function getFileFromEntry(fileEntry: FileSystemFileEntry): Promise<File | null> {
+function getFileFromEntry(
+  fileEntry: FileSystemFileEntry,
+  diagnostics: ScanDiagnostics
+): Promise<File | null> {
   return new Promise((resolve) => {
     try {
       fileEntry.file(
         (file) => resolve(file),
-        () => resolve(null)
+        (err) => {
+          pushUniqueBounded(
+            diagnostics.fileReadErrors,
+            `${fileEntry.name}: ${formatError(err)}`
+          );
+          resolve(null);
+        }
       );
-    } catch {
+    } catch (err) {
+      pushUniqueBounded(
+        diagnostics.fileReadErrors,
+        `${fileEntry.name}: ${formatError(err)}`
+      );
       resolve(null);
     }
   });
@@ -177,6 +320,7 @@ export interface ScanDataTransferOptions {
   onFound?: (count: number, currentName: string) => void;
   onFile?: (discovered: DiscoveredFile) => void;
   onTextFile?: (discovered: DiscoveredFile) => void;
+  onDiagnostics?: (diagnostics: ScanDiagnostics) => void;
   signal?: AbortSignal;
 }
 
@@ -185,6 +329,7 @@ interface EmitContext {
   seenImageKeys: Set<string>;
   seenTextKeys: Set<string>;
   textCount: number;
+  diagnostics: ScanDiagnostics;
   options?: ScanDataTransferOptions;
 }
 
@@ -194,14 +339,21 @@ function emitDiscoveredFile(
   ctx: EmitContext
 ): void {
   if (!file || ctx.options?.signal?.aborted) return;
-  if (file.size === 0 && !file.name.includes('.')) return;
+  if (file.size === 0) {
+    ctx.diagnostics.zeroByteFiles++;
+    if (!file.name.includes('.') && file.type === '') {
+      pushUniqueBounded(ctx.diagnostics.directoryNames, file.name);
+    }
+    return;
+  }
 
   const cleanRel = relativePath.replace(/^\/+/, '') || file.name;
   const dedupKey = `${cleanRel.toLowerCase()}|${file.size}|${file.lastModified}`;
 
   if (isSupportedImageFile(file)) {
-    if (file.size === 0 || ctx.seenImageKeys.has(dedupKey)) return;
+    if (ctx.seenImageKeys.has(dedupKey)) return;
     ctx.seenImageKeys.add(dedupKey);
+    ctx.diagnostics.discoveredImages++;
     const item: DiscoveredFile = { file, relativePath: cleanRel };
     ctx.out.push(item);
     ctx.options?.onFile?.(item);
@@ -210,7 +362,10 @@ function emitDiscoveredFile(
     if (ctx.seenTextKeys.has(dedupKey)) return;
     ctx.seenTextKeys.add(dedupKey);
     ctx.textCount++;
+    ctx.diagnostics.discoveredTextFiles++;
     ctx.options?.onTextFile?.({ file, relativePath: cleanRel });
+  } else {
+    ctx.diagnostics.unsupportedFiles++;
   }
 }
 
@@ -222,8 +377,12 @@ async function walkEntry(
   if (ctx.options?.signal?.aborted) return;
 
   if (entry.isFile) {
-    const file = await getFileFromEntry(entry as FileSystemFileEntry);
+    const file = await getFileFromEntry(
+      entry as FileSystemFileEntry,
+      ctx.diagnostics
+    );
     if (!file || ctx.options?.signal?.aborted) return;
+    ctx.diagnostics.entryFilesFound++;
     const rel = parentPath ? `${parentPath}/${file.name}` : file.name;
     emitDiscoveredFile(file, rel, ctx);
     return;
@@ -231,16 +390,56 @@ async function walkEntry(
 
   if (entry.isDirectory) {
     const dirEntry = entry as FileSystemDirectoryEntry;
+    ctx.diagnostics.entryDirectoryCount++;
+    if (!parentPath && dirEntry.name) {
+      pushUniqueBounded(ctx.diagnostics.directoryNames, dirEntry.name);
+    }
     const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
-    const children = await readAllDirectoryEntries(dirEntry);
+    const children = await readAllDirectoryEntries(dirEntry, ctx.diagnostics);
     for (const child of children) {
       if (ctx.options?.signal?.aborted) return;
       try {
         await walkEntry(child, nextPath, ctx);
-      } catch {
-        // Continue scanning remaining directory entries
+      } catch (err) {
+        pushUniqueBounded(
+          ctx.diagnostics.entryReadErrors,
+          `${child.name || nextPath}: ${formatError(err)}`
+        );
       }
     }
+  }
+}
+
+async function ensureHandleReadPermission(
+  handle: FileSystemHandleLike,
+  diagnostics: ScanDiagnostics
+): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({ mode: 'read' });
+      if (current === 'granted') return true;
+      if (typeof handle.requestPermission === 'function') {
+        const next = await handle.requestPermission({ mode: 'read' });
+        if (next === 'granted') return true;
+        pushUniqueBounded(
+          diagnostics.handleErrors,
+          `${handle.name || 'folder'}: permission ${next}`
+        );
+        return false;
+      }
+      pushUniqueBounded(
+        diagnostics.handleErrors,
+        `${handle.name || 'folder'}: permission ${current}`
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    pushUniqueBounded(
+      diagnostics.handleErrors,
+      `${handle.name || 'folder'}: ${formatError(err)}`
+    );
+    return false;
   }
 }
 
@@ -255,15 +454,26 @@ async function walkFileSystemHandle(
     try {
       const file = await handle.getFile();
       if (!file || ctx.options?.signal?.aborted) return;
+      ctx.diagnostics.handleFilesFound++;
       const rel = parentPath ? `${parentPath}/${file.name}` : file.name;
       emitDiscoveredFile(file, rel, ctx);
-    } catch {
-      // Skip unreadable file handle
+    } catch (err) {
+      pushUniqueBounded(
+        ctx.diagnostics.fileReadErrors,
+        `${handle.name}: ${formatError(err)}`
+      );
     }
     return;
   }
 
   if (handle.kind === 'directory') {
+    ctx.diagnostics.handleDirectoryCount++;
+    if (!parentPath && handle.name) {
+      pushUniqueBounded(ctx.diagnostics.directoryNames, handle.name);
+    }
+    const allowed = await ensureHandleReadPermission(handle, ctx.diagnostics);
+    if (!allowed) return;
+
     const nextPath = parentPath ? `${parentPath}/${handle.name}` : handle.name;
     try {
       const iterable =
@@ -281,18 +491,28 @@ async function walkFileSystemHandle(
         if (ctx.options?.signal?.aborted) return;
         try {
           await walkFileSystemHandle(child, nextPath, ctx);
-        } catch {
-          // Continue scanning remaining entries
+        } catch (err) {
+          pushUniqueBounded(
+            ctx.diagnostics.handleErrors,
+            `${child.name || nextPath}: ${formatError(err)}`
+          );
         }
       }
-    } catch {
-      // Skip unreadable directory handle
+    } catch (err) {
+      pushUniqueBounded(
+        diagnosticsErrorTarget(ctx.diagnostics),
+        `${handle.name || 'folder'}: ${formatError(err)}`
+      );
     }
   }
 }
 
-export async function scanDataTransfer(
-  dataTransfer: DataTransfer,
+function diagnosticsErrorTarget(diagnostics: ScanDiagnostics): string[] {
+  return diagnostics.handleErrors;
+}
+
+export async function scanCapturedDataTransfer(
+  snapshot: CapturedDataTransferSnapshot,
   optionsOrOnFound?: ScanDataTransferOptions | ((count: number, currentName: string) => void)
 ): Promise<DiscoveredFile[]> {
   const options: ScanDataTransferOptions =
@@ -300,68 +520,52 @@ export async function scanDataTransfer(
       ? { onFound: optionsOrOnFound }
       : optionsOrOnFound || {};
 
+  const diagnostics: ScanDiagnostics = {
+    types: snapshot.types,
+    itemCount: snapshot.items.length,
+    fileItemCount: snapshot.items.length,
+    filesLength: snapshot.files.length,
+    directoryNames: [],
+    entryDirectoryCount: 0,
+    entryFilesFound: 0,
+    entryReadErrors: [],
+    handleDirectoryCount: 0,
+    handleFilesFound: 0,
+    handleErrors: [],
+    directFilesCount: 0,
+    fallbackFilesCount: 0,
+    discoveredImages: 0,
+    discoveredTextFiles: 0,
+    unsupportedFiles: 0,
+    zeroByteFiles: 0,
+    fileReadErrors: [],
+  };
+
   const ctx: EmitContext = {
     out: [],
     seenImageKeys: new Set<string>(),
     seenTextKeys: new Set<string>(),
     textCount: 0,
+    diagnostics,
     options,
   };
 
-  const items = Array.from(dataTransfer.items || []);
-
-  // Capture FileSystemEntry, FileSystemHandle, and File handles synchronously before any await
-  const capturedItems: Array<{
-    entry: FileSystemEntry | null;
-    handlePromise: Promise<FileSystemHandleLike | null> | null;
-    directFile: File | null;
-  }> = [];
-
-  for (const item of items) {
-    if (item.kind !== 'file') continue;
-    let entry: FileSystemEntry | null = null;
-    try {
-      if (typeof item.webkitGetAsEntry === 'function') {
-        entry = item.webkitGetAsEntry();
-      }
-    } catch {
-      entry = null;
-    }
-
-    let handlePromise: Promise<FileSystemHandleLike | null> | null = null;
-    try {
-      const withHandle = item as DataTransferItemWithHandle;
-      if (typeof withHandle.getAsFileSystemHandle === 'function') {
-        handlePromise = withHandle.getAsFileSystemHandle().catch(() => null);
-      }
-    } catch {
-      handlePromise = null;
-    }
-
-    let directFile: File | null = null;
-    try {
-      if (!entry?.isDirectory && typeof item.getAsFile === 'function') {
-        directFile = item.getAsFile();
-      }
-    } catch {
-      directFile = null;
-    }
-
-    capturedItems.push({ entry, handlePromise, directFile });
-  }
-
-  const fallbackFiles = Array.from(dataTransfer.files || []);
-
-  // Walk each dropped item via FileSystemEntry first, falling back to FileSystemHandle / directFile
-  for (const cap of capturedItems) {
+  for (const cap of snapshot.items) {
     if (options.signal?.aborted) break;
+    if (cap.entryError) {
+      pushUniqueBounded(diagnostics.entryReadErrors, cap.entryError);
+    }
+    if (cap.directFileError) {
+      pushUniqueBounded(diagnostics.fileReadErrors, cap.directFileError);
+    }
+
     const prevCount = ctx.out.length + ctx.textCount;
 
     if (cap.entry) {
       try {
         await walkEntry(cap.entry, '', ctx);
-      } catch {
-        // fallback below
+      } catch (err) {
+        pushUniqueBounded(diagnostics.entryReadErrors, formatError(err));
       }
     }
 
@@ -371,12 +575,15 @@ export async function scanDataTransfer(
       cap.handlePromise
     ) {
       try {
-        const handle = await cap.handlePromise;
+        const { handle, error } = await cap.handlePromise;
+        if (error) {
+          pushUniqueBounded(diagnostics.handleErrors, error);
+        }
         if (handle) {
           await walkFileSystemHandle(handle, '', ctx);
         }
-      } catch {
-        // fallback below
+      } catch (err) {
+        pushUniqueBounded(diagnostics.handleErrors, formatError(err));
       }
     }
 
@@ -385,6 +592,7 @@ export async function scanDataTransfer(
       ctx.out.length + ctx.textCount === prevCount &&
       cap.directFile
     ) {
+      diagnostics.directFilesCount++;
       const rel =
         (cap.directFile as File & { webkitRelativePath?: string })
           .webkitRelativePath || cap.directFile.name;
@@ -394,8 +602,9 @@ export async function scanDataTransfer(
 
   // Fallback for browsers or drop sources that populate dataTransfer.files only
   if (!options.signal?.aborted && ctx.out.length + ctx.textCount === 0) {
-    for (const file of fallbackFiles) {
+    for (const file of snapshot.files) {
       if (options.signal?.aborted) break;
+      diagnostics.fallbackFilesCount++;
       const rel =
         (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
         file.name;
@@ -403,7 +612,16 @@ export async function scanDataTransfer(
     }
   }
 
+  options.onDiagnostics?.(diagnostics);
   return ctx.out;
+}
+
+export async function scanDataTransfer(
+  dataTransfer: DataTransfer,
+  optionsOrOnFound?: ScanDataTransferOptions | ((count: number, currentName: string) => void)
+): Promise<DiscoveredFile[]> {
+  const snapshot = captureDataTransferSnapshot(dataTransfer);
+  return scanCapturedDataTransfer(snapshot, optionsOrOnFound);
 }
 
 export function scanFileList(fileList: FileList): DiscoveredFile[] {
