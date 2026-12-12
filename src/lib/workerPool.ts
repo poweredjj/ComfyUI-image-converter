@@ -381,6 +381,9 @@ async function inspectImageMainThreadFallback(
   file: File
 ): Promise<BackgroundInspectResult> {
   const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length === 0) {
+    throw new Error('NotFoundError: File could not be read (0 bytes)');
+  }
   const { format, metadata } = extractComfyMetadata(bytes, file.name);
   if (file.lastModified) {
     metadata.timestamps = {

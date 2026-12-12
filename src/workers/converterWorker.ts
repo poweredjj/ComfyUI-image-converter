@@ -135,6 +135,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === 'inspect') {
       const bytes = new Uint8Array(await msg.file.arrayBuffer());
+      if (bytes.length === 0) {
+        throw new Error('NotFoundError: File could not be read (0 bytes)');
+      }
       const { format, metadata } = extractComfyMetadata(bytes, msg.file.name);
       if (msg.file.lastModified) {
         metadata.timestamps = {

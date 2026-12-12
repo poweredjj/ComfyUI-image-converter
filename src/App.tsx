@@ -84,11 +84,15 @@ interface DropNotice {
   showOpenNewTabLink?: boolean;
 }
 
-function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
+function buildEmptyDropNotice(
+  diag: ScanDiagnostics,
+  ingestReadErrors: string[] = []
+): DropNotice {
   const errors = [
     ...diag.entryReadErrors,
     ...diag.handleErrors,
     ...diag.fileReadErrors,
+    ...ingestReadErrors,
   ].slice(0, 4);
 
   const dirList =
@@ -119,15 +123,27 @@ function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
     (diag.zeroByteFiles > 0 && diag.unsupportedFiles === 0);
 
   const embedded = isEmbeddedInIframe();
+  const hasNotFound = errors.some((err) => err.includes('NotFoundError'));
+  const hasLongFilenames = errors.some((err) => err.length >= 120);
 
   if (looksLikeFolderDrop) {
     const folderLabel = dirList ? ` "${dirList}"` : '';
+    if (hasNotFound && hasLongFilenames) {
+      return {
+        title: `Cannot read long filenames inside folder${folderLabel} (Windows 260-char path limit)`,
+        message:
+          'Chrome threw NotFoundError opening files inside this folder because "folder path + filename" exceeds Windows\' 260-character MAX_PATH limit. Move the folder to a shorter path (e.g. V:\\tmp\\) or drag the image files directly into the window instead of the folder.',
+        details,
+        showAddFolderButton: true,
+        showOpenNewTabLink: embedded,
+      };
+    }
     if (errors.length > 0) {
       return {
         title: `Could not read dropped folder${folderLabel}`,
         message: embedded
-          ? 'Embedded preview iframes in Chrome block folder drag-and-drop APIs (SecurityError). Use Add Folder here, or click Open in New Tab to drag folders directly.'
-          : 'The browser blocked or failed to read files from the dropped folder (e.g. mapped/virtual drive restrictions). Use Add Folder to pick it via the system dialog.',
+          ? 'The browser blocked or failed to read files inside this folder. Try Add Folder, Open in New Tab, or drag the files directly (note: Windows paths >260 chars also fail in Chrome).'
+          : 'The browser failed to read files inside this folder. If paths exceed 260 characters on Windows, move the folder closer to the drive root or drag the files directly.',
         details,
         showAddFolderButton: true,
         showOpenNewTabLink: embedded,
@@ -402,8 +418,10 @@ export default function App() {
       const pendingQueue: DiscoveredFile[] = [];
       const readyBuffer: ImageQueueItem[] = [];
       const textReadPromises: Promise<void>[] = [];
+      const readErrors: string[] = [];
       let discoveredCount = 0;
       let inspectedCount = 0;
+      let addedCount = 0;
       let lastFileName = '';
       let scanFinished = false;
       let activeWorkers = 0;
@@ -521,14 +539,21 @@ export default function App() {
                 metadataVerified: false,
               };
               readyBuffer.push(item);
+              addedCount++;
               lastFileName = entry.file.name;
 
               // Immediately flush the very first item so the list updates without delay
               if (readyBuffer.length === 1 && itemsRef.current.length === 0) {
                 flushUi();
               }
-            } catch {
-              // Skip unreadable/cancelled file
+            } catch (err) {
+              if (!abortController.signal.aborted && readErrors.length < 12) {
+                const msg =
+                  err instanceof Error
+                    ? `${err.name}: ${err.message}`
+                    : String(err);
+                readErrors.push(`${entry.file.name}: ${msg}`);
+              }
             } finally {
               inspectedCount++;
               activeWorkers--;
@@ -646,6 +671,8 @@ export default function App() {
         }
         setOperation(IDLE_OPERATION);
       }
+
+      return { addedCount, discoveredCount, readErrors };
     },
     [effectiveConcurrency]
   );
@@ -654,7 +681,7 @@ export default function App() {
     async (snapshot: CapturedDataTransferSnapshot) => {
       if (operation.active) return;
       let diagnostics: ScanDiagnostics | null = null;
-      await streamIngest((pushFile, pushTextFile, signal) =>
+      const ingestResult = await streamIngest((pushFile, pushTextFile, signal) =>
         scanCapturedDataTransfer(snapshot, {
           onFile: pushFile,
           onTextFile: pushTextFile,
@@ -665,13 +692,20 @@ export default function App() {
         })
       );
 
-      if (diagnostics) {
-        const finalDiag = diagnostics as ScanDiagnostics;
-        if (finalDiag.discoveredImages > 0) {
-          setDropNotice(null);
+      const finalDiag = diagnostics as ScanDiagnostics | null;
+      if (ingestResult.addedCount > 0) {
+        if (ingestResult.readErrors.length > 0) {
+          setDropNotice({
+            title: `Loaded ${ingestResult.addedCount} image(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
+            message:
+              'Some files failed to read (on Windows, paths exceeding 260 characters cause NotFoundError in Chrome).',
+            details: `errors=[${ingestResult.readErrors.slice(0, 3).join(' | ')}]`,
+          });
         } else {
-          setDropNotice(buildEmptyDropNotice(finalDiag));
+          setDropNotice(null);
         }
+      } else if (finalDiag) {
+        setDropNotice(buildEmptyDropNotice(finalDiag, ingestResult.readErrors));
       }
     },
     [streamIngest, operation.active]
@@ -680,39 +714,95 @@ export default function App() {
   const handleFileInputChange = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const files = e.target.files;
-    if (files && files.length > 0 && !operation.active) {
-      const { images, textFiles } = scanFileListWithSidecars(files);
-      const totalSelected = files.length;
-      e.target.value = '';
+    const inputEl = e.currentTarget;
+    const files = inputEl.files;
+    if (operation.active) {
+      inputEl.value = '';
+      setDropNotice({
+        title: 'Operation in progress',
+        message: 'Wait for the active scan or conversion to finish before adding more files.',
+      });
+      return;
+    }
+
+    if (!files || files.length === 0) {
+      inputEl.value = '';
+      setDropNotice({
+        title: 'Folder picker returned 0 files',
+        message:
+          'The browser did not return any readable files from the selected folder. If paths exceed Windows\' 260-character limit, try moving the folder closer to the drive root (e.g. V:\\tmp\\) or dragging the files directly.',
+        showAddFolderButton: true,
+      });
+      return;
+    }
+
+    const { images, textFiles } = scanFileListWithSidecars(files);
+    const totalSelected = files.length;
+
+    try {
       if (images.length > 0 || textFiles.length > 0) {
-        if (images.length > 0) {
-          setDropNotice(null);
-        } else {
+        const ingestResult = await streamIngest(
+          async (pushFile, pushTextFile, signal) => {
+            for (const txtEntry of textFiles) {
+              if (signal.aborted) break;
+              pushTextFile(txtEntry);
+            }
+            for (const entry of images) {
+              if (signal.aborted) break;
+              pushFile(entry);
+            }
+          }
+        );
+
+        if (ingestResult.addedCount > 0) {
+          if (ingestResult.readErrors.length > 0) {
+            setDropNotice({
+              title: `Loaded ${ingestResult.addedCount} image(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
+              message:
+                'Some files could not be read by Chrome (on Windows, folder + filename > 260 characters causes NotFoundError).',
+              details: `errors=[${ingestResult.readErrors.slice(0, 3).join(' | ')}]`,
+            });
+          } else {
+            setDropNotice(null);
+          }
+        } else if (images.length === 0) {
           setDropNotice({
             title: 'No supported images found in selection',
             message: `Loaded ${textFiles.length} sidecar text file(s), but none of the ${totalSelected} selected file(s) are PNG, JPEG, WebP, or AVIF images.`,
           });
+        } else {
+          const hasNotFound = ingestResult.readErrors.some((err) =>
+            err.includes('NotFoundError')
+          );
+          const hasLongNames = images.some(
+            (img) =>
+              img.relativePath.length >= 160 || img.file.name.length >= 140
+          );
+          setDropNotice({
+            title:
+              hasNotFound && hasLongNames
+                ? 'Cannot read selected files (Windows 260-char path limit)'
+                : `Failed to read ${images.length} selected image(s)`,
+            message:
+              hasNotFound && hasLongNames
+                ? 'Chrome threw NotFoundError reading files inside this folder because "folder path + filename" exceeds Windows\' 260-character MAX_PATH limit. Move the folder to a shorter path (e.g. V:\\tmp\\) or drag the image files directly into the window.'
+                : 'The browser enumerated the files but could not read their contents. Try dragging the files directly instead of the folder.',
+            details:
+              ingestResult.readErrors.length > 0
+                ? `errors=[${ingestResult.readErrors.slice(0, 3).join(' | ')}]`
+                : `selected=${totalSelected} · images=${images.length}`,
+            showAddFolderButton: true,
+          });
         }
-        await streamIngest(async (pushFile, pushTextFile, signal) => {
-          for (const txtEntry of textFiles) {
-            if (signal.aborted) break;
-            pushTextFile(txtEntry);
-          }
-          for (const entry of images) {
-            if (signal.aborted) break;
-            pushFile(entry);
-          }
-        });
       } else {
         setDropNotice({
           title: 'No supported images found in selection',
           message: `Skipped ${totalSelected} file(s). Supported formats: PNG, JPEG, WebP, and AVIF.`,
         });
       }
-      return;
+    } finally {
+      inputEl.value = '';
     }
-    e.target.value = '';
   };
 
   const handleRemoveOne = (id: string) => {
