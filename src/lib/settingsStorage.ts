@@ -1,7 +1,8 @@
 import type { CompressionSettings } from '../types/converter';
 
-const STORAGE_KEY = 'comfyui_image_converter_settings_v3';
+const STORAGE_KEY = 'comfyui_image_converter_settings_v4';
 const LEGACY_KEYS = [
+  'comfyui_image_converter_settings_v3',
   'comfyui_image_converter_settings_v2',
   'comfyui_image_converter_settings_v1',
 ];
@@ -36,7 +37,7 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   useMaxConcurrency: false,
   engine: 'gpu',
   gpuId: undefined,
-  thumbnailSize: 'm',
+  thumbnailSize: 's',
   splitDirection: 'vertical',
 };
 
@@ -54,12 +55,6 @@ export function loadSettings(): CompressionSettings {
               legacy.engine === 'gpu' || legacy.engine === 'cpu'
                 ? legacy.engine
                 : DEFAULT_SETTINGS.engine,
-            thumbnailSize:
-              legacy.thumbnailSize === 's' ||
-              legacy.thumbnailSize === 'm' ||
-              legacy.thumbnailSize === 'l'
-                ? legacy.thumbnailSize
-                : DEFAULT_SETTINGS.thumbnailSize,
             splitDirection:
               legacy.splitDirection === 'vertical' ||
               legacy.splitDirection === 'horizontal'
