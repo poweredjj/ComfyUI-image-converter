@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FolderPlus, Upload, X } from 'lucide-react';
+import { AlertTriangle, ExternalLink, FolderPlus, Upload, X } from 'lucide-react';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -68,11 +68,20 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+function isEmbeddedInIframe(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 interface DropNotice {
   title: string;
   message: string;
   details?: string;
   showAddFolderButton?: boolean;
+  showOpenNewTabLink?: boolean;
 }
 
 function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
@@ -88,18 +97,19 @@ function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
         (diag.directoryNames.length > 3 ? ` (+${diag.directoryNames.length - 3})` : '')
       : '';
 
-  const detailsParts = [
-    `types=[${diag.types.join(',') || 'none'}]`,
-    `items=${diag.itemCount}`,
-    `files=${diag.filesLength}`,
-    `entryDirs=${diag.entryDirectoryCount}(${diag.entryFilesFound}f)`,
-    `handleDirs=${diag.handleDirectoryCount}(${diag.handleFilesFound}f)`,
-    `zeroByte=${diag.zeroByteFiles}`,
-    `other=${diag.unsupportedFiles}`,
-  ];
+  const detailsParts: string[] = [];
   if (errors.length > 0) {
     detailsParts.push(`errors=[${errors.join(' | ')}]`);
   }
+  detailsParts.push(
+    `entryDirs=${diag.entryDirectoryCount}(${diag.entryFilesFound}f)`,
+    `handleDirs=${diag.handleDirectoryCount}(${diag.handleFilesFound}f)`,
+    `items=${diag.itemCount}`,
+    `files=${diag.filesLength}`,
+    `zeroByte=${diag.zeroByteFiles}`,
+    `other=${diag.unsupportedFiles}`,
+    `types=[${diag.types.join(',') || 'none'}]`
+  );
   const details = detailsParts.join(' · ');
 
   const looksLikeFolderDrop =
@@ -108,23 +118,29 @@ function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
     diag.handleDirectoryCount > 0 ||
     (diag.zeroByteFiles > 0 && diag.unsupportedFiles === 0);
 
+  const embedded = isEmbeddedInIframe();
+
   if (looksLikeFolderDrop) {
     const folderLabel = dirList ? ` "${dirList}"` : '';
     if (errors.length > 0) {
       return {
         title: `Could not read dropped folder${folderLabel}`,
-        message:
-          'The browser blocked or failed to read files from the dropped folder (common in embedded iframe previews or mapped/virtual drives). Use Add Folder to pick it directly.',
+        message: embedded
+          ? 'Embedded preview iframes in Chrome block folder drag-and-drop APIs (SecurityError). Use Add Folder here, or click Open in New Tab to drag folders directly.'
+          : 'The browser blocked or failed to read files from the dropped folder (e.g. mapped/virtual drive restrictions). Use Add Folder to pick it via the system dialog.',
         details,
         showAddFolderButton: true,
+        showOpenNewTabLink: embedded,
       };
     }
     return {
       title: `Browser returned 0 readable files for folder${folderLabel}`,
-      message:
-        'Chromium often blocks folder drag-and-drop inside embedded previews or on certain mapped drives (e.g. V:\\) while still allowing direct file drops. Click Add Folder to load the folder via the system picker.',
+      message: embedded
+        ? 'Chrome returned an empty directory inside the embedded preview iframe. Use Add Folder here, or click Open in New Tab to drag folders directly.'
+        : 'Chromium returned 0 entries for the dropped folder (common on virtual/mapped drives like V:\\). Click Add Folder to load it via the system folder picker.',
       details,
       showAddFolderButton: true,
+      showOpenNewTabLink: embedded,
     };
   }
 
@@ -143,6 +159,7 @@ function buildEmptyDropNotice(diag: ScanDiagnostics): DropNotice {
       'The browser did not expose readable image files from this drag-and-drop operation. Try dragging the files directly or use Add Folder / Add Files.',
     details,
     showAddFolderButton: true,
+    showOpenNewTabLink: embedded,
   };
 }
 
@@ -1571,24 +1588,24 @@ export default function App() {
       />
 
       {dropNotice && (
-        <div className="shrink-0 bg-[#1B1812] border-b border-[#F59E0B]/40 px-4 py-2 flex items-center justify-between gap-4">
+        <div className="shrink-0 bg-[#1B1812] border-b border-[#F59E0B]/40 px-4 py-2 flex items-start justify-between gap-4">
           <div className="flex items-start gap-2.5 min-w-0">
             <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-[#FDE68A] truncate">
+              <div className="text-xs font-semibold text-[#FDE68A]">
                 {dropNotice.title}
               </div>
               <div className="text-xs text-[#D6C7A9] leading-snug">
                 {dropNotice.message}
               </div>
               {dropNotice.details && (
-                <div className="text-[10px] font-mono text-[#9CA3AF] mt-0.5 truncate">
+                <div className="text-[11px] font-mono text-[#9CA3AF] mt-1 break-all select-text">
                   {dropNotice.details}
                 </div>
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 mt-0.5">
             {dropNotice.showAddFolderButton && (
               <button
                 type="button"
@@ -1599,6 +1616,17 @@ export default function App() {
                 <FolderPlus className="w-3.5 h-3.5" />
                 Add Folder
               </button>
+            )}
+            {dropNotice.showOpenNewTabLink && (
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#262B35] hover:bg-[#313846] border border-[#3B4354] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-[#4A9EFF]" />
+                Open in New Tab
+              </a>
             )}
             <button
               type="button"
