@@ -13,7 +13,18 @@ export const MetadataModal: React.FC<MetadataModalProps> = ({
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<'workflow' | 'prompt' | 'extra'>(
-    'workflow'
+    () => {
+      if (!item) return 'workflow';
+      if (item.metadata.hasWorkflow) return 'workflow';
+      if (item.metadata.hasPrompt) return 'prompt';
+      if (
+        item.metadata.parameters ||
+        Object.keys(item.metadata.extraTextChunks).length > 0
+      ) {
+        return 'extra';
+      }
+      return 'workflow';
+    }
   );
   const [copied, setCopied] = useState(false);
 

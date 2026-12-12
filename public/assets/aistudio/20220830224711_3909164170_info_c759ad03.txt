@@ -1,0 +1,1 @@
+{'text': 'Wolfgang Amadeus Mozart working as a dj  leading the party at rave techno club  wide angle detailed matte painting trending on artstation HQ', 'folder': '.\\results', 'resX': 704, 'resY': 384, 'half': 1, 'seed': 3909164170, 'origin': None, 'origin_W': None, 'steps': 50, 'vscale': 7.5, 'samples': 1}

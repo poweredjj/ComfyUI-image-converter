@@ -323,7 +323,11 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                             ? 'Workflow'
                             : item.metadata.hasPrompt
                               ? 'Prompt'
-                              : 'No workflow'}
+                              : item.metadata.parameters
+                                ? 'Info / Params'
+                                : Object.keys(item.metadata.extraTextChunks).length > 0
+                                  ? 'Extra meta'
+                                  : 'No metadata'}
                         </span>
                         {deltaText ? (
                           <>

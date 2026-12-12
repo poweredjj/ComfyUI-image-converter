@@ -547,6 +547,28 @@ export function parseExifBlock(rawBytes: Uint8Array): {
         }
       }
 
+      if (tag === 0x010e) {
+        const prevWorkflow = result.workflowJson;
+        const prevPrompt = result.promptJson;
+        classifyTextPayload(decoded, result);
+        if (
+          !result.parameters &&
+          result.workflowJson === prevWorkflow &&
+          result.promptJson === prevPrompt
+        ) {
+          const cleaned = decoded.replace(/\0+$/, '').trim();
+          const lower = cleaned.toLowerCase();
+          if (
+            cleaned.length > 0 &&
+            !lower.startsWith('workflow:') &&
+            !lower.startsWith('prompt:')
+          ) {
+            result.parameters = cleaned;
+          }
+        }
+        continue;
+      }
+
       classifyTextPayload(decoded, result);
     }
 
@@ -1881,4 +1903,62 @@ export function verifyConvertedMetadata1To1(
     verified: false,
     warningMessage: `1:1 metadata verification mismatch (${mismatches.join(', ')}); inspect output before removing source.`,
   };
+}
+
+function normalizeSidecarText(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\0/g, '')
+    .trim();
+}
+
+export function mergeSidecarMetadata(
+  metadata: ComfyMetadata,
+  sidecars: { txt?: string; info?: string }
+): ComfyMetadata {
+  const txt = sidecars.txt ? normalizeSidecarText(sidecars.txt) : '';
+  const info = sidecars.info ? normalizeSidecarText(sidecars.info) : '';
+  if (!txt && !info) return metadata;
+
+  let changed = false;
+  let parameters = metadata.parameters;
+  const extraTextChunks: Record<string, string> = {
+    ...metadata.extraTextChunks,
+  };
+
+  if (txt) {
+    if (!parameters) {
+      parameters = txt;
+      changed = true;
+    } else if (parameters !== txt && extraTextChunks.sidecar_txt !== txt) {
+      extraTextChunks.sidecar_txt = txt;
+      changed = true;
+    }
+  }
+
+  if (info) {
+    if (!parameters) {
+      parameters = info;
+      changed = true;
+    } else if (parameters !== info && extraTextChunks.info_txt !== info) {
+      extraTextChunks.info_txt = info;
+      changed = true;
+    }
+  }
+
+  if (!changed) return metadata;
+
+  const rawContainer = metadata.rawContainer.includes('+ TXT')
+    ? metadata.rawContainer
+    : `${metadata.rawContainer} + TXT`;
+
+  return finalizeMetadata({
+    workflowJson: metadata.workflowJson,
+    promptJson: metadata.promptJson,
+    parameters,
+    extraTextChunks,
+    timestamps: metadata.timestamps,
+    rawContainer,
+  });
 }

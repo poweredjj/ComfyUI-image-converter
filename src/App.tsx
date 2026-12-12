@@ -7,10 +7,14 @@ import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
 import {
   type DiscoveredFile,
+  findSidecarsForImage,
+  parseSidecarRecord,
   replaceExtension,
   scanDataTransfer,
-  scanFileList,
+  scanFileListWithSidecars,
+  type SidecarTextRecord,
 } from './lib/fileScanner';
+import { mergeSidecarMetadata } from './lib/comfyMetadata';
 import {
   abortBatchConversions,
   BatchCancelledError,
@@ -99,6 +103,7 @@ export default function App() {
   const zipSessionRef = useRef<ZipStreamSession | null>(null);
   const dragDepthRef = useRef<number>(0);
   const pendingDownloadIdsRef = useRef<Set<string>>(new Set());
+  const sidecarMapRef = useRef<Map<string, SidecarTextRecord>>(new Map());
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
@@ -279,6 +284,7 @@ export default function App() {
     async (
       driveScan: (
         pushFile: (discovered: DiscoveredFile) => void,
+        pushTextFile: (discovered: DiscoveredFile) => void,
         signal: AbortSignal
       ) => Promise<unknown>
     ) => {
@@ -296,6 +302,7 @@ export default function App() {
 
       const pendingQueue: DiscoveredFile[] = [];
       const readyBuffer: ImageQueueItem[] = [];
+      const textReadPromises: Promise<void>[] = [];
       let discoveredCount = 0;
       let inspectedCount = 0;
       let lastFileName = '';
@@ -380,6 +387,16 @@ export default function App() {
               } = await inspectImageInWorker(entry.file, effectiveConcurrency);
               if (abortController.signal.aborted) return;
 
+              const cleanRelPath = entry.relativePath.replace(/^\/+/, '');
+              const matchedSidecars = findSidecarsForImage(
+                cleanRelPath,
+                sidecarMapRef.current.values()
+              );
+              const mergedMetadata = mergeSidecarMetadata(
+                metadata,
+                matchedSidecars
+              );
+
               const sourceUrl = URL.createObjectURL(entry.file);
               const thumbnailUrl = thumbnailBuffer
                 ? URL.createObjectURL(
@@ -392,7 +409,7 @@ export default function App() {
               const item: ImageQueueItem = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
                 name: entry.file.name,
-                relativePath: entry.relativePath.replace(/^\/+/, ''),
+                relativePath: cleanRelPath,
                 sourceFile: entry.file,
                 sourceUrl,
                 thumbnailUrl,
@@ -400,7 +417,7 @@ export default function App() {
                 sourceSize: entry.file.size,
                 width,
                 height,
-                metadata,
+                metadata: mergedMetadata,
                 status: 'idle',
                 metadataVerified: false,
               };
@@ -435,21 +452,81 @@ export default function App() {
       const flushTimer = window.setInterval(flushUi, 60);
 
       try {
-        await driveScan((discovered) => {
-          if (abortController.signal.aborted) return;
-          discoveredCount++;
-          pendingQueue.push(discovered);
-          if (!lastFileName) lastFileName = discovered.file.name;
-          pumpInspectors();
-        }, abortController.signal);
+        await driveScan(
+          (discovered) => {
+            if (abortController.signal.aborted) return;
+            discoveredCount++;
+            pendingQueue.push(discovered);
+            if (!lastFileName) lastFileName = discovered.file.name;
+            pumpInspectors();
+          },
+          (textDiscovered) => {
+            if (abortController.signal.aborted) return;
+            const task = (async () => {
+              try {
+                const content = await textDiscovered.file.text();
+                if (abortController.signal.aborted) return;
+                const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
+                const record = parseSidecarRecord(cleanPath, content);
+                if (record) {
+                  sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
+                }
+              } catch {
+                // ignore unreadable text file
+              }
+            })();
+            textReadPromises.push(task);
+          },
+          abortController.signal
+        );
 
         scanFinished = true;
         checkDone();
         await allDonePromise;
+        await Promise.all(textReadPromises);
       } finally {
         window.clearInterval(flushTimer);
         abortController.signal.removeEventListener('abort', onAbort);
         flushUi();
+
+        // Reconcile all sidecars against both newly added and pre-existing queue items
+        if (!abortController.signal.aborted && sidecarMapRef.current.size > 0) {
+          const allRecords = Array.from(sidecarMapRef.current.values());
+          setItems((prev) =>
+            prev.map((it) => {
+              const sidecars = findSidecarsForImage(it.relativePath, allRecords);
+              if (!sidecars.txt && !sidecars.info) return it;
+              const nextMeta = mergeSidecarMetadata(it.metadata, sidecars);
+              if (nextMeta === it.metadata) return it;
+              if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+              if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+              return {
+                ...it,
+                metadata: nextMeta,
+                status: 'idle',
+                statusMessage: undefined,
+                convertedBlob: undefined,
+                convertedUrl: undefined,
+                convertedFormat: undefined,
+                convertedSize: undefined,
+                convertedWidth: undefined,
+                convertedHeight: undefined,
+                metadataVerified: false,
+                settingsSignature: undefined,
+                isPreviewing: false,
+                previewUrl: undefined,
+                previewFormat: undefined,
+                previewSize: undefined,
+                previewWidth: undefined,
+                previewHeight: undefined,
+                previewVerified: undefined,
+                previewSettingsSignature: undefined,
+                previewError: undefined,
+              };
+            })
+          );
+        }
+
         if (scanAbortRef.current === abortController) {
           scanAbortRef.current = null;
         }
@@ -462,8 +539,12 @@ export default function App() {
   const handleDropDataTransfer = useCallback(
     async (dt: DataTransfer) => {
       if (operation.active) return;
-      await streamIngest((pushFile, signal) =>
-        scanDataTransfer(dt, { onFile: pushFile, signal })
+      await streamIngest((pushFile, pushTextFile, signal) =>
+        scanDataTransfer(dt, {
+          onFile: pushFile,
+          onTextFile: pushTextFile,
+          signal,
+        })
       );
     },
     [streamIngest, operation.active]
@@ -474,11 +555,15 @@ export default function App() {
   ) => {
     const files = e.target.files;
     if (files && files.length > 0 && !operation.active) {
-      const discovered = scanFileList(files);
+      const { images, textFiles } = scanFileListWithSidecars(files);
       e.target.value = '';
-      if (discovered.length > 0) {
-        await streamIngest(async (pushFile, signal) => {
-          for (const entry of discovered) {
+      if (images.length > 0 || textFiles.length > 0) {
+        await streamIngest(async (pushFile, pushTextFile, signal) => {
+          for (const txtEntry of textFiles) {
+            if (signal.aborted) break;
+            pushTextFile(txtEntry);
+          }
+          for (const entry of images) {
             if (signal.aborted) break;
             pushFile(entry);
           }
@@ -511,6 +596,7 @@ export default function App() {
   const handleClearQueue = () => {
     cancelThumbnailsForIds();
     pendingDownloadIdsRef.current.clear();
+    sidecarMapRef.current.clear();
     for (const item of items) {
       URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
@@ -1309,7 +1395,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/webp,image/avif,.png,.jpg,.jpeg,.webp,.avif"
+        accept="image/png,image/jpeg,image/webp,image/avif,text/plain,.png,.jpg,.jpeg,.webp,.avif,.txt"
         onChange={handleFileInputChange}
         className="hidden"
       />

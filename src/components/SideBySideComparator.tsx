@@ -867,7 +867,12 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         <span className="font-mono">
           {item.metadata.hasWorkflow
             ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`
-            : 'No ComfyUI workflow detected'}
+            : item.metadata.hasPrompt
+              ? 'Prompt API attached'
+              : item.metadata.parameters ||
+                  Object.keys(item.metadata.extraTextChunks).length > 0
+                ? 'Parameters / Info attached'
+                : 'No ComfyUI metadata detected'}
         </span>
       </div>
     </main>
