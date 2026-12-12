@@ -10,6 +10,7 @@ import {
   Minimize,
   Play,
   Rows2,
+  Square,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -41,6 +42,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [checkerboard, setCheckerboard] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [holdingBefore, setHoldingBefore] = useState(false);
 
   const dragRef = useRef<{
     active: boolean;
@@ -85,7 +87,18 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasItem]);
+  }, [hasItem, splitDirection]);
+
+  // Ensure hold-to-compare state never gets stuck across item/mode switches or window blur
+  useEffect(() => {
+    setHoldingBefore(false);
+  }, [item?.id, splitDirection]);
+
+  useEffect(() => {
+    const resetHold = () => setHoldingBefore(false);
+    window.addEventListener('blur', resetHold);
+    return () => window.removeEventListener('blur', resetHold);
+  }, []);
 
   // Re-fit when switching selected image, toggling split/fullscreen, or resizing while in fit mode
   useEffect(() => {
@@ -270,6 +283,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!item || e.button !== 0) return;
+    if (splitDirection === 'single') {
+      setHoldingBefore(true);
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       active: true,
@@ -297,6 +313,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    setHoldingBefore(false);
     if (dragRef.current.active) {
       dragRef.current.active = false;
       try {
@@ -439,7 +456,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             <div
               className="flex items-center bg-[#1A1E26] border border-[#2A303C] rounded-md p-0.5"
               role="group"
-              aria-label="Split layout direction"
+              aria-label="Comparison view mode"
             >
               <button
                 type="button"
@@ -466,6 +483,19 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 aria-label="Horizontal split"
               >
                 <Rows2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSplitDirectionChange('single')}
+                className={`p-1 rounded transition-colors cursor-pointer ${
+                  splitDirection === 'single'
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title="Single view (hold left mouse button for Before)"
+                aria-label="Single view hold to compare"
+              >
+                <Square className="w-3.5 h-3.5" />
               </button>
             </div>
 
@@ -561,24 +591,37 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
       </div>
 
-      {/* Synchronized Split Panes */}
-      <div
-        className={`flex-1 min-h-0 grid ${
-          splitDirection === 'vertical'
-            ? 'grid-cols-2 divide-x divide-[#262C36]'
-            : 'grid-rows-2 divide-y divide-[#262C36]'
-        }`}
-      >
-        {/* Left Pane: Original */}
-        <div className="relative flex flex-col min-h-0 overflow-hidden">
+      {/* Synchronized Split Panes or Single Hold-to-Compare Pane */}
+      {splitDirection === 'single' ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
-            <span className="font-medium text-[#E6EAF0] truncate">
-              Original · {item.sourceFormat.toUpperCase()}
-            </span>
+            {holdingBefore ? (
+              <span className="font-medium text-[#F59E0B] flex items-center gap-1.5 min-w-0 truncate">
+                Before · Original · {item.sourceFormat.toUpperCase()}
+              </span>
+            ) : (
+              <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
+                <span className="shrink-0">
+                  After · {item.convertedUrl ? 'Converted' : 'Preview'}
+                  {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
+                </span>
+                {displayVerified && hasConverted && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Workflow Verified
+                  </span>
+                )}
+              </span>
+            )}
             <span className="font-mono text-[#8E97A4] shrink-0">
-              {formatBytes(item.sourceSize)}
+              {holdingBefore
+                ? `${item.width}×${item.height} · ${formatBytes(item.sourceSize)}`
+                : displaySize !== undefined
+                  ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
+                  : 'Not generated'}
             </span>
           </div>
+
           <div
             ref={leftPaneRef}
             onWheel={handleWheel}
@@ -587,10 +630,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
-              checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
-            }`}
+            className={`flex-1 relative overflow-hidden select-none ${
+              zoomMode === 'custom' ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+            } ${checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'}`}
           >
+            {/* Keep both Original and Converted decoded in DOM for instant zero-flicker Before/After toggle */}
             <img
               src={item.sourceUrl}
               alt={`Original ${item.name}`}
@@ -602,46 +646,12 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
                 transformOrigin: '0 0',
                 imageRendering: pixelated ? 'pixelated' : 'auto',
+                visibility: holdingBefore ? 'visible' : 'hidden',
               }}
               className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
             />
-          </div>
-        </div>
 
-        {/* Right Pane: Converted / Preview */}
-        <div className="relative flex flex-col min-h-0 overflow-hidden">
-          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
-            <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
-              <span className="shrink-0">
-                {item.convertedUrl ? 'Converted' : 'Preview'}
-                {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
-              </span>
-              {displayVerified && hasConverted && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
-                  <CheckCircle2 className="w-3 h-3" />
-                  Workflow Verified
-                </span>
-              )}
-            </span>
-            <span className="font-mono text-[#8E97A4] shrink-0">
-              {displaySize !== undefined
-                ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
-                : 'Not generated'}
-            </span>
-          </div>
-
-          {hasConverted ? (
-            <div
-              onWheel={handleWheel}
-              onDoubleClick={handleDoubleClick}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
-                checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
-              }`}
-            >
+            {hasConverted ? (
               <img
                 src={displayUrl}
                 alt={`Converted ${item.name}`}
@@ -653,55 +663,207 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
                   transformOrigin: '0 0',
                   imageRendering: pixelated ? 'pixelated' : 'auto',
+                  visibility: holdingBefore ? 'hidden' : 'visible',
                 }}
                 className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
               />
-              {isUpdatingPreview && (
-                <div className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#13161C]/90 border border-[#2A303C] text-xs text-[#E6EAF0] flex items-center gap-1.5 pointer-events-none">
-                  <Loader2 className="w-3.5 h-3.5 text-[#4A9EFF] animate-spin" />
-                  Updating preview...
+            ) : !holdingBefore ? (
+              item.previewError || item.status === 'error' ? (
+                <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+                  <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                    Preview generation failed
+                  </p>
+                  <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
+                    {item.previewError ||
+                      item.statusMessage ||
+                      'Unable to encode this image with the selected settings.'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => onConvertSingle(item)}
+                    className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    Retry Preview
+                  </button>
                 </div>
-              )}
-            </div>
-          ) : item.previewError || item.status === 'error' ? (
-            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
-              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                Preview generation failed
-              </p>
-              <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                {item.previewError ||
-                  item.statusMessage ||
-                  'Unable to encode this image with the selected settings.'}
-              </p>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => onConvertSingle(item)}
-                className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Retry Preview
-              </button>
-            </div>
-          ) : (
-            <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
-              <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
-              <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                {isBusy && !isUpdatingPreview
-                  ? 'Waiting in queue...'
-                  : 'Generating preview...'}
-              </p>
-              <p className="text-xs text-[#8E97A4] max-w-[260px]">
-                Encoding compressed image and verifying ComfyUI workflow metadata.
-              </p>
-            </div>
-          )}
+              ) : (
+                <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                  <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
+                  <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                    {isBusy && !isUpdatingPreview
+                      ? 'Waiting in queue...'
+                      : 'Generating preview...'}
+                  </p>
+                  <p className="text-xs text-[#8E97A4] max-w-[260px]">
+                    Encoding compressed image and verifying ComfyUI workflow metadata.
+                  </p>
+                </div>
+              )
+            ) : null}
+
+            {holdingBefore && (
+              <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#13161C]/90 border border-[#F59E0B]/50 text-[11px] font-mono font-semibold text-[#F59E0B] pointer-events-none">
+                BEFORE · ORIGINAL
+              </div>
+            )}
+
+            {!holdingBefore && isUpdatingPreview && hasConverted && (
+              <div className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#13161C]/90 border border-[#2A303C] text-xs text-[#E6EAF0] flex items-center gap-1.5 pointer-events-none">
+                <Loader2 className="w-3.5 h-3.5 text-[#4A9EFF] animate-spin" />
+                Updating preview...
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div
+          className={`flex-1 min-h-0 grid ${
+            splitDirection === 'vertical'
+              ? 'grid-cols-2 divide-x divide-[#262C36]'
+              : 'grid-rows-2 divide-y divide-[#262C36]'
+          }`}
+        >
+          {/* Left Pane: Original */}
+          <div className="relative flex flex-col min-h-0 overflow-hidden">
+            <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
+              <span className="font-medium text-[#E6EAF0] truncate">
+                Original · {item.sourceFormat.toUpperCase()}
+              </span>
+              <span className="font-mono text-[#8E97A4] shrink-0">
+                {formatBytes(item.sourceSize)}
+              </span>
+            </div>
+            <div
+              ref={leftPaneRef}
+              onWheel={handleWheel}
+              onDoubleClick={handleDoubleClick}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+                checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+              }`}
+            >
+              <img
+                src={item.sourceUrl}
+                alt={`Original ${item.name}`}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={{
+                  width: `${item.width}px`,
+                  height: `${item.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transformOrigin: '0 0',
+                  imageRendering: pixelated ? 'pixelated' : 'auto',
+                }}
+                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+              />
+            </div>
+          </div>
+
+          {/* Right Pane: Converted / Preview */}
+          <div className="relative flex flex-col min-h-0 overflow-hidden">
+            <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
+              <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
+                <span className="shrink-0">
+                  {item.convertedUrl ? 'Converted' : 'Preview'}
+                  {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
+                </span>
+                {displayVerified && hasConverted && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Workflow Verified
+                  </span>
+                )}
+              </span>
+              <span className="font-mono text-[#8E97A4] shrink-0">
+                {displaySize !== undefined
+                  ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
+                  : 'Not generated'}
+              </span>
+            </div>
+
+            {hasConverted ? (
+              <div
+                onWheel={handleWheel}
+                onDoubleClick={handleDoubleClick}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
+                className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+                  checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+                }`}
+              >
+                <img
+                  src={displayUrl}
+                  alt={`Converted ${item.name}`}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: pixelated ? 'pixelated' : 'auto',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+                {isUpdatingPreview && (
+                  <div className="absolute top-3 right-3 px-2.5 py-1.5 rounded-md bg-[#13161C]/90 border border-[#2A303C] text-xs text-[#E6EAF0] flex items-center gap-1.5 pointer-events-none">
+                    <Loader2 className="w-3.5 h-3.5 text-[#4A9EFF] animate-spin" />
+                    Updating preview...
+                  </div>
+                )}
+              </div>
+            ) : item.previewError || item.status === 'error' ? (
+              <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+                <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                  Preview generation failed
+                </p>
+                <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
+                  {item.previewError ||
+                    item.statusMessage ||
+                    'Unable to encode this image with the selected settings.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onConvertSingle(item)}
+                  className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  Retry Preview
+                </button>
+              </div>
+            ) : (
+              <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
+                <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                  {isBusy && !isUpdatingPreview
+                    ? 'Waiting in queue...'
+                    : 'Generating preview...'}
+                </p>
+                <p className="text-xs text-[#8E97A4] max-w-[260px]">
+                  Encoding compressed image and verifying ComfyUI workflow metadata.
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Subtle Bottom Helper Strip */}
       <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between text-[11px] text-[#6B7482]">
-        <span>Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%</span>
+        <span>
+          {splitDirection === 'single'
+            ? 'Hold left click for Before · Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'
+            : 'Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'}
+        </span>
         <span className="font-mono">
           {item.metadata.hasWorkflow
             ? `Workflow: ${item.metadata.nodeCount ?? '?'} nodes`

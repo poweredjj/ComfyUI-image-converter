@@ -1,7 +1,7 @@
 export type TargetFormat = 'avif' | 'jpeg' | 'png';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
 export type ThumbnailSize = 's' | 'm' | 'l';
-export type SplitDirection = 'vertical' | 'horizontal';
+export type SplitDirection = 'vertical' | 'horizontal' | 'single';
 export type ComputeEngine = 'gpu' | 'cpu';
 
 export interface GpuAdapterInfo {

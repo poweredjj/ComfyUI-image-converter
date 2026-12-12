@@ -124,7 +124,9 @@ export function loadSettings(): CompressionSettings {
           ? parsed.thumbnailSize
           : DEFAULT_SETTINGS.thumbnailSize,
       splitDirection:
-        parsed.splitDirection === 'vertical' || parsed.splitDirection === 'horizontal'
+        parsed.splitDirection === 'vertical' ||
+        parsed.splitDirection === 'horizontal' ||
+        parsed.splitDirection === 'single'
           ? parsed.splitDirection
           : DEFAULT_SETTINGS.splitDirection,
     };
