@@ -1,5 +1,12 @@
 import React from 'react';
-import { Cpu, RotateCcw, ShieldCheck, Zap } from 'lucide-react';
+import {
+  Cpu,
+  PanelRightClose,
+  PanelRightOpen,
+  RotateCcw,
+  ShieldCheck,
+  Zap,
+} from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
 import type {
   CompressionSettings,
@@ -13,6 +20,8 @@ interface SettingsPanelProps {
   storageSummary: StorageSummary;
   capabilities: ComputeCapabilities | null;
   isBusy: boolean;
+  isCollapsed: boolean;
+  onToggleCollapse: () => void;
   onChange: (next: CompressionSettings) => void;
   onReset: () => void;
 }
@@ -22,6 +31,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   storageSummary,
   capabilities,
   isBusy,
+  isCollapsed,
+  onToggleCollapse,
   onChange,
   onReset,
 }) => {
@@ -52,22 +63,59 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     ? maxConcurrency
     : Math.max(1, Math.min(maxConcurrency, settings.concurrency));
 
+  if (isCollapsed) {
+    return (
+      <aside className="w-10 shrink-0 border-l border-[#262C36] bg-[#13161C] flex flex-col items-center py-2.5 gap-3 select-none">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="p-1.5 rounded-md text-[#8E97A4] hover:text-[#E6EAF0] hover:bg-[#1E242E] transition-colors cursor-pointer"
+          title="Expand Compression Settings panel"
+          aria-label="Expand Compression Settings panel"
+        >
+          <PanelRightOpen className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="flex-1 w-full flex flex-col items-center justify-center gap-3 text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+          title="Expand Compression Settings panel"
+        >
+          <span className="[writing-mode:vertical-rl] text-[11px] font-medium tracking-wide uppercase">
+            Settings ({settings.format.toUpperCase()})
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="w-[300px] xl:w-[320px] shrink-0 border-l border-[#262C36] bg-[#13161C] flex flex-col min-h-0">
       <div className="px-4 py-3 border-b border-[#262C36] flex items-center justify-between shrink-0">
         <h2 className="font-display text-sm font-semibold text-[#E6EAF0]">
           Compression Settings
         </h2>
-        <button
-          type="button"
-          disabled={isBusy}
-          onClick={onReset}
-          className="text-xs text-[#8E97A4] hover:text-[#E6EAF0] disabled:opacity-40 transition-colors inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
-          title="Reset to default settings"
-        >
-          <RotateCcw className="w-3 h-3" />
-          Reset
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onReset}
+            className="text-xs text-[#8E97A4] hover:text-[#E6EAF0] disabled:opacity-40 transition-colors inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+            title="Reset to default settings"
+          >
+            <RotateCcw className="w-3 h-3" />
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="p-1 rounded-md text-[#8E97A4] hover:text-[#E6EAF0] hover:bg-[#1E242E] transition-colors cursor-pointer"
+            title="Minimize Compression Settings panel"
+            aria-label="Minimize Compression Settings panel"
+          >
+            <PanelRightClose className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5 min-h-0">

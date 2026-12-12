@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import JSZip from 'jszip';
 import { Upload } from 'lucide-react';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
@@ -17,10 +16,12 @@ import {
   BatchCancelledError,
   cancelThumbnailsForIds,
   convertImageInWorker,
+  createZipStreamSession,
   detectComputeCapabilitiesInWorker,
   enqueueThumbnailInWorker,
   inspectImageInWorker,
   setBatchConversionPriority,
+  type ZipStreamSession,
 } from './lib/workerPool';
 import {
   DEFAULT_SETTINGS,
@@ -37,6 +38,7 @@ import type {
   ComputeCapabilities,
   ImageQueueItem,
   OperationState,
+  TargetFormat,
 } from './types/converter';
 
 const IDLE_OPERATION: OperationState = {
@@ -68,6 +70,20 @@ export default function App() {
   const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('comfy-panel-left-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('comfy-panel-right-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Calibrated internal sample estimate & worker GPU capabilities
   const [estimatedBpp, setEstimatedBpp] = useState<number>(0.18);
@@ -80,12 +96,48 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const cancelBatchRef = useRef<boolean>(false);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const zipSessionRef = useRef<ZipStreamSession | null>(null);
   const dragDepthRef = useRef<number>(0);
   const pendingDownloadIdsRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
   latestSigRef.current = getSettingsSignature(settings);
+
+  // Resolve active batch concurrency against probed CPU threads or selected GPU capacity
+  const effectiveConcurrency = useMemo(() => {
+    const cpuMax = Math.max(
+      1,
+      capabilities?.cpuThreads ??
+        (typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+          ? navigator.hardwareConcurrency
+          : 4)
+    );
+    const gpuAdapters = capabilities?.gpuAdapters ?? [];
+    const selectedGpu =
+      gpuAdapters.find((g) => g.id === settings.gpuId) ?? gpuAdapters[0];
+    const gpuMax = Math.max(
+      1,
+      selectedGpu?.estimatedMaxConcurrency ?? capabilities?.gpuMaxConcurrency ?? 4
+    );
+    const maxForEngine = settings.engine === 'cpu' ? cpuMax : gpuMax;
+    if (settings.useMaxConcurrency) return maxForEngine;
+    return Math.max(1, Math.min(maxForEngine, settings.concurrency));
+  }, [
+    capabilities,
+    settings.engine,
+    settings.gpuId,
+    settings.useMaxConcurrency,
+    settings.concurrency,
+  ]);
+
+  const effectiveSettings = useMemo<CompressionSettings>(
+    () =>
+      effectiveConcurrency === settings.concurrency
+        ? settings
+        : { ...settings, concurrency: effectiveConcurrency },
+    [settings, effectiveConcurrency]
+  );
 
   // Enable webkitdirectory attribute on folder input element
   useEffect(() => {
@@ -109,6 +161,45 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Keyboard navigation (ArrowUp / ArrowDown) across queue list
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (metadataModalOpen) return;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+
+      const list = itemsRef.current;
+      if (list.length === 0) return;
+
+      e.preventDefault();
+      setSelectedId((prev) => {
+        const currentIdx = prev ? list.findIndex((it) => it.id === prev) : -1;
+        if (e.key === 'ArrowDown') {
+          if (currentIdx === -1) return list[0].id;
+          return list[Math.min(list.length - 1, currentIdx + 1)].id;
+        }
+        if (currentIdx === -1) return list[list.length - 1].id;
+        return list[Math.max(0, currentIdx - 1)].id;
+      });
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [metadataModalOpen]);
 
   // Persist compression settings to localStorage whenever changed
   useEffect(() => {
@@ -210,7 +301,7 @@ export default function App() {
       let lastFileName = '';
       let scanFinished = false;
       let activeWorkers = 0;
-      const maxInspectWorkers = Math.max(4, settings.concurrency);
+      const maxInspectWorkers = Math.max(4, effectiveConcurrency);
 
       let resolveAllDone: (() => void) | null = null;
       const allDonePromise = new Promise<void>((resolve) => {
@@ -286,7 +377,7 @@ export default function App() {
                 height,
                 thumbnailBuffer,
                 thumbnailMimeType,
-              } = await inspectImageInWorker(entry.file, settings.concurrency);
+              } = await inspectImageInWorker(entry.file, effectiveConcurrency);
               if (abortController.signal.aborted) return;
 
               const sourceUrl = URL.createObjectURL(entry.file);
@@ -365,7 +456,7 @@ export default function App() {
         setOperation(IDLE_OPERATION);
       }
     },
-    [settings.concurrency]
+    [effectiveConcurrency]
   );
 
   const handleDropDataTransfer = useCallback(
@@ -486,7 +577,7 @@ export default function App() {
       sig: string,
       channel: 'preview' | 'batch',
       abortIfStaleSig = false
-    ) => {
+    ): Promise<{ blob: Blob; format: TargetFormat } | null> => {
       setItems((prev) =>
         prev.map((it) =>
           it.id === item.id
@@ -524,7 +615,7 @@ export default function App() {
                 : it
             )
           );
-          return;
+          return null;
         }
         const nextUrl = URL.createObjectURL(result.blob);
 
@@ -563,6 +654,8 @@ export default function App() {
           const outName = replaceExtension(item.name, result.format);
           triggerBlobDownload(result.blob, outName);
         }
+
+        return { blob: result.blob, format: result.format };
       } catch (err) {
         pendingDownloadIdsRef.current.delete(item.id);
         if (
@@ -584,7 +677,7 @@ export default function App() {
                 : it
             )
           );
-          return;
+          return null;
         }
         if (abortIfStaleSig && sig !== latestSigRef.current) {
           setItems((prev) =>
@@ -602,7 +695,7 @@ export default function App() {
                 : it
             )
           );
-          return;
+          return null;
         }
         const msg =
           err instanceof Error ? err.message : 'Failed to encode image';
@@ -620,6 +713,7 @@ export default function App() {
               : it
           )
         );
+        return null;
       }
     },
     []
@@ -627,12 +721,12 @@ export default function App() {
 
   const handleConvertSingle = async (item: ImageQueueItem) => {
     if (operation.active) return;
-    const sig = getSettingsSignature(settings);
-    await convertItemWithSettings(item, settings, sig, 'preview', true);
+    const sig = getSettingsSignature(effectiveSettings);
+    await convertItemWithSettings(item, effectiveSettings, sig, 'preview', true);
   };
 
   // Automatically compress selected image in background worker whenever selected image or settings change
-  const currentSettingsSig = getSettingsSignature(settings);
+  const currentSettingsSig = getSettingsSignature(effectiveSettings);
   useEffect(() => {
     if (operation.active || !selectedId) return;
     const target = itemsRef.current.find((it) => it.id === selectedId);
@@ -658,7 +752,13 @@ export default function App() {
       ) {
         return;
       }
-      void convertItemWithSettings(latest, settings, currentSettingsSig, 'preview', true);
+      void convertItemWithSettings(
+        latest,
+        effectiveSettings,
+        currentSettingsSig,
+        'preview',
+        true
+      );
     }, delay);
 
     return () => window.clearTimeout(timer);
@@ -668,13 +768,13 @@ export default function App() {
     operation.active,
     items.length,
     convertItemWithSettings,
-    settings,
+    effectiveSettings,
   ]);
 
   const handleConvertAll = async () => {
     if (operation.active || items.length === 0) return;
 
-    const sig = getSettingsSignature(settings);
+    const sig = getSettingsSignature(effectiveSettings);
     const staleOrPending = items.filter(
       (it) =>
         (it.status !== 'converted' && it.status !== 'warning') ||
@@ -698,7 +798,10 @@ export default function App() {
         sum +
         Math.max(
           1,
-          it.width * it.height * settings.resizeScale * settings.resizeScale
+          it.width *
+            it.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
         ),
       0
     );
@@ -721,7 +824,7 @@ export default function App() {
     setOperation({
       active: true,
       kind: 'converting',
-      label: `Converting (${settings.engine.toUpperCase()}) to ${settings.format.toUpperCase()}`,
+      label: `Converting (${effectiveSettings.engine.toUpperCase()}) to ${effectiveSettings.format.toUpperCase()}`,
       completed: 0,
       total,
       currentFileName,
@@ -747,7 +850,7 @@ export default function App() {
     }, 500);
 
     let cursor = 0;
-    const workerCount = Math.min(settings.concurrency, targets.length);
+    const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
 
     const runWorker = async () => {
       while (cursor < targets.length && !cancelBatchRef.current) {
@@ -761,14 +864,14 @@ export default function App() {
           currentFileName,
         }));
 
-        await convertItemWithSettings(target, settings, sig, 'batch');
+        await convertItemWithSettings(target, effectiveSettings, sig, 'batch');
         completed++;
         completedPixels += Math.max(
           1,
           target.width *
             target.height *
-            settings.resizeScale *
-            settings.resizeScale
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
         );
 
         const { elapsedSeconds, etaSeconds } = computeTiming();
@@ -811,10 +914,253 @@ export default function App() {
     setOperation(IDLE_OPERATION);
   };
 
+  const handleConvertAndDownloadAll = async () => {
+    if (operation.active || items.length === 0) return;
+
+    const sig = getSettingsSignature(effectiveSettings);
+    const alreadyReady: ImageQueueItem[] = [];
+    const targets: ImageQueueItem[] = [];
+
+    for (const it of items) {
+      if (
+        (it.status === 'converted' || it.status === 'warning') &&
+        it.settingsSignature === sig &&
+        it.convertedBlob &&
+        it.convertedFormat
+      ) {
+        alreadyReady.push(it);
+      } else {
+        targets.push(it);
+      }
+    }
+
+    cancelBatchRef.current = false;
+
+    let zipSession: ZipStreamSession | null = null;
+    try {
+      zipSession = await createZipStreamSession();
+      zipSessionRef.current = zipSession;
+    } catch {
+      return;
+    }
+
+    const zipAddPromises: Promise<void>[] = [];
+    const queueZipEntry = (
+      item: ImageQueueItem,
+      blob: Blob,
+      format: TargetFormat
+    ) => {
+      if (!zipSession || cancelBatchRef.current) return;
+      const outPath = replaceExtension(item.relativePath || item.name, format);
+      zipAddPromises.push(
+        zipSession.addFile(outPath, blob, item.sourceFile.lastModified)
+      );
+    };
+
+    // Pack already-converted items right away on the background ZIP worker thread
+    for (const readyItem of alreadyReady) {
+      queueZipEntry(
+        readyItem,
+        readyItem.convertedBlob!,
+        readyItem.convertedFormat!
+      );
+    }
+
+    if (targets.length === 0) {
+      setOperation({
+        active: true,
+        kind: 'zipping',
+        label: 'Packaging STORE ZIP archive',
+        completed: alreadyReady.length,
+        total: alreadyReady.length,
+        currentFileName: '',
+      });
+      try {
+        await Promise.all(zipAddPromises);
+        if (!cancelBatchRef.current) {
+          const zipRes = await zipSession.finalize();
+          if (zipRes.entriesCount > 0) {
+            const stamp = new Date().toISOString().slice(0, 10);
+            triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
+          }
+        }
+      } finally {
+        zipSessionRef.current = null;
+        setOperation(IDLE_OPERATION);
+      }
+      return;
+    }
+
+    const targetIds = new Set(targets.map((t) => t.id));
+    setItems((prev) =>
+      prev.map((it) =>
+        targetIds.has(it.id)
+          ? { ...it, status: 'queued', statusMessage: undefined }
+          : it
+      )
+    );
+
+    let completed = 0;
+    const total = targets.length;
+    const totalPixels = targets.reduce(
+      (sum, it) =>
+        sum +
+        Math.max(
+          1,
+          it.width *
+            it.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
+        ),
+      0
+    );
+    let completedPixels = 0;
+    const startedAt = Date.now();
+    let currentFileName = targets[0]?.name || '';
+
+    const computeTiming = () => {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedSeconds = elapsedMs / 1000;
+      let etaSeconds: number | null = null;
+      if (completed > 0 && completedPixels > 0) {
+        const remainingPixels = Math.max(0, totalPixels - completedPixels);
+        const msPerPixel = elapsedMs / completedPixels;
+        etaSeconds = (remainingPixels * msPerPixel) / 1000;
+      }
+      return { elapsedSeconds, etaSeconds };
+    };
+
+    setOperation({
+      active: true,
+      kind: 'converting',
+      label: `Converting & packing ZIP (${effectiveSettings.engine.toUpperCase()})`,
+      completed: 0,
+      total,
+      currentFileName,
+      startedAt,
+      elapsedSeconds: 0,
+      etaSeconds: null,
+    });
+
+    const etaTimer = window.setInterval(() => {
+      if (cancelBatchRef.current) return;
+      const { elapsedSeconds, etaSeconds } = computeTiming();
+      setOperation((prev) =>
+        prev.active && prev.kind === 'converting'
+          ? {
+              ...prev,
+              completed,
+              currentFileName,
+              elapsedSeconds,
+              etaSeconds,
+            }
+          : prev
+      );
+    }, 500);
+
+    let cursor = 0;
+    const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
+
+    const runWorker = async () => {
+      while (cursor < targets.length && !cancelBatchRef.current) {
+        const index = cursor++;
+        const target = targets[index];
+        if (!target) break;
+
+        currentFileName = target.name;
+        setOperation((prev) => ({
+          ...prev,
+          currentFileName,
+        }));
+
+        const res = await convertItemWithSettings(
+          target,
+          effectiveSettings,
+          sig,
+          'batch'
+        );
+        if (res && !cancelBatchRef.current) {
+          queueZipEntry(target, res.blob, res.format);
+        }
+
+        completed++;
+        completedPixels += Math.max(
+          1,
+          target.width *
+            target.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
+        );
+
+        const { elapsedSeconds, etaSeconds } = computeTiming();
+        setOperation((prev) => ({
+          ...prev,
+          completed,
+          currentFileName: target.name,
+          elapsedSeconds,
+          etaSeconds,
+        }));
+      }
+    };
+
+    setBatchConversionPriority(true);
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      window.clearInterval(etaTimer);
+      setBatchConversionPriority(false);
+    }
+
+    if (cancelBatchRef.current) {
+      zipSession.abort();
+      zipSessionRef.current = null;
+      setItems((prev) =>
+        prev.map((it) =>
+          it.status === 'queued' || it.status === 'converting'
+            ? {
+                ...it,
+                status: it.convertedUrl
+                  ? it.statusMessage
+                    ? 'warning'
+                    : 'converted'
+                  : 'idle',
+              }
+            : it
+        )
+      );
+      setOperation(IDLE_OPERATION);
+      return;
+    }
+
+    try {
+      setOperation({
+        active: true,
+        kind: 'zipping',
+        label: 'Finalizing STORE ZIP archive',
+        completed: items.length,
+        total: items.length,
+        currentFileName: '',
+      });
+      await Promise.all(zipAddPromises);
+      const zipRes = await zipSession.finalize();
+      if (zipRes.entriesCount > 0) {
+        const stamp = new Date().toISOString().slice(0, 10);
+        triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
+      }
+    } catch {
+      // Ignore if aborted during finalization
+    } finally {
+      zipSessionRef.current = null;
+      setOperation(IDLE_OPERATION);
+    }
+  };
+
   const handleCancelOperation = () => {
     cancelBatchRef.current = true;
     scanAbortRef.current?.abort();
     abortBatchConversions();
+    zipSessionRef.current?.abort();
+    zipSessionRef.current = null;
     setOperation(IDLE_OPERATION);
   };
 
@@ -834,8 +1180,14 @@ export default function App() {
       return;
     }
 
-    const sig = getSettingsSignature(settings);
-    void convertItemWithSettings(item, settings, sig, 'preview', false);
+    const sig = getSettingsSignature(effectiveSettings);
+    void convertItemWithSettings(
+      item,
+      effectiveSettings,
+      sig,
+      'preview',
+      false
+    );
   };
 
   const handleDownloadAllConverted = async () => {
@@ -850,64 +1202,45 @@ export default function App() {
     setOperation({
       active: true,
       kind: 'zipping',
-      label: 'Building ZIP archive',
+      label: 'Packing STORE ZIP archive',
       completed: 0,
       total: ready.length,
       currentFileName: '',
     });
 
+    let zipSession: ZipStreamSession | null = null;
     try {
-      const zip = new JSZip();
-      const usedPaths = new Set<string>();
+      zipSession = await createZipStreamSession();
+      zipSessionRef.current = zipSession;
 
       for (let i = 0; i < ready.length; i++) {
         const item = ready[i];
-        let outPath = replaceExtension(
+        const outPath = replaceExtension(
           item.relativePath || item.name,
           item.convertedFormat!
         );
-
-        // Ensure unique ZIP path if duplicate filenames were dropped from separate locations
-        if (usedPaths.has(outPath)) {
-          const dot = outPath.lastIndexOf('.');
-          const stem = dot > 0 ? outPath.slice(0, dot) : outPath;
-          const ext = dot > 0 ? outPath.slice(dot) : '';
-          let counter = 2;
-          while (usedPaths.has(`${stem} (${counter})${ext}`)) {
-            counter++;
-          }
-          outPath = `${stem} (${counter})${ext}`;
-        }
-        usedPaths.add(outPath);
-
-        zip.file(outPath, item.convertedBlob!);
+        await zipSession.addFile(
+          outPath,
+          item.convertedBlob!,
+          item.sourceFile.lastModified
+        );
         setOperation({
           active: true,
           kind: 'zipping',
-          label: 'Packaging ZIP archive',
+          label: 'Packing STORE ZIP archive',
           completed: i + 1,
           total: ready.length,
           currentFileName: item.name,
         });
       }
 
-      const zipBlob = await zip.generateAsync(
-        { type: 'blob', compression: 'STORE' },
-        (meta) => {
-          setOperation({
-            active: true,
-            kind: 'zipping',
-            label: 'Finalizing ZIP archive',
-            completed: Math.round((meta.percent / 100) * ready.length),
-            total: ready.length,
-            currentFileName: meta.currentFile || '',
-          });
-        }
-      );
-
-      const stamp = new Date().toISOString().slice(0, 10);
-      triggerBlobDownload(zipBlob, `comfyui-converted-${stamp}.zip`);
+      const zipRes = await zipSession.finalize();
+      if (zipRes.entriesCount > 0) {
+        const stamp = new Date().toISOString().slice(0, 10);
+        triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
+      }
     } finally {
+      zipSessionRef.current = null;
       setOperation(IDLE_OPERATION);
     }
   };
@@ -1008,6 +1341,18 @@ export default function App() {
           isConvertingBatch={operation.active && operation.kind === 'converting'}
           thumbnailSize={settings.thumbnailSize}
           storageSummary={storageSummary}
+          isCollapsed={leftPanelCollapsed}
+          onToggleCollapse={() =>
+            setLeftPanelCollapsed((prev) => {
+              const next = !prev;
+              try {
+                localStorage.setItem('comfy-panel-left-collapsed', next ? '1' : '0');
+              } catch {
+                // ignore
+              }
+              return next;
+            })
+          }
           onSelect={(id) => setSelectedId(id)}
           onThumbnailSizeChange={(thumbnailSize) =>
             setSettings((prev) => ({ ...prev, thumbnailSize }))
@@ -1015,6 +1360,7 @@ export default function App() {
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}
+          onConvertAndDownloadAll={handleConvertAndDownloadAll}
           onCancelBatch={handleCancelOperation}
           onDownloadAllConverted={handleDownloadAllConverted}
           onAddFilesClick={() => fileInputRef.current?.click()}
@@ -1037,6 +1383,18 @@ export default function App() {
           storageSummary={storageSummary}
           capabilities={capabilities}
           isBusy={operation.active}
+          isCollapsed={rightPanelCollapsed}
+          onToggleCollapse={() =>
+            setRightPanelCollapsed((prev) => {
+              const next = !prev;
+              try {
+                localStorage.setItem('comfy-panel-right-collapsed', next ? '1' : '0');
+              } catch {
+                // ignore
+              }
+              return next;
+            })
+          }
           onChange={handleSettingsChange}
           onReset={handleResetSettings}
         />

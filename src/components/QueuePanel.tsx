@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -7,6 +7,8 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Square,
   Trash2,
@@ -26,11 +28,14 @@ interface QueuePanelProps {
   isConvertingBatch: boolean;
   thumbnailSize: ThumbnailSize;
   storageSummary: StorageSummary;
+  isCollapsed: boolean;
+  onToggleCollapse: () => void;
   onSelect: (id: string) => void;
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
+  onConvertAndDownloadAll: () => void;
   onCancelBatch: () => void;
   onDownloadAllConverted: () => void;
   onAddFilesClick: () => void;
@@ -85,16 +90,27 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isConvertingBatch,
   thumbnailSize,
   storageSummary,
+  isCollapsed,
+  onToggleCollapse,
   onSelect,
   onThumbnailSizeChange,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
+  onConvertAndDownloadAll,
   onCancelBatch,
   onDownloadAllConverted,
   onAddFilesClick,
   onAddFolderClick,
 }) => {
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    if (!selectedId || isCollapsed) return;
+    const el = rowRefs.current.get(selectedId);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [selectedId, isCollapsed]);
+
   const convertedItemsCount = items.filter(
     (it) =>
       (it.status === 'converted' || it.status === 'warning') && it.convertedBlob
@@ -104,8 +120,55 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   const estSaved = storageSummary.estimatedNetDeltaBytes >= 0;
   const sizeCfg = THUMB_CONFIG[thumbnailSize];
 
+  if (isCollapsed) {
+    return (
+      <aside className="w-10 shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col items-center py-2.5 gap-3 select-none">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="p-1.5 rounded-md text-[#8E97A4] hover:text-[#E6EAF0] hover:bg-[#1E242E] transition-colors cursor-pointer"
+          title="Expand Queue panel"
+          aria-label="Expand Queue panel"
+        >
+          <PanelLeftOpen className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="flex-1 w-full flex flex-col items-center justify-center gap-3 text-[#8E97A4] hover:text-[#E6EAF0] transition-colors cursor-pointer"
+          title="Expand Queue panel"
+        >
+          <span className="[writing-mode:vertical-rl] rotate-180 text-[11px] font-medium tracking-wide uppercase">
+            Queue ({items.length})
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="w-[400px] xl:w-[430px] shrink-0 border-r border-[#262C36] bg-[#13161C] flex flex-col min-h-0 relative">
+      {/* Panel Title & Minimize Header */}
+      <div className="px-4 py-3 border-b border-[#262C36] flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="font-display text-sm font-semibold text-[#E6EAF0] truncate">
+            Queue
+          </h2>
+          <span className="text-[11px] font-mono text-[#8E97A4]">
+            ({items.length})
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="p-1 rounded-md text-[#8E97A4] hover:text-[#E6EAF0] hover:bg-[#1E242E] transition-colors cursor-pointer"
+          title="Minimize Queue panel"
+          aria-label="Minimize Queue panel"
+        >
+          <PanelLeftClose className="w-4 h-4" />
+        </button>
+      </div>
+
       {/* Dropzone Header */}
       <div className="p-3 border-b border-[#262C36] shrink-0">
         <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-3">
@@ -210,6 +273,10 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
               return (
                 <div
                   key={item.id}
+                  ref={(el) => {
+                    if (el) rowRefs.current.set(item.id, el);
+                    else rowRefs.current.delete(item.id);
+                  }}
                   onClick={() => onSelect(item.id)}
                   className={`group grid grid-cols-[1fr_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
@@ -297,7 +364,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                     {item.status === 'converted' && (
                       <span
                         className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#22C55E]/15 text-[#22C55E]"
-                        title="Converted & metadata verified"
+                        title="Converted · ComfyUI metadata & dates verified 1:1"
                       >
                         <Check className="w-4 h-4 stroke-[2.5]" />
                       </span>
@@ -431,35 +498,48 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       </div>
 
       {/* Bottom Sticky Actions */}
-      <div className="p-3 border-t border-[#262C36] bg-[#13161C] flex items-center gap-2 shrink-0">
-        {isConvertingBatch ? (
+      <div className="p-3 border-t border-[#262C36] bg-[#13161C] flex flex-col gap-2 shrink-0">
+        <div className="flex items-center gap-2">
+          {isConvertingBatch ? (
+            <button
+              type="button"
+              onClick={onCancelBatch}
+              className="flex-1 py-2 px-3 rounded-md bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/50 text-[#FCA5A5] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              Stop Conversion
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={items.length === 0 || isBusy}
+              onClick={onConvertAll}
+              className="flex-1 py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              Convert All
+            </button>
+          )}
           <button
             type="button"
-            onClick={onCancelBatch}
-            className="flex-1 py-2 px-3 rounded-md bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/50 text-[#FCA5A5] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer"
+            disabled={convertedItemsCount === 0 || isBusy}
+            onClick={onDownloadAllConverted}
+            className="flex-1 py-2 px-3 rounded-md bg-[#1D232D] hover:bg-[#262E3B] disabled:opacity-45 border border-[#2F3746] text-[#E6EAF0] font-medium text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
           >
-            <Square className="w-3.5 h-3.5 fill-current" />
-            Stop Conversion
+            <Archive className="w-3.5 h-3.5 text-[#4A9EFF]" />
+            Download All Converted
           </button>
-        ) : (
-          <button
-            type="button"
-            disabled={items.length === 0 || isBusy}
-            onClick={onConvertAll}
-            className="flex-1 py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            Convert All
-          </button>
-        )}
+        </div>
+
         <button
           type="button"
-          disabled={convertedItemsCount === 0 || isBusy}
-          onClick={onDownloadAllConverted}
-          className="flex-1 py-2 px-3 rounded-md bg-[#1D232D] hover:bg-[#262E3B] disabled:opacity-45 border border-[#2F3746] text-[#E6EAF0] font-medium text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+          disabled={items.length === 0 || isBusy}
+          onClick={onConvertAndDownloadAll}
+          className="w-full py-2 px-3 rounded-md bg-[#1B283A] hover:bg-[#22344C] disabled:bg-[#191E27] disabled:opacity-45 border border-[#4A9EFF]/40 disabled:border-[#262C36] text-[#E6EAF0] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+          title="Convert any missing or outdated images and stream all outputs directly into a fast STORE ZIP archive"
         >
           <Archive className="w-3.5 h-3.5 text-[#4A9EFF]" />
-          Download All Converted
+          Convert &amp; Download All
         </button>
       </div>
     </aside>
