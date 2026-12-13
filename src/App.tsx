@@ -1,11 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, FolderPlus, Upload, X } from 'lucide-react';
+import { CacheModal } from './components/CacheModal';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
 import { ReportModal, type NoticeReportState } from './components/ReportModal';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
+import {
+  CACHE_TTL_MS,
+  clearQueueWorkingBuffers,
+  collectBrowserCacheAudit,
+  isCacheExpired,
+  loadCacheMetadata,
+  purgeExpiredCacheIfNeeded,
+  purgeTransientBrowserOriginStores,
+  saveCacheMetadata,
+  type BrowserCacheAudit,
+} from './lib/cacheManager';
 import {
   captureDataTransferSnapshot,
   type CapturedDataTransferSnapshot,
@@ -25,6 +37,7 @@ import {
   abortBatchConversions,
   BatchCancelledError,
   cancelThumbnailsForIds,
+  clearIdleWorkerCaches,
   convertImageInWorker,
   createZipStreamSession,
   detectComputeCapabilitiesInWorker,
@@ -34,12 +47,14 @@ import {
   type ZipStreamSession,
 } from './lib/workerPool';
 import {
+  clearAllSettingsStorage,
   DEFAULT_SETTINGS,
   getSettingsSignature,
   loadSettings,
   saveSettings,
 } from './lib/settingsStorage';
 import {
+  clearEstimatorCache,
   computeStorageSummary,
   measureSampleBytesPerPixel,
 } from './lib/storageEstimator';
@@ -235,6 +250,10 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
+  const [cacheModalOpen, setCacheModalOpen] = useState(false);
+  const [cacheAudit, setCacheAudit] = useState<BrowserCacheAudit | null>(null);
+  const [isRefreshingCacheAudit, setIsRefreshingCacheAudit] = useState(false);
+  const [cacheActionNote, setCacheActionNote] = useState<string | null>(null);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null);
   const [reportModal, setReportModal] = useState<NoticeReportState | null>(null);
@@ -280,6 +299,8 @@ export default function App() {
   latestSigRef.current = getSettingsSignature(settings);
   const isScanningRef = useRef<boolean>(false);
   const isBatchZipActiveRef = useRef<boolean>(false);
+  const isOperationActiveRef = useRef<boolean>(false);
+  isOperationActiveRef.current = operation.active;
   const activeScanPromiseRef = useRef<Promise<unknown> | null>(null);
   const scanWaitersRef = useRef<Set<() => void>>(new Set());
 
@@ -356,7 +377,7 @@ export default function App() {
   // Keyboard navigation (ArrowUp / ArrowDown) across queue list
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (metadataModalOpen) return;
+      if (metadataModalOpen || cacheModalOpen) return;
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
 
@@ -390,7 +411,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [metadataModalOpen]);
+  }, [metadataModalOpen, cacheModalOpen]);
 
   // Persist compression settings to localStorage whenever changed
   useEffect(() => {
@@ -533,22 +554,32 @@ export default function App() {
 
           for (const newItem of batch) {
             if (newItem.itemKind !== 'passthrough' && !newItem.thumbnailUrl) {
-              enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
-                const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
-                if (!stillExists) {
-                  URL.revokeObjectURL(thumbUrl);
-                  return;
-                }
-                setItems((prev) => {
-                  const next = prev.map((it) => {
-                    if (it.id !== newItem.id) return it;
-                    if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
-                    return { ...it, thumbnailUrl: thumbUrl };
+              enqueueThumbnailInWorker(
+                newItem.id,
+                newItem.sourceFile,
+                (thumbUrl, thumbSize) => {
+                  const stillExists = itemsRef.current.some(
+                    (it) => it.id === newItem.id
+                  );
+                  if (!stillExists) {
+                    URL.revokeObjectURL(thumbUrl);
+                    return;
+                  }
+                  setItems((prev) => {
+                    const next = prev.map((it) => {
+                      if (it.id !== newItem.id) return it;
+                      if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+                      return {
+                        ...it,
+                        thumbnailUrl: thumbUrl,
+                        thumbnailSize: thumbSize,
+                      };
+                    });
+                    itemsRef.current = next;
+                    return next;
                   });
-                  itemsRef.current = next;
-                  return next;
-                });
-              });
+                }
+              );
             }
           }
           notifyScanOrBatchWaiters();
@@ -622,6 +653,7 @@ export default function App() {
                 sourceFile: entry.file,
                 sourceUrl,
                 thumbnailUrl,
+                thumbnailSize: thumbnailBuffer?.byteLength,
                 sourceFormat: format,
                 sourceSize: entry.file.size,
                 width,
@@ -1104,7 +1136,7 @@ export default function App() {
     unsupportedRegistryRef.current.clear();
     setDropNotice(null);
     setReportModal(null);
-    for (const item of items) {
+    for (const item of itemsRef.current) {
       if (item.sourceUrl) URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
@@ -1113,7 +1145,142 @@ export default function App() {
     itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
+    clearIdleWorkerCaches();
   };
+
+  const refreshCacheAudit = useCallback(async () => {
+    setIsRefreshingCacheAudit(true);
+    try {
+      const nextAudit = await collectBrowserCacheAudit(
+        itemsRef.current,
+        sidecarMapRef.current.values()
+      );
+      setCacheAudit(nextAudit);
+    } finally {
+      setIsRefreshingCacheAudit(false);
+    }
+  }, []);
+
+  const executeClearWorkingCache = useCallback(
+    async (reason: 'manual' | 'auto-24h') => {
+      if (
+        isOperationActiveRef.current ||
+        isScanningRef.current ||
+        isBatchZipActiveRef.current
+      ) {
+        return;
+      }
+
+      cancelThumbnailsForIds();
+      pendingDownloadIdsRef.current.clear();
+      clearEstimatorCache();
+      clearIdleWorkerCaches();
+      await purgeTransientBrowserOriginStores();
+
+      setItems((prev) => {
+        const next = clearQueueWorkingBuffers(prev);
+        itemsRef.current = next;
+        return next;
+      });
+
+      const now = Date.now();
+      const prevMeta = loadCacheMetadata(now);
+      saveCacheMetadata({
+        createdAt: now,
+        lastClearedAt: now,
+        lastAutoPurgeAt:
+          reason === 'auto-24h' ? now : prevMeta.lastAutoPurgeAt,
+        ttlMs: CACHE_TTL_MS,
+      });
+
+      setCacheActionNote(
+        reason === 'auto-24h'
+          ? 'Working cache automatically purged after 24 hours.'
+          : 'Working cache cleared (blobs, thumbnails, previews, worker WASM pools, and transient stores).'
+      );
+      await refreshCacheAudit();
+    },
+    [refreshCacheAudit]
+  );
+
+  const handleResetSavedSettings = useCallback(async () => {
+    if (
+      isOperationActiveRef.current ||
+      isScanningRef.current ||
+      isBatchZipActiveRef.current
+    ) {
+      return;
+    }
+    clearAllSettingsStorage();
+    try {
+      localStorage.removeItem('comfy-panel-left-collapsed');
+      localStorage.removeItem('comfy-panel-right-collapsed');
+    } catch {
+      // ignore
+    }
+    setLeftPanelCollapsed(false);
+    setRightPanelCollapsed(false);
+    if (DEFAULT_SETTINGS.format !== settings.format) {
+      setItems((prev) => {
+        const next = clearQueueWorkingBuffers(prev);
+        itemsRef.current = next;
+        return next;
+      });
+    }
+    setSettings(DEFAULT_SETTINGS);
+    setCacheActionNote('Saved browser settings reset to defaults.');
+    await refreshCacheAudit();
+  }, [settings.format, refreshCacheAudit]);
+
+  // Run 24h auto-purge check on startup, periodically every 60s, and on tab visibility restore
+  useEffect(() => {
+    let active = true;
+    const runCheck = async () => {
+      if (!active) return;
+      if (
+        isOperationActiveRef.current ||
+        isScanningRef.current ||
+        isBatchZipActiveRef.current
+      ) {
+        return;
+      }
+      const meta = loadCacheMetadata();
+      if (isCacheExpired(meta)) {
+        await executeClearWorkingCache('auto-24h');
+      }
+    };
+
+    void purgeExpiredCacheIfNeeded().then(() => {
+      if (active) {
+        void refreshCacheAudit();
+      }
+    });
+
+    const intervalId = window.setInterval(() => {
+      void runCheck();
+    }, 60_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [executeClearWorkingCache, refreshCacheAudit]);
+
+  // Keep cache audit updated whenever queue items change or Cache modal opens
+  useEffect(() => {
+    if (cacheModalOpen) {
+      setCacheActionNote(null);
+      void refreshCacheAudit();
+    }
+  }, [cacheModalOpen, refreshCacheAudit]);
 
   const handleToggleCopyUnsupportedFiles = useCallback((enabled: boolean) => {
     copyUnsupportedRef.current = enabled;
@@ -2449,6 +2616,31 @@ export default function App() {
     [items]
   );
 
+  const liveWorkingCacheBytes = useMemo(() => {
+    let total = 0;
+    for (const it of items) {
+      if (it.itemKind !== 'passthrough' && it.convertedBlob) {
+        total += it.convertedBlob.size;
+      }
+      if (it.thumbnailUrl && it.thumbnailSize) {
+        total += it.thumbnailSize;
+      }
+      if (it.previewUrl && it.previewSize) {
+        total += it.previewSize;
+      }
+    }
+    if (cacheAudit) {
+      total +=
+        cacheAudit.sidecarRecordsBytes +
+        cacheAudit.encoderCacheBytes +
+        cacheAudit.localStorageLegacyBytes +
+        cacheAudit.sessionStorageBytes +
+        cacheAudit.cacheStorageBytes +
+        cacheAudit.opfsBytes;
+    }
+    return total;
+  }, [items, cacheAudit]);
+
   const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
     if (!dt) return false;
     if (dt.types) {
@@ -2551,10 +2743,12 @@ export default function App() {
         operation={operation}
         totalItems={items.length}
         convertedCount={totalProcessedCount}
+        cacheBytes={liveWorkingCacheBytes}
         onAddFilesClick={() => fileInputRef.current?.click()}
         onAddFolderClick={() => folderInputRef.current?.click()}
         onClearQueue={handleClearQueue}
         onCancelOperation={handleCancelOperation}
+        onOpenCachePanel={() => setCacheModalOpen(true)}
       />
 
       {dropNotice && (
@@ -2668,6 +2862,7 @@ export default function App() {
           settings={settings}
           storageSummary={storageSummary}
           capabilities={capabilities}
+          cacheBytes={liveWorkingCacheBytes}
           isBusy={operation.active}
           isCollapsed={rightPanelCollapsed}
           onToggleCollapse={() =>
@@ -2683,6 +2878,7 @@ export default function App() {
           }
           onChange={handleSettingsChange}
           onReset={handleResetSettings}
+          onOpenCachePanel={() => setCacheModalOpen(true)}
         />
       </div>
 
@@ -2710,6 +2906,19 @@ export default function App() {
           onClose={() => setMetadataModalOpen(false)}
         />
       )}
+
+      {/* Browser Cache & Storage Audit Modal */}
+      <CacheModal
+        open={cacheModalOpen}
+        audit={cacheAudit}
+        isRefreshing={isRefreshingCacheAudit}
+        isBusy={operation.active || isScanning || isBatchZipActive}
+        lastActionNote={cacheActionNote}
+        onRefresh={() => void refreshCacheAudit()}
+        onClearCache={() => void executeClearWorkingCache('manual')}
+        onResetSavedSettings={() => void handleResetSavedSettings()}
+        onClose={() => setCacheModalOpen(false)}
+      />
 
       {/* Floating Scrollable Skipped / Conversion Verification Modal */}
       <ReportModal

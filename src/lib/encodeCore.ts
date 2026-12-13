@@ -42,6 +42,21 @@ let cachedSampleImageData: ImageData | null = null;
 const bppCache = new Map<string, number>();
 let cachedCapabilities: ComputeCapabilities | null = null;
 
+export function getEncodeCoreCacheStats(): {
+  bppEntries: number;
+  sampleBytes: number;
+} {
+  return {
+    bppEntries: bppCache.size,
+    sampleBytes: cachedSampleImageData ? cachedSampleImageData.data.byteLength : 0,
+  };
+}
+
+export function clearEncodeCoreCaches(): void {
+  bppCache.clear();
+  cachedSampleImageData = null;
+}
+
 // Persistent per-worker WebGL2 resources (avoids exhausting browser WebGL contexts)
 interface WebGL2Pipeline {
   canvas: OffscreenCanvas;

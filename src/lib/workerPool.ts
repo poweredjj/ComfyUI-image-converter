@@ -4,6 +4,7 @@ import {
   extractImageDimensionsFromBytes,
 } from './comfyMetadata';
 import {
+  clearEncodeCoreCaches,
   convertComfyImageCore,
   type ConvertExpectedIdentity,
   detectComputeCapabilitiesCore,
@@ -200,7 +201,7 @@ let batchConversionPriorityActive = false;
 interface ThumbnailJob {
   itemId: string;
   file: File;
-  onReady: (blobUrl: string) => void;
+  onReady: (blobUrl: string, byteSize: number) => void;
 }
 
 const thumbnailQueue: ThumbnailJob[] = [];
@@ -293,7 +294,7 @@ function pumpThumbnailQueue(): void {
           }
           blob = new Blob([res.payload.buffer], { type: res.payload.mimeType });
         }
-        job.onReady(URL.createObjectURL(blob));
+        job.onReady(URL.createObjectURL(blob), blob.size);
       } catch {
         // Fallback silently if thumbnail generation fails for an image
       } finally {
@@ -328,7 +329,7 @@ export function abortBatchConversions(): void {
 export function enqueueThumbnailInWorker(
   itemId: string,
   file: File,
-  onReady: (blobUrl: string) => void
+  onReady: (blobUrl: string, byteSize: number) => void
 ): void {
   thumbnailQueue.push({ itemId, file, onReady });
   pumpThumbnailQueue();
@@ -344,6 +345,91 @@ export function cancelThumbnailsForIds(ids?: Set<string>): void {
       thumbnailQueue.splice(i, 1);
     }
   }
+}
+
+export interface WorkerPoolStats {
+  previewWorkers: number;
+  batchWorkers: number;
+  inspectWorkers: number;
+  totalWorkers: number;
+  activeTasks: number;
+  queuedThumbnails: number;
+}
+
+export function getWorkerPoolStats(): WorkerPoolStats {
+  let activeTasks = activeThumbnailWorkers;
+  let previewCount = 0;
+  if (previewWorker && !previewWorker.dead) {
+    previewCount = 1;
+    activeTasks += previewWorker.activeCount;
+  }
+  let liveBatch = 0;
+  for (const w of batchWorkers) {
+    if (!w.dead) {
+      liveBatch++;
+      activeTasks += w.activeCount;
+    }
+  }
+  let liveInspect = 0;
+  for (const w of inspectWorkers) {
+    if (!w.dead) {
+      liveInspect++;
+      activeTasks += w.activeCount;
+    }
+  }
+  return {
+    previewWorkers: previewCount,
+    batchWorkers: liveBatch,
+    inspectWorkers: liveInspect,
+    totalWorkers: previewCount + liveBatch + liveInspect,
+    activeTasks,
+    queuedThumbnails: thumbnailQueue.length,
+  };
+}
+
+export function clearIdleWorkerCaches(): {
+  terminatedWorkers: number;
+  keptBusyWorkers: number;
+} {
+  thumbnailQueue.length = 0;
+  clearEncodeCoreCaches();
+
+  let terminatedWorkers = 0;
+  let keptBusyWorkers = 0;
+
+  if (previewWorker) {
+    if (previewWorker.activeCount === 0 && previewWorker.activeConvertCount === 0) {
+      previewWorker.terminate('Cache cleared');
+      previewWorker = null;
+      terminatedWorkers++;
+    } else {
+      keptBusyWorkers++;
+    }
+  }
+
+  for (let i = batchWorkers.length - 1; i >= 0; i--) {
+    const w = batchWorkers[i];
+    if (w.activeCount === 0 && w.activeConvertCount === 0) {
+      w.terminate('Cache cleared');
+      batchWorkers.splice(i, 1);
+      terminatedWorkers++;
+    } else {
+      keptBusyWorkers++;
+    }
+  }
+
+  for (let i = inspectWorkers.length - 1; i >= 0; i--) {
+    const w = inspectWorkers[i];
+    if (w.activeCount === 0 && w.activeConvertCount === 0) {
+      w.terminate('Cache cleared');
+      inspectWorkers.splice(i, 1);
+      terminatedWorkers++;
+    } else {
+      keptBusyWorkers++;
+    }
+  }
+
+  return { terminatedWorkers, keptBusyWorkers };
 }
 
 export async function convertImageInWorker(

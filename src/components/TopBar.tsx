@@ -1,15 +1,18 @@
 import React from 'react';
-import { FolderPlus, ImagePlus, Trash2, X } from 'lucide-react';
+import { Database, FolderPlus, ImagePlus, Trash2, X } from 'lucide-react';
+import { formatBytes } from '../lib/fileScanner';
 import type { OperationState } from '../types/converter';
 
 interface TopBarProps {
   operation: OperationState;
   totalItems: number;
   convertedCount: number;
+  cacheBytes: number;
   onAddFilesClick: () => void;
   onAddFolderClick: () => void;
   onClearQueue: () => void;
   onCancelOperation: () => void;
+  onOpenCachePanel: () => void;
 }
 
 function formatDurationCompact(totalSec: number): string {
@@ -27,10 +30,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   operation,
   totalItems,
   convertedCount,
+  cacheBytes,
   onAddFilesClick,
   onAddFolderClick,
   onClearQueue,
   onCancelOperation,
+  onOpenCachePanel,
 }) => {
   const pct =
     operation.total > 0
@@ -160,6 +165,18 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <FolderPlus className="w-3.5 h-3.5 text-[#4A9EFF]" />
           Add Folder
+        </button>
+        <button
+          type="button"
+          onClick={onOpenCachePanel}
+          className="px-2.5 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#222833] border border-[#2A303C] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer"
+          title="Inspect browser working cache & 24h auto-clean"
+        >
+          <Database className="w-3.5 h-3.5 text-[#4A9EFF]" />
+          <span>Cache</span>
+          <span className="font-mono text-[11px] text-[#8E97A4]">
+            {formatBytes(cacheBytes)}
+          </span>
         </button>
         {totalItems > 0 && (
           <button

@@ -115,6 +115,7 @@ export interface ImageQueueItem {
   sourceFile: File;
   sourceUrl: string;
   thumbnailUrl?: string;
+  thumbnailSize?: number;
   sourceFormat: SourceFormat;
   sourceSize: number;
   width: number;

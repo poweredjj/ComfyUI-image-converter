@@ -8,6 +8,14 @@ import type {
 
 const bppCache = new Map<string, number>();
 
+export function getEstimatorCacheStats(): { bppEntries: number } {
+  return { bppEntries: bppCache.size };
+}
+
+export function clearEstimatorCache(): void {
+  bppCache.clear();
+}
+
 export async function measureSampleBytesPerPixel(
   settings: CompressionSettings
 ): Promise<number> {

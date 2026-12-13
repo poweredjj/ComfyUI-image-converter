@@ -1,7 +1,7 @@
 import type { CompressionSettings } from '../types/converter';
 
-const STORAGE_KEY = 'comfyui_image_converter_settings_v4';
-const LEGACY_KEYS = [
+export const SETTINGS_STORAGE_KEY = 'comfyui_image_converter_settings_v4';
+export const LEGACY_SETTINGS_KEYS = [
   'comfyui_image_converter_settings_v3',
   'comfyui_image_converter_settings_v2',
   'comfyui_image_converter_settings_v1',
@@ -44,9 +44,9 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
 
 export function loadSettings(): CompressionSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) {
-      for (const legacyKey of LEGACY_KEYS) {
+      for (const legacyKey of LEGACY_SETTINGS_KEYS) {
         const legacyRaw = localStorage.getItem(legacyKey);
         if (legacyRaw) {
           const legacy = JSON.parse(legacyRaw);
@@ -139,9 +139,35 @@ export function loadSettings(): CompressionSettings {
 
 export function saveSettings(settings: CompressionSettings): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // ignore storage quota errors
+  }
+}
+
+export function clearLegacySettingsKeys(): number {
+  let removed = 0;
+  try {
+    for (const key of LEGACY_SETTINGS_KEYS) {
+      if (localStorage.getItem(key) !== null) {
+        localStorage.removeItem(key);
+        removed++;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return removed;
+}
+
+export function clearAllSettingsStorage(): void {
+  try {
+    localStorage.removeItem(SETTINGS_STORAGE_KEY);
+    for (const key of LEGACY_SETTINGS_KEYS) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
   }
 }
 
