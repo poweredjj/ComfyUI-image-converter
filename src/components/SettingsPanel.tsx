@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AlertTriangle,
   Cpu,
   PanelRightClose,
   PanelRightOpen,
@@ -144,6 +145,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               );
             })}
           </div>
+          {settings.format === 'jpeg' && (
+            <div
+              role="alert"
+              className="mt-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-2 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444] shrink-0 mt-0.5" />
+              <p className="text-[11px] text-[#FCA5A5] leading-relaxed">
+                ComfyUI itself does not read workflows or A1111 tags from dropped JPEG files. EXIF metadata is still preserved (64 KB limit) for external readers — use AVIF or PNG for ComfyUI.
+              </p>
+            </div>
+          )}
         </div>
 
         {/* Compute Engine Switcher (GPU vs CPU) */}
@@ -702,17 +714,29 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
         {/* ComfyUI Metadata Compatibility Info */}
         <div className="pt-3 border-t border-[#222832] space-y-1.5">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-[#E6EAF0]">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+          <div
+            className={`flex items-center gap-1.5 text-xs font-medium ${
+              settings.format === 'jpeg' ? 'text-[#FCA5A5]' : 'text-[#E6EAF0]'
+            }`}
+          >
+            {settings.format === 'jpeg' ? (
+              <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+            )}
             <span>ComfyUI Workflow Preservation</span>
           </div>
-          <p className="text-[11px] text-[#8E97A4] leading-relaxed">
+          <p
+            className={`text-[11px] leading-relaxed ${
+              settings.format === 'jpeg' ? 'text-[#FCA5A5]' : 'text-[#8E97A4]'
+            }`}
+          >
             {settings.format === 'avif' &&
               'Preserves workflow, prompt JSON, and A1111 parameters 1:1 inside an ISOBMFF Exif box (and adds a ComfyUI-compatible workflow bridge for A1111-only sources so dropping AVIF into ComfyUI loads the workflow).'}
             {settings.format === 'png' &&
               'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI and A1111 exports 1:1.'}
             {settings.format === 'jpeg' &&
-              'Embeds Prompt, Workflow, and A1111 parameters in JPEG APP1 EXIF tags (64 KB limit). Note: ComfyUI itself does not parse workflows from JPEG drops; use AVIF or PNG for ComfyUI.'}
+              'ComfyUI does not parse workflows when dropping JPEG files. Metadata is embedded in JPEG APP1 EXIF tags (64 KB limit) for external tools only — choose AVIF or PNG for ComfyUI.'}
           </p>
         </div>
       </div>
