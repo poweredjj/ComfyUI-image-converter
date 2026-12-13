@@ -941,6 +941,552 @@ export interface BuildTiffOptions {
   includeExtraChunks?: boolean;
   includeImageDescription?: boolean;
   userCommentEncoding?: 'unicode' | 'ascii';
+  includeA1111WorkflowBridge?: boolean;
+}
+
+interface ParsedA1111Lora {
+  name: string;
+  strengthModel: number;
+  strengthClip: number;
+}
+
+function extractA1111Loras(text: string): {
+  cleanText: string;
+  loras: ParsedA1111Lora[];
+} {
+  const loras: ParsedA1111Lora[] = [];
+  const cleanText = text
+    .replace(/<lora:([^:>]+):([^>]+)>/gi, (_match, rawName: string, rawWeights: string) => {
+      const parts = rawWeights.split(':');
+      const mWeight = parseFloat(parts[0]);
+      const cWeight = parts.length > 1 ? parseFloat(parts[1]) : mWeight;
+      if (!Number.isNaN(mWeight)) {
+        loras.push({
+          name: rawName.trim(),
+          strengthModel: mWeight,
+          strengthClip: Number.isNaN(cWeight) ? mWeight : cWeight,
+        });
+      }
+      return '';
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/^[,\s]+|[,\s]+$/g, '');
+  return { cleanText, loras };
+}
+
+function parseA1111KeyValues(paramLine: string): Record<string, string> {
+  const opts: Record<string, string> = {};
+  let i = 0;
+  const len = paramLine.length;
+
+  while (i < len) {
+    while (i < len && (paramLine[i] === ' ' || paramLine[i] === ',' || paramLine[i] === '\t')) {
+      i++;
+    }
+    if (i >= len) break;
+
+    const colonIdx = paramLine.indexOf(':', i);
+    if (colonIdx === -1) break;
+    const key = paramLine.slice(i, colonIdx).trim().toLowerCase();
+    i = colonIdx + 1;
+
+    while (i < len && (paramLine[i] === ' ' || paramLine[i] === '\t')) {
+      i++;
+    }
+    if (i >= len) {
+      if (key) opts[key] = '';
+      break;
+    }
+
+    let val = '';
+    const ch = paramLine[i];
+    if (ch === '"') {
+      i++;
+      const start = i;
+      while (i < len && paramLine[i] !== '"') {
+        if (paramLine[i] === '\\' && i + 1 < len) i++;
+        i++;
+      }
+      val = paramLine.slice(start, i);
+      if (i < len && paramLine[i] === '"') i++;
+    } else if (ch === '{') {
+      const start = i;
+      let depth = 0;
+      while (i < len) {
+        if (paramLine[i] === '{') depth++;
+        else if (paramLine[i] === '}') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      val = paramLine.slice(start, i);
+    } else {
+      const start = i;
+      while (i < len && paramLine[i] !== ',') {
+        i++;
+      }
+      val = paramLine.slice(start, i).trim();
+    }
+
+    if (key) {
+      opts[key] = val;
+    }
+  }
+
+  return opts;
+}
+
+function mapA1111SamplerToComfy(rawSampler?: string): {
+  samplerName: string;
+  scheduler: string;
+} {
+  if (!rawSampler) {
+    return { samplerName: 'euler', scheduler: 'normal' };
+  }
+  let name = rawSampler.trim().toLowerCase().replace(/\+\+/g, 'pp').replace(/\s+/g, '_');
+  let scheduler = 'normal';
+  if (name.includes('karras')) {
+    name = name.replace(/karras/g, '').replace(/_+$/g, '');
+    scheduler = 'karras';
+  } else if (name.includes('exponential')) {
+    name = name.replace(/exponential/g, '').replace(/_+$/g, '');
+    scheduler = 'exponential';
+  } else if (name.includes('sgm_uniform')) {
+    name = name.replace(/sgm_uniform/g, '').replace(/_+$/g, '');
+    scheduler = 'sgm_uniform';
+  }
+
+  const aliases: Record<string, string> = {
+    euler_a: 'euler_ancestral',
+    dpm2: 'dpm_2',
+    dpm2_a: 'dpm_2_ancestral',
+    dpmpp_2s_a: 'dpmpp_2s_ancestral',
+    dpm_fast: 'dpm_fast',
+    dpm_adaptive: 'dpm_adaptive',
+    lms: 'lms',
+    heun: 'heun',
+    euler: 'euler',
+    dpmpp_2m: 'dpmpp_2m',
+    dpmpp_sde: 'dpmpp_sde',
+    dpmpp_2m_sde: 'dpmpp_2m_sde',
+    dpmpp_3m_sde: 'dpmpp_3m_sde',
+    ddim: 'ddim',
+    plms: 'plms',
+    uni_pc: 'uni_pc',
+    uni_pc_bh2: 'uni_pc_bh2',
+  };
+
+  return {
+    samplerName: aliases[name] || name || 'euler',
+    scheduler,
+  };
+}
+
+function buildComfyBridgeFromA1111(parameters: string): {
+  workflowJson: string;
+  promptJson: string;
+} {
+  const normalizedRaw = parameters
+    .replace(/\r\n/g, '\n')
+    .replace(/^\s*parameters:\s*/i, '')
+    .trim();
+
+  // Mirror ComfyUI normalizeA1111Parameters()
+  let normalized = normalizedRaw;
+  const stepsCheckIdx = normalized.lastIndexOf('\nSteps:');
+  if (
+    stepsCheckIdx !== -1 &&
+    normalized.lastIndexOf('\nNegative prompt:', stepsCheckIdx) === -1
+  ) {
+    normalized = `${normalized.slice(0, stepsCheckIdx)}\nNegative prompt:${normalized.slice(stepsCheckIdx)}`;
+  }
+
+  let positiveRaw = normalized;
+  let negativeRaw = '';
+  let opts: Record<string, string> = {};
+
+  const stepsIdx = normalized.lastIndexOf('\nSteps:');
+  if (stepsIdx !== -1) {
+    const paramSection = normalized.slice(stepsIdx + 1);
+    const paramLine = paramSection.split('\n')[0] || '';
+    opts = parseA1111KeyValues(paramLine);
+
+    const negIdx = normalized.lastIndexOf('\nNegative prompt:', stepsIdx);
+    if (negIdx !== -1) {
+      positiveRaw = normalized.slice(0, negIdx).trim();
+      negativeRaw = normalized
+        .slice(negIdx + '\nNegative prompt:'.length, stepsIdx)
+        .trim();
+    } else {
+      positiveRaw = normalized.slice(0, stepsIdx).trim();
+    }
+  } else {
+    const negIdx = normalized.lastIndexOf('\nNegative prompt:');
+    if (negIdx !== -1) {
+      positiveRaw = normalized.slice(0, negIdx).trim();
+      negativeRaw = normalized.slice(negIdx + '\nNegative prompt:'.length).trim();
+    }
+  }
+
+  const posExtracted = extractA1111Loras(positiveRaw);
+  const negExtracted = extractA1111Loras(negativeRaw);
+  const allLoras = [...posExtracted.loras, ...negExtracted.loras];
+
+  const stepsParsed = Number.parseInt(opts.steps ?? '20', 10);
+  const steps = Number.isFinite(stepsParsed) && stepsParsed > 0 ? stepsParsed : 20;
+
+  const cfgParsed = Number.parseFloat(opts['cfg scale'] ?? '7');
+  const cfg = Number.isFinite(cfgParsed) && cfgParsed >= 0 ? cfgParsed : 7;
+
+  const seedParsed = Number.parseInt(opts.seed ?? '0', 10);
+  const seed = Number.isFinite(seedParsed) && seedParsed >= 0 ? seedParsed : 0;
+
+  const clipSkipParsed = Number.parseInt(opts['clip skip'] ?? '1', 10);
+  const stopAtClipLayer =
+    Number.isFinite(clipSkipParsed) && clipSkipParsed >= 1 ? -clipSkipParsed : -1;
+
+  const denoiseParsed = Number.parseFloat(opts['denoising strength'] ?? '1');
+  const denoise =
+    Number.isFinite(denoiseParsed) && denoiseParsed > 0 && denoiseParsed <= 1
+      ? denoiseParsed
+      : 1;
+
+  let width = 512;
+  let height = 512;
+  if (opts.size) {
+    const m = /^(\d+)\s*x\s*(\d+)/i.exec(opts.size);
+    if (m) {
+      const w = Number.parseInt(m[1], 10);
+      const h = Number.parseInt(m[2], 10);
+      if (w > 0 && h > 0) {
+        width = Math.ceil(w / 8) * 8;
+        height = Math.ceil(h / 8) * 8;
+      }
+    }
+  }
+
+  const { samplerName, scheduler } = mapA1111SamplerToComfy(opts.sampler);
+  const modelName = (opts.model || '').trim();
+
+  type WorkflowNode = {
+    id: number;
+    type: string;
+    pos: [number, number];
+    size: [number, number];
+    flags: Record<string, never>;
+    order: number;
+    mode: number;
+    inputs: Array<{ name: string; type: string; link: number | null }>;
+    outputs: Array<{ name: string; type: string; links: number[]; slot_index: number }>;
+    properties: Record<string, string>;
+    widgets_values?: Array<string | number | boolean>;
+  };
+
+  const nodes: WorkflowNode[] = [];
+  const links: Array<[number, number, number, number, number, string]> = [];
+  let nextLinkId = 1;
+  let nextNodeId = 1;
+  let nextOrder = 0;
+
+  const connect = (
+    fromNode: WorkflowNode,
+    fromSlot: number,
+    toNode: WorkflowNode,
+    toSlot: number,
+    type: string
+  ) => {
+    const linkId = nextLinkId++;
+    fromNode.outputs[fromSlot].links.push(linkId);
+    toNode.inputs[toSlot].link = linkId;
+    links.push([linkId, fromNode.id, fromSlot, toNode.id, toSlot, type]);
+  };
+
+  const ckptNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'CheckpointLoaderSimple',
+    pos: [26, 474],
+    size: [315, 98],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [],
+    outputs: [
+      { name: 'MODEL', type: 'MODEL', links: [], slot_index: 0 },
+      { name: 'CLIP', type: 'CLIP', links: [], slot_index: 1 },
+      { name: 'VAE', type: 'VAE', links: [], slot_index: 2 },
+    ],
+    properties: { 'Node name for S&R': 'CheckpointLoaderSimple' },
+    ...(modelName ? { widgets_values: [modelName] } : {}),
+  };
+  nodes.push(ckptNode);
+
+  const clipSkipNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'CLIPSetLastLayer',
+    pos: [26, 320],
+    size: [315, 58],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [{ name: 'clip', type: 'CLIP', link: null }],
+    outputs: [{ name: 'CLIP', type: 'CLIP', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'CLIPSetLastLayer' },
+    widgets_values: [stopAtClipLayer],
+  };
+  nodes.push(clipSkipNode);
+  connect(ckptNode, 1, clipSkipNode, 0, 'CLIP');
+
+  let currentModel: { node: WorkflowNode; slot: number } = { node: ckptNode, slot: 0 };
+  let currentClip: { node: WorkflowNode; slot: number } = { node: clipSkipNode, slot: 0 };
+
+  const loraNodes: Array<{
+    node: WorkflowNode;
+    modelFrom: { id: number; slot: number };
+    clipFrom: { id: number; slot: number };
+    lora: ParsedA1111Lora;
+  }> = [];
+
+  for (let i = 0; i < allLoras.length; i++) {
+    const lora = allLoras[i];
+    const loraNode: WorkflowNode = {
+      id: nextNodeId++,
+      type: 'LoraLoader',
+      pos: [380 + i * 260, 40],
+      size: [240, 126],
+      flags: {},
+      order: nextOrder++,
+      mode: 0,
+      inputs: [
+        { name: 'model', type: 'MODEL', link: null },
+        { name: 'clip', type: 'CLIP', link: null },
+      ],
+      outputs: [
+        { name: 'MODEL', type: 'MODEL', links: [], slot_index: 0 },
+        { name: 'CLIP', type: 'CLIP', links: [], slot_index: 1 },
+      ],
+      properties: { 'Node name for S&R': 'LoraLoader' },
+      widgets_values: [lora.name, lora.strengthModel, lora.strengthClip],
+    };
+    nodes.push(loraNode);
+    const prevM = { id: currentModel.node.id, slot: currentModel.slot };
+    const prevC = { id: currentClip.node.id, slot: currentClip.slot };
+    connect(currentModel.node, currentModel.slot, loraNode, 0, 'MODEL');
+    connect(currentClip.node, currentClip.slot, loraNode, 1, 'CLIP');
+    loraNodes.push({ node: loraNode, modelFrom: prevM, clipFrom: prevC, lora });
+    currentModel = { node: loraNode, slot: 0 };
+    currentClip = { node: loraNode, slot: 1 };
+  }
+
+  const positiveNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'CLIPTextEncode',
+    pos: [415, 186],
+    size: [422, 164],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [{ name: 'clip', type: 'CLIP', link: null }],
+    outputs: [{ name: 'CONDITIONING', type: 'CONDITIONING', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'CLIPTextEncode' },
+    widgets_values: [posExtracted.cleanText],
+  };
+  nodes.push(positiveNode);
+  const posClipFrom = { id: currentClip.node.id, slot: currentClip.slot };
+  connect(currentClip.node, currentClip.slot, positiveNode, 0, 'CLIP');
+
+  const negativeNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'CLIPTextEncode',
+    pos: [413, 389],
+    size: [422, 180],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [{ name: 'clip', type: 'CLIP', link: null }],
+    outputs: [{ name: 'CONDITIONING', type: 'CONDITIONING', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'CLIPTextEncode' },
+    widgets_values: [negExtracted.cleanText],
+  };
+  nodes.push(negativeNode);
+  const negClipFrom = { id: currentClip.node.id, slot: currentClip.slot };
+  connect(currentClip.node, currentClip.slot, negativeNode, 0, 'CLIP');
+
+  const latentNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'EmptyLatentImage',
+    pos: [473, 609],
+    size: [315, 106],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [],
+    outputs: [{ name: 'LATENT', type: 'LATENT', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'EmptyLatentImage' },
+    widgets_values: [width, height, 1],
+  };
+  nodes.push(latentNode);
+
+  const samplerNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'KSampler',
+    pos: [863, 186],
+    size: [315, 262],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [
+      { name: 'model', type: 'MODEL', link: null },
+      { name: 'positive', type: 'CONDITIONING', link: null },
+      { name: 'negative', type: 'CONDITIONING', link: null },
+      { name: 'latent_image', type: 'LATENT', link: null },
+    ],
+    outputs: [{ name: 'LATENT', type: 'LATENT', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'KSampler' },
+    widgets_values: [seed, 'fixed', steps, cfg, samplerName, scheduler, denoise],
+  };
+  nodes.push(samplerNode);
+  const samplerModelFrom = { id: currentModel.node.id, slot: currentModel.slot };
+  connect(currentModel.node, currentModel.slot, samplerNode, 0, 'MODEL');
+  connect(positiveNode, 0, samplerNode, 1, 'CONDITIONING');
+  connect(negativeNode, 0, samplerNode, 2, 'CONDITIONING');
+  connect(latentNode, 0, samplerNode, 3, 'LATENT');
+
+  const vaeDecodeNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'VAEDecode',
+    pos: [1209, 188],
+    size: [210, 46],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [
+      { name: 'samples', type: 'LATENT', link: null },
+      { name: 'vae', type: 'VAE', link: null },
+    ],
+    outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [], slot_index: 0 }],
+    properties: { 'Node name for S&R': 'VAEDecode' },
+  };
+  nodes.push(vaeDecodeNode);
+  connect(samplerNode, 0, vaeDecodeNode, 0, 'LATENT');
+  connect(ckptNode, 2, vaeDecodeNode, 1, 'VAE');
+
+  const saveNode: WorkflowNode = {
+    id: nextNodeId++,
+    type: 'SaveImage',
+    pos: [1451, 189],
+    size: [210, 270],
+    flags: {},
+    order: nextOrder++,
+    mode: 0,
+    inputs: [{ name: 'images', type: 'IMAGE', link: null }],
+    outputs: [],
+    properties: { 'Node name for S&R': 'SaveImage' },
+    widgets_values: ['ComfyUI'],
+  };
+  nodes.push(saveNode);
+  connect(vaeDecodeNode, 0, saveNode, 0, 'IMAGE');
+
+  const workflowObj = {
+    last_node_id: nextNodeId - 1,
+    last_link_id: nextLinkId - 1,
+    nodes,
+    links,
+    groups: [],
+    config: {},
+    extra: {
+      ds: { scale: 1, offset: [0, 0] },
+      a1111_bridge: true,
+    },
+    version: 0.4,
+  };
+
+  const promptObj: Record<string, { class_type: string; inputs: Record<string, unknown> }> = {
+    [String(ckptNode.id)]: {
+      class_type: 'CheckpointLoaderSimple',
+      inputs: { ckpt_name: modelName },
+    },
+    [String(clipSkipNode.id)]: {
+      class_type: 'CLIPSetLastLayer',
+      inputs: {
+        stop_at_clip_layer: stopAtClipLayer,
+        clip: [String(ckptNode.id), 1],
+      },
+    },
+  };
+
+  for (const item of loraNodes) {
+    promptObj[String(item.node.id)] = {
+      class_type: 'LoraLoader',
+      inputs: {
+        lora_name: item.lora.name,
+        strength_model: item.lora.strengthModel,
+        strength_clip: item.lora.strengthClip,
+        model: [String(item.modelFrom.id), item.modelFrom.slot],
+        clip: [String(item.clipFrom.id), item.clipFrom.slot],
+      },
+    };
+  }
+
+  promptObj[String(positiveNode.id)] = {
+    class_type: 'CLIPTextEncode',
+    inputs: {
+      text: posExtracted.cleanText,
+      clip: [String(posClipFrom.id), posClipFrom.slot],
+    },
+  };
+  promptObj[String(negativeNode.id)] = {
+    class_type: 'CLIPTextEncode',
+    inputs: {
+      text: negExtracted.cleanText,
+      clip: [String(negClipFrom.id), negClipFrom.slot],
+    },
+  };
+  promptObj[String(latentNode.id)] = {
+    class_type: 'EmptyLatentImage',
+    inputs: {
+      width,
+      height,
+      batch_size: 1,
+    },
+  };
+  promptObj[String(samplerNode.id)] = {
+    class_type: 'KSampler',
+    inputs: {
+      seed,
+      steps,
+      cfg,
+      sampler_name: samplerName,
+      scheduler,
+      denoise,
+      model: [String(samplerModelFrom.id), samplerModelFrom.slot],
+      positive: [String(positiveNode.id), 0],
+      negative: [String(negativeNode.id), 0],
+      latent_image: [String(latentNode.id), 0],
+    },
+  };
+  promptObj[String(vaeDecodeNode.id)] = {
+    class_type: 'VAEDecode',
+    inputs: {
+      samples: [String(samplerNode.id), 0],
+      vae: [String(ckptNode.id), 2],
+    },
+  };
+  promptObj[String(saveNode.id)] = {
+    class_type: 'SaveImage',
+    inputs: {
+      filename_prefix: 'ComfyUI',
+      images: [String(vaeDecodeNode.id), 0],
+    },
+  };
+
+  return {
+    workflowJson: JSON.stringify(workflowObj),
+    promptJson: JSON.stringify(promptObj),
+  };
 }
 
 // Build Big-Endian ("MM") TIFF block encoding ComfyUI + A1111 metadata + EXIF dates + extra chunks 1:1
@@ -955,6 +1501,7 @@ export function buildComfyTiffBytes(
   const includeExtraChunks = opts.includeExtraChunks ?? true;
   const includeImageDescription = opts.includeImageDescription ?? true;
   const userCommentEncoding = opts.userCommentEncoding ?? 'unicode';
+  const includeA1111WorkflowBridge = opts.includeA1111WorkflowBridge ?? false;
 
   const ifd0: TiffEntry[] = [];
   const exif: TiffEntry[] = [];
@@ -983,18 +1530,31 @@ export function buildComfyTiffBytes(
     }
   }
 
-  if (metadata.promptJson) {
+  let effectivePromptJson = metadata.promptJson;
+  let effectiveWorkflowJson = metadata.workflowJson;
+  if (
+    includeA1111WorkflowBridge &&
+    metadata.parameters &&
+    !effectivePromptJson &&
+    !effectiveWorkflowJson
+  ) {
+    const bridge = buildComfyBridgeFromA1111(metadata.parameters);
+    effectivePromptJson = bridge.promptJson;
+    effectiveWorkflowJson = bridge.workflowJson;
+  }
+
+  if (effectivePromptJson) {
     ifd0.push({
       tag: 0x010f,
       type: 2,
-      payload: textEncoderUtf8.encode(`Prompt: ${metadata.promptJson}\0`),
+      payload: textEncoderUtf8.encode(`Prompt: ${effectivePromptJson}\0`),
     });
   }
-  if (metadata.workflowJson) {
+  if (effectiveWorkflowJson) {
     ifd0.push({
       tag: 0x0110,
       type: 2,
-      payload: textEncoderUtf8.encode(`Workflow: ${metadata.workflowJson}\0`),
+      payload: textEncoderUtf8.encode(`Workflow: ${effectiveWorkflowJson}\0`),
     });
   }
 
@@ -1889,7 +2449,12 @@ export function injectAvifMetadata(
   );
 
   // Build Exif payload: 4-byte offset=0 + TIFF bytes
-  const tiffBytes = buildComfyTiffBytes(metadata);
+  // For AVIF, include the ComfyUI-compatible Workflow/Prompt IFD0 bridge when source is A1111-only,
+  // because ComfyUI's AVIF reader only reads `Prompt:`/`Workflow:` from IFD0 and ignores `parameters`.
+  const tiffBytes = buildComfyTiffBytes(metadata, {
+    includeExtraChunks: true,
+    includeA1111WorkflowBridge: true,
+  });
   const exifPayload = new Uint8Array(4 + tiffBytes.length);
   writeUint32BE(exifPayload, 0, 0);
   exifPayload.set(tiffBytes, 4);
@@ -2197,6 +2762,21 @@ export function extractComfyMetadata(
   }
 }
 
+function isA1111BridgeWorkflow(workflowJson?: string): boolean {
+  if (!workflowJson) return false;
+  try {
+    const parsed = JSON.parse(workflowJson);
+    return Boolean(
+      parsed &&
+        typeof parsed === 'object' &&
+        parsed.extra?.a1111_bridge === true &&
+        Array.isArray(parsed.nodes)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function verifyConvertedMetadata1To1(
   source: ComfyMetadata,
   target: ComfyMetadata,
@@ -2204,18 +2784,25 @@ export function verifyConvertedMetadata1To1(
 ): { verified: boolean; warningMessage?: string } {
   const mismatches: string[] = [];
 
+  const allowAvifA1111Bridge =
+    targetFormat === 'avif' &&
+    Boolean(source.parameters) &&
+    !source.hasWorkflow &&
+    !source.hasPrompt &&
+    isA1111BridgeWorkflow(target.workflowJson);
+
   if (source.hasWorkflow) {
     if (target.workflowJson !== source.workflowJson) {
       mismatches.push('workflow');
     }
-  } else if (target.hasWorkflow) {
+  } else if (target.hasWorkflow && !allowAvifA1111Bridge) {
     mismatches.push('unexpected-workflow');
   }
   if (source.hasPrompt) {
     if (target.promptJson !== source.promptJson) {
       mismatches.push('prompt');
     }
-  } else if (target.hasPrompt) {
+  } else if (target.hasPrompt && !allowAvifA1111Bridge) {
     mismatches.push('unexpected-prompt');
   }
   if (source.parameters) {
