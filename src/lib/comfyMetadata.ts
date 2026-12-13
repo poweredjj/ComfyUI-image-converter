@@ -932,6 +932,612 @@ export interface BuildTiffOptions {
   includeExtraChunks?: boolean;
   includeImageDescription?: boolean;
   userCommentEncoding?: 'unicode' | 'ascii';
+  includeA1111WorkflowBridge?: boolean;
+}
+
+interface A1111LoraSpec {
+  name: string;
+  modelWeight: number;
+  clipWeight: number;
+}
+
+function extractA1111Loras(text: string): { cleanText: string; loras: A1111LoraSpec[] } {
+  const loras: A1111LoraSpec[] = [];
+  const cleanText = text.replace(/<lora:([^:>]+):([^>]+)>/gi, (_m, rawName: string, rawWeights: string) => {
+    const parts = rawWeights.split(':');
+    const modelWeight = parseFloat(parts[0]);
+    const clipWeight = parts.length > 1 ? parseFloat(parts[1]) : modelWeight;
+    if (Number.isFinite(modelWeight)) {
+      loras.push({
+        name: rawName.trim(),
+        modelWeight,
+        clipWeight: Number.isFinite(clipWeight) ? clipWeight : modelWeight,
+      });
+    }
+    return '';
+  });
+  return { cleanText, loras };
+}
+
+function parseA1111KeyValues(trailer: string): Record<string, string> {
+  const opts: Record<string, string> = {};
+  let current = '';
+  let inQuotes = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+
+  const pushEntry = (segment: string) => {
+    const trimmed = segment.trim();
+    if (!trimmed) return;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) return;
+    const key = trimmed.slice(0, colon).trim().toLowerCase();
+    let val = trimmed.slice(colon + 1).trim();
+    if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+      val = val.slice(1, -1);
+    }
+    if (key) opts[key] = val;
+  };
+
+  for (let i = 0; i < trailer.length; i++) {
+    const ch = trailer[i];
+    if (ch === '"' && trailer[i - 1] !== '\\') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === '{') braceDepth++;
+      else if (ch === '}' && braceDepth > 0) braceDepth--;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+      else if ((ch === ',' || ch === '\n' || ch === '\r') && braceDepth === 0 && bracketDepth === 0) {
+        pushEntry(current);
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  pushEntry(current);
+  return opts;
+}
+
+function mapA1111SamplerToComfy(
+  samplerRaw?: string,
+  scheduleRaw?: string
+): { samplerName: string; scheduler: string } {
+  const raw = (samplerRaw || 'Euler').trim();
+  let lower = raw.toLowerCase();
+  let scheduler = 'normal';
+
+  const schedLower = (scheduleRaw || '').trim().toLowerCase();
+  if (schedLower && schedLower !== 'automatic' && schedLower !== 'normal') {
+    if (schedLower.includes('karras')) scheduler = 'karras';
+    else if (schedLower.includes('exponential')) scheduler = 'exponential';
+    else if (schedLower.includes('sgm')) scheduler = 'sgm_uniform';
+    else if (schedLower.includes('simple')) scheduler = 'simple';
+    else if (schedLower.includes('beta')) scheduler = 'beta';
+    else if (schedLower.includes('ddim')) scheduler = 'ddim_uniform';
+  }
+
+  const suffixSchedulers: Array<[RegExp, string]> = [
+    [/\s+karras$/i, 'karras'],
+    [/\s+exponential$/i, 'exponential'],
+    [/\s+sgm\s+uniform$/i, 'sgm_uniform'],
+    [/\s+simple$/i, 'simple'],
+    [/\s+beta$/i, 'beta'],
+  ];
+  for (const [re, sched] of suffixSchedulers) {
+    if (re.test(lower)) {
+      if (scheduler === 'normal') scheduler = sched;
+      lower = lower.replace(re, '').trim();
+    }
+  }
+
+  const normalizedKey = lower.replace(/\s+/g, ' ');
+  const SAMPLER_MAP: Record<string, string> = {
+    'euler a': 'euler_ancestral',
+    'euler_a': 'euler_ancestral',
+    'euler ancestral': 'euler_ancestral',
+    'euler': 'euler',
+    'lms': 'lms',
+    'heun': 'heun',
+    'heunpp2': 'heunpp2',
+    'dpm2': 'dpm_2',
+    'dpm2 a': 'dpm_2_ancestral',
+    'dpm2_a': 'dpm_2_ancestral',
+    'dpm++ 2s a': 'dpmpp_2s_ancestral',
+    'dpm++ 2s_a': 'dpmpp_2s_ancestral',
+    'dpm++ 2m': 'dpmpp_2m',
+    'dpm++ sde': 'dpmpp_sde',
+    'dpm++ 2m sde': 'dpmpp_2m_sde',
+    'dpm++ 2m sde heun': 'dpmpp_2m_sde',
+    'dpm++ 3m sde': 'dpmpp_3m_sde',
+    'dpm fast': 'dpm_fast',
+    'dpm adaptive': 'dpm_adaptive',
+    'ddim': 'ddim',
+    'plms': 'plms',
+    'unipc': 'uni_pc',
+    'uni_pc': 'uni_pc',
+    'uni_pc_bh2': 'uni_pc_bh2',
+    'lcm': 'lcm',
+  };
+
+  const mapped =
+    SAMPLER_MAP[normalizedKey] ??
+    normalizedKey.replace(/\+\+/g, 'pp').replace(/\s+/g, '_');
+  return { samplerName: mapped || 'euler', scheduler };
+}
+
+/**
+ * Converts Automatic1111 `parameters` text into a ComfyUI LiteGraph `workflow` JSON
+ * and API `prompt` JSON so ComfyUI's AVIF/EXIF importer (which only reads `Workflow:`
+ * and `Prompt:` tags and ignores A1111 `parameters`) restores the full node graph.
+ */
+export function buildComfyGraphFromA1111(
+  parameters: string
+): { workflowJson: string; promptJson: string } | null {
+  const normalized = parameters.replace(/\r\n/g, '\n').replace(/\0+$/, '').trim();
+  if (!normalized || normalized.startsWith('{')) return null;
+
+  let stepsIdx = normalized.lastIndexOf('\nSteps:');
+  if (stepsIdx === -1 && /^steps:/i.test(normalized)) {
+    stepsIdx = 0;
+  }
+
+  let positiveRaw = '';
+  let negativeRaw = '';
+  let opts: Record<string, string> = {};
+
+  if (stepsIdx !== -1) {
+    const headerPart = normalized.slice(0, stepsIdx);
+    const trailerStart = stepsIdx === 0 && /^steps:/i.test(normalized) ? 0 : stepsIdx + 1;
+    const trailerPart = normalized.slice(trailerStart);
+    opts = parseA1111KeyValues(trailerPart);
+
+    const negPrefix = '\nNegative prompt:';
+    const negIdx = headerPart.lastIndexOf(negPrefix);
+    if (negIdx !== -1) {
+      positiveRaw = headerPart.slice(0, negIdx).trim();
+      negativeRaw = headerPart.slice(negIdx + negPrefix.length).trim();
+    } else if (/^negative prompt:/i.test(headerPart)) {
+      negativeRaw = headerPart.replace(/^negative prompt:\s*/i, '').trim();
+    } else {
+      positiveRaw = headerPart.trim();
+    }
+  } else {
+    const negPrefix = '\nNegative prompt:';
+    const negIdx = normalized.lastIndexOf(negPrefix);
+    if (negIdx !== -1) {
+      positiveRaw = normalized.slice(0, negIdx).trim();
+      negativeRaw = normalized.slice(negIdx + negPrefix.length).trim();
+    } else {
+      positiveRaw = normalized;
+    }
+  }
+
+  const posExtracted = extractA1111Loras(positiveRaw);
+  const negExtracted = extractA1111Loras(negativeRaw);
+  const loras = [...posExtracted.loras, ...negExtracted.loras];
+
+  const ckptName = opts['model'] || opts['model hash'] || 'model.safetensors';
+  const parsedClipSkip = parseInt(opts['clip skip'] || '1', 10);
+  const stopAtClipLayer =
+    Number.isFinite(parsedClipSkip) && parsedClipSkip > 0 ? -parsedClipSkip : -1;
+
+  const parsedSteps = parseInt(opts['steps'] || '20', 10);
+  const steps = Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : 20;
+
+  const parsedCfg = parseFloat(opts['cfg scale'] || '7');
+  const cfg = Number.isFinite(parsedCfg) && parsedCfg > 0 ? parsedCfg : 7;
+
+  const parsedSeed = parseInt(opts['seed'] || '0', 10);
+  const seed = Number.isFinite(parsedSeed) && parsedSeed >= 0 ? parsedSeed : 0;
+
+  const { samplerName, scheduler } = mapA1111SamplerToComfy(
+    opts['sampler'],
+    opts['schedule type']
+  );
+
+  let width = 512;
+  let height = 512;
+  if (opts['size']) {
+    const m = /^(\d+)\s*x\s*(\d+)$/i.exec(opts['size'].trim());
+    if (m) {
+      const rw = parseInt(m[1], 10);
+      const rh = parseInt(m[2], 10);
+      if (rw > 0 && rh > 0) {
+        width = Math.max(64, Math.round(rw / 8) * 8);
+        height = Math.max(64, Math.round(rh / 8) * 8);
+      }
+    }
+  }
+
+  interface WorkflowNode {
+    id: number;
+    type: string;
+    pos: [number, number];
+    size: [number, number];
+    flags: Record<string, unknown>;
+    order: number;
+    mode: number;
+    inputs: Array<{ name: string; type: string; link: number | null; slot_index?: number }>;
+    outputs: Array<{ name: string; type: string; links: number[]; slot_index?: number }>;
+    properties: Record<string, unknown>;
+    widgets_values: Array<string | number | boolean>;
+  }
+
+  type WorkflowLink = [number, number, number, number, number, string];
+
+  const nodes: WorkflowNode[] = [];
+  const links: WorkflowLink[] = [];
+  const apiPrompt: Record<
+    string,
+    { class_type: string; inputs: Record<string, unknown>; _meta?: { title: string } }
+  > = {};
+
+  let nextNodeId = 1;
+  let nextLinkId = 1;
+  let orderCounter = 0;
+
+  const addNode = (
+    type: string,
+    pos: [number, number],
+    size: [number, number],
+    inputDefs: Array<{ name: string; type: string }>,
+    outputDefs: Array<{ name: string; type: string }>,
+    widgets_values: Array<string | number | boolean>,
+    apiInputs: Record<string, unknown>,
+    title?: string
+  ): WorkflowNode => {
+    const id = nextNodeId++;
+    const node: WorkflowNode = {
+      id,
+      type,
+      pos,
+      size,
+      flags: {},
+      order: orderCounter++,
+      mode: 0,
+      inputs: inputDefs.map((d) => ({ name: d.name, type: d.type, link: null })),
+      outputs: outputDefs.map((d, idx) => ({
+        name: d.name,
+        type: d.type,
+        links: [],
+        slot_index: idx,
+      })),
+      properties: { 'Node name for S&R': type },
+      widgets_values,
+    };
+    nodes.push(node);
+    apiPrompt[String(id)] = {
+      class_type: type,
+      inputs: { ...apiInputs },
+      ...(title ? { _meta: { title } } : {}),
+    };
+    return node;
+  };
+
+  const connect = (
+    srcNode: WorkflowNode,
+    srcSlot: number,
+    dstNode: WorkflowNode,
+    dstSlot: number,
+    type: string,
+    apiInputKey: string
+  ) => {
+    const linkId = nextLinkId++;
+    links.push([linkId, srcNode.id, srcSlot, dstNode.id, dstSlot, type]);
+    srcNode.outputs[srcSlot].links.push(linkId);
+    dstNode.inputs[dstSlot].link = linkId;
+    apiPrompt[String(dstNode.id)].inputs[apiInputKey] = [String(srcNode.id), srcSlot];
+  };
+
+  const ckptNode = addNode(
+    'CheckpointLoaderSimple',
+    [20, 260],
+    [320, 98],
+    [],
+    [
+      { name: 'MODEL', type: 'MODEL' },
+      { name: 'CLIP', type: 'CLIP' },
+      { name: 'VAE', type: 'VAE' },
+    ],
+    [ckptName],
+    { ckpt_name: ckptName },
+    'Load Checkpoint'
+  );
+
+  const clipSkipNode = addNode(
+    'CLIPSetLastLayer',
+    [380, 120],
+    [260, 62],
+    [{ name: 'clip', type: 'CLIP' }],
+    [{ name: 'CLIP', type: 'CLIP' }],
+    [stopAtClipLayer],
+    { stop_at_clip_layer: stopAtClipLayer },
+    'CLIP Set Last Layer'
+  );
+  connect(ckptNode, 1, clipSkipNode, 0, 'CLIP', 'clip');
+
+  let modelSource: { node: WorkflowNode; slot: number } = { node: ckptNode, slot: 0 };
+  let clipSource: { node: WorkflowNode; slot: number } = { node: clipSkipNode, slot: 0 };
+
+  loras.forEach((lora, idx) => {
+    const loraNode = addNode(
+      'LoraLoader',
+      [380 + idx * 40, 240 + idx * 140],
+      [300, 126],
+      [
+        { name: 'model', type: 'MODEL' },
+        { name: 'clip', type: 'CLIP' },
+      ],
+      [
+        { name: 'MODEL', type: 'MODEL' },
+        { name: 'CLIP', type: 'CLIP' },
+      ],
+      [lora.name, lora.modelWeight, lora.clipWeight],
+      {
+        lora_name: lora.name,
+        strength_model: lora.modelWeight,
+        strength_clip: lora.clipWeight,
+      },
+      `Load LoRA (${lora.name})`
+    );
+    connect(modelSource.node, modelSource.slot, loraNode, 0, 'MODEL', 'model');
+    connect(clipSource.node, clipSource.slot, loraNode, 1, 'CLIP', 'clip');
+    modelSource = { node: loraNode, slot: 0 };
+    clipSource = { node: loraNode, slot: 1 };
+  });
+
+  const posText = posExtracted.cleanText.trim();
+  const negText = negExtracted.cleanText.trim();
+
+  const positiveNode = addNode(
+    'CLIPTextEncode',
+    [700, 120],
+    [420, 180],
+    [{ name: 'clip', type: 'CLIP' }],
+    [{ name: 'CONDITIONING', type: 'CONDITIONING' }],
+    [posText],
+    { text: posText },
+    'CLIP Text Encode (Positive)'
+  );
+  connect(clipSource.node, clipSource.slot, positiveNode, 0, 'CLIP', 'clip');
+
+  const negativeNode = addNode(
+    'CLIPTextEncode',
+    [700, 340],
+    [420, 180],
+    [{ name: 'clip', type: 'CLIP' }],
+    [{ name: 'CONDITIONING', type: 'CONDITIONING' }],
+    [negText],
+    { text: negText },
+    'CLIP Text Encode (Negative)'
+  );
+  connect(clipSource.node, clipSource.slot, negativeNode, 0, 'CLIP', 'clip');
+
+  const latentNode = addNode(
+    'EmptyLatentImage',
+    [740, 560],
+    [320, 106],
+    [],
+    [{ name: 'LATENT', type: 'LATENT' }],
+    [width, height, 1],
+    { width, height, batch_size: 1 }
+  );
+
+  const samplerNode = addNode(
+    'KSampler',
+    [1180, 180],
+    [320, 262],
+    [
+      { name: 'model', type: 'MODEL' },
+      { name: 'positive', type: 'CONDITIONING' },
+      { name: 'negative', type: 'CONDITIONING' },
+      { name: 'latent_image', type: 'LATENT' },
+    ],
+    [{ name: 'LATENT', type: 'LATENT' }],
+    [seed, 'fixed', steps, cfg, samplerName, scheduler, 1],
+    {
+      seed,
+      steps,
+      cfg,
+      sampler_name: samplerName,
+      scheduler,
+      denoise: 1,
+    }
+  );
+  connect(modelSource.node, modelSource.slot, samplerNode, 0, 'MODEL', 'model');
+  connect(positiveNode, 0, samplerNode, 1, 'CONDITIONING', 'positive');
+  connect(negativeNode, 0, samplerNode, 2, 'CONDITIONING', 'negative');
+  connect(latentNode, 0, samplerNode, 3, 'LATENT', 'latent_image');
+
+  let finalLatent: { node: WorkflowNode; slot: number } = { node: samplerNode, slot: 0 };
+
+  const hrUpscale = opts['hires upscale'];
+  const hrResize = opts['hires resize'];
+  if (hrUpscale || hrResize) {
+    let targetW = width;
+    let targetH = height;
+    if (hrUpscale && Number.isFinite(parseFloat(hrUpscale))) {
+      const factor = parseFloat(hrUpscale);
+      targetW = Math.max(64, Math.round((width * factor) / 8) * 8);
+      targetH = Math.max(64, Math.round((height * factor) / 8) * 8);
+    } else if (hrResize) {
+      const m = /^(\d+)\s*x\s*(\d+)$/i.exec(hrResize.trim());
+      if (m) {
+        targetW = Math.max(64, Math.round(parseInt(m[1], 10) / 8) * 8);
+        targetH = Math.max(64, Math.round(parseInt(m[2], 10) / 8) * 8);
+      }
+    }
+
+    const hrStepsRaw = parseInt(opts['hires steps'] || '', 10);
+    const hrSteps = Number.isFinite(hrStepsRaw) && hrStepsRaw > 0 ? hrStepsRaw : steps;
+    const hrDenoiseRaw = parseFloat(opts['denoising strength'] || '0.5');
+    const hrDenoise = Number.isFinite(hrDenoiseRaw) ? hrDenoiseRaw : 0.5;
+    const hrUpscaler = (opts['hires upscaler'] || '').trim();
+
+    let upscaledLatentNode: WorkflowNode;
+    if (!hrUpscaler || hrUpscaler.toLowerCase().startsWith('latent')) {
+      let method = 'nearest-exact';
+      if (hrUpscaler.toLowerCase().includes('bicubic')) method = 'bicubic';
+      else if (hrUpscaler.toLowerCase().includes('bilinear')) method = 'bilinear';
+      else if (hrUpscaler.toLowerCase().includes('bislerp')) method = 'bislerp';
+
+      upscaledLatentNode = addNode(
+        'LatentUpscale',
+        [1540, 180],
+        [315, 130],
+        [{ name: 'samples', type: 'LATENT' }],
+        [{ name: 'LATENT', type: 'LATENT' }],
+        [method, targetW, targetH, 'disabled'],
+        { upscale_method: method, width: targetW, height: targetH, crop: 'disabled' }
+      );
+      connect(samplerNode, 0, upscaledLatentNode, 0, 'LATENT', 'samples');
+    } else {
+      const decodeTiled = addNode(
+        'VAEDecodeTiled',
+        [1540, 180],
+        [240, 62],
+        [
+          { name: 'samples', type: 'LATENT' },
+          { name: 'vae', type: 'VAE' },
+        ],
+        [{ name: 'IMAGE', type: 'IMAGE' }],
+        [512, 64, 64, 8],
+        { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 8 }
+      );
+      connect(samplerNode, 0, decodeTiled, 0, 'LATENT', 'samples');
+      connect(ckptNode, 2, decodeTiled, 1, 'VAE', 'vae');
+
+      const upscaleLoader = addNode(
+        'UpscaleModelLoader',
+        [1540, 300],
+        [315, 58],
+        [],
+        [{ name: 'UPSCALE_MODEL', type: 'UPSCALE_MODEL' }],
+        [hrUpscaler],
+        { model_name: hrUpscaler }
+      );
+
+      const upscaleWithModel = addNode(
+        'ImageUpscaleWithModel',
+        [1820, 180],
+        [240, 46],
+        [
+          { name: 'upscale_model', type: 'UPSCALE_MODEL' },
+          { name: 'image', type: 'IMAGE' },
+        ],
+        [{ name: 'IMAGE', type: 'IMAGE' }],
+        [],
+        {}
+      );
+      connect(upscaleLoader, 0, upscaleWithModel, 0, 'UPSCALE_MODEL', 'upscale_model');
+      connect(decodeTiled, 0, upscaleWithModel, 1, 'IMAGE', 'image');
+
+      const imgScale = addNode(
+        'ImageScale',
+        [2100, 180],
+        [315, 130],
+        [{ name: 'image', type: 'IMAGE' }],
+        [{ name: 'IMAGE', type: 'IMAGE' }],
+        ['lanczos', targetW, targetH, 'disabled'],
+        { upscale_method: 'lanczos', width: targetW, height: targetH, crop: 'disabled' }
+      );
+      connect(upscaleWithModel, 0, imgScale, 0, 'IMAGE', 'image');
+
+      upscaledLatentNode = addNode(
+        'VAEEncodeTiled',
+        [2460, 180],
+        [240, 62],
+        [
+          { name: 'pixels', type: 'IMAGE' },
+          { name: 'vae', type: 'VAE' },
+        ],
+        [{ name: 'LATENT', type: 'LATENT' }],
+        [512, 64, 64, 8],
+        { tile_size: 512, overlap: 64, temporal_size: 64, temporal_overlap: 8 }
+      );
+      connect(imgScale, 0, upscaledLatentNode, 0, 'IMAGE', 'pixels');
+      connect(ckptNode, 2, upscaledLatentNode, 1, 'VAE', 'vae');
+    }
+
+    const hrSamplerNode = addNode(
+      'KSampler',
+      [2740, 180],
+      [320, 262],
+      [
+        { name: 'model', type: 'MODEL' },
+        { name: 'positive', type: 'CONDITIONING' },
+        { name: 'negative', type: 'CONDITIONING' },
+        { name: 'latent_image', type: 'LATENT' },
+      ],
+      [{ name: 'LATENT', type: 'LATENT' }],
+      [seed, 'fixed', hrSteps, cfg, samplerName, scheduler, hrDenoise],
+      {
+        seed,
+        steps: hrSteps,
+        cfg,
+        sampler_name: samplerName,
+        scheduler,
+        denoise: hrDenoise,
+      },
+      'KSampler (Hires Fix)'
+    );
+    connect(modelSource.node, modelSource.slot, hrSamplerNode, 0, 'MODEL', 'model');
+    connect(positiveNode, 0, hrSamplerNode, 1, 'CONDITIONING', 'positive');
+    connect(negativeNode, 0, hrSamplerNode, 2, 'CONDITIONING', 'negative');
+    connect(upscaledLatentNode, 0, hrSamplerNode, 3, 'LATENT', 'latent_image');
+    finalLatent = { node: hrSamplerNode, slot: 0 };
+  }
+
+  const baseOutputX = hrUpscale || hrResize ? 3100 : 1540;
+  const vaeDecode = addNode(
+    'VAEDecode',
+    [baseOutputX, 180],
+    [210, 46],
+    [
+      { name: 'samples', type: 'LATENT' },
+      { name: 'vae', type: 'VAE' },
+    ],
+    [{ name: 'IMAGE', type: 'IMAGE' }],
+    [],
+    {}
+  );
+  connect(finalLatent.node, finalLatent.slot, vaeDecode, 0, 'LATENT', 'samples');
+  connect(ckptNode, 2, vaeDecode, 1, 'VAE', 'vae');
+
+  const saveNode = addNode(
+    'SaveImage',
+    [baseOutputX + 250, 180],
+    [315, 270],
+    [{ name: 'images', type: 'IMAGE' }],
+    [],
+    ['ComfyUI'],
+    { filename_prefix: 'ComfyUI' }
+  );
+  connect(vaeDecode, 0, saveNode, 0, 'IMAGE', 'images');
+
+  const workflowObj = {
+    last_node_id: nextNodeId - 1,
+    last_link_id: nextLinkId - 1,
+    nodes,
+    links,
+    groups: [],
+    config: {},
+    extra: {
+      ds: { scale: 1, offset: [0, 0] },
+      a1111_parameters: parameters,
+    },
+    version: 0.4,
+  };
+
+  return {
+    workflowJson: JSON.stringify(workflowObj),
+    promptJson: JSON.stringify(apiPrompt),
+  };
 }
 
 // Build Big-Endian ("MM") TIFF block encoding ComfyUI + A1111 metadata + EXIF dates + extra chunks
@@ -946,6 +1552,7 @@ export function buildComfyTiffBytes(
   const includeExtraChunks = opts.includeExtraChunks ?? true;
   const includeImageDescription = opts.includeImageDescription ?? true;
   const userCommentEncoding = opts.userCommentEncoding ?? 'unicode';
+  const includeA1111WorkflowBridge = opts.includeA1111WorkflowBridge ?? true;
 
   const ifd0: TiffEntry[] = [];
   const exif: TiffEntry[] = [];
@@ -973,18 +1580,34 @@ export function buildComfyTiffBytes(
       });
     }
   }
-  if (metadata.promptJson) {
+
+  let effectivePromptJson = metadata.promptJson;
+  let effectiveWorkflowJson = metadata.workflowJson;
+  if (
+    includeA1111WorkflowBridge &&
+    !effectivePromptJson &&
+    !effectiveWorkflowJson &&
+    metadata.parameters
+  ) {
+    const bridged = buildComfyGraphFromA1111(metadata.parameters);
+    if (bridged) {
+      effectivePromptJson = bridged.promptJson;
+      effectiveWorkflowJson = bridged.workflowJson;
+    }
+  }
+
+  if (effectivePromptJson) {
     ifd0.push({
       tag: 0x010f,
       type: 2,
-      payload: textEncoderUtf8.encode(`Prompt: ${metadata.promptJson}\0`),
+      payload: textEncoderUtf8.encode(`Prompt: ${effectivePromptJson}\0`),
     });
   }
-  if (metadata.workflowJson) {
+  if (effectiveWorkflowJson) {
     ifd0.push({
       tag: 0x0110,
       type: 2,
-      payload: textEncoderUtf8.encode(`Workflow: ${metadata.workflowJson}\0`),
+      payload: textEncoderUtf8.encode(`Workflow: ${effectiveWorkflowJson}\0`),
     });
   }
 
@@ -1366,11 +1989,49 @@ export function injectJpegMetadata(
             userCommentEncoding: 'ascii',
           })
         : null;
+    // 1b. If source was A1111-only (no native workflow/prompt) and synthesized ComfyUI bridge pushed over 64KB,
+    // fall back to native A1111 EXIF without the synthesized bridge before reporting any 64KB truncation warning.
+    const isSynthesizedBridgeOnly =
+      Boolean(metadata.parameters) && !metadata.workflowJson && !metadata.promptJson;
+    let nativeOnlyTiff: Uint8Array | null = null;
+    if (isSynthesizedBridgeOnly && compactFullTiff.length > maxPayload) {
+      const nativeFull = buildComfyTiffBytes(metadata, {
+        includeExtraChunks: true,
+        includeImageDescription: true,
+        userCommentEncoding: 'unicode',
+        includeA1111WorkflowBridge: false,
+      });
+      if (nativeFull.length <= maxPayload) {
+        nativeOnlyTiff = nativeFull;
+      } else {
+        const nativeCompact = buildComfyTiffBytes(metadata, {
+          includeExtraChunks: true,
+          includeImageDescription: false,
+          userCommentEncoding: 'unicode',
+          includeA1111WorkflowBridge: false,
+        });
+        if (nativeCompact.length <= maxPayload) {
+          nativeOnlyTiff = nativeCompact;
+        } else if (metadata.parameters && isPureAscii(metadata.parameters)) {
+          const nativeAscii = buildComfyTiffBytes(metadata, {
+            includeExtraChunks: true,
+            includeImageDescription: false,
+            userCommentEncoding: 'ascii',
+            includeA1111WorkflowBridge: false,
+          });
+          if (nativeAscii.length <= maxPayload) {
+            nativeOnlyTiff = nativeAscii;
+          }
+        }
+      }
+    }
 
     if (compactFullTiff.length <= maxPayload) {
       tiffBytes = compactFullTiff;
     } else if (compactFullAsciiTiff && compactFullAsciiTiff.length <= maxPayload) {
       tiffBytes = compactFullAsciiTiff;
+    } else if (nativeOnlyTiff && nativeOnlyTiff.length <= maxPayload) {
+      tiffBytes = nativeOnlyTiff;
     } else {
       exifLimitExceeded = true;
       // 2. Try fitting Prompt + Parameters + Timestamps without Workflow / Extra if pushed over 64KB
@@ -1820,16 +2481,29 @@ export function injectAvifMetadata(
   iinfCursor += iinfVer === 0 ? 2 : 4;
 
   const existingInfeSlices: Uint8Array[] = [];
+  const oldExifItemIds = new Set<number>();
   let maxItemId = primaryItemId;
   const infeBoxes = parseIsoBoxes(avifBytes, iinfCursor, iinfBox.end);
   for (let i = 0; i < Math.min(existingEntryCount, infeBoxes.length); i++) {
     const infe = infeBoxes[i];
-    existingInfeSlices.push(avifBytes.subarray(infe.start, infe.end));
     const p = infe.start + infe.headerSize;
     const ver = avifBytes[p];
+    let itemId = -1;
+    let itemType = '';
     if (ver >= 2) {
-      const id = ver === 2 ? readUint16BE(avifBytes, p + 4) : readUint32BE(avifBytes, p + 4);
-      if (id > maxItemId) maxItemId = id;
+      itemId = ver === 2 ? readUint16BE(avifBytes, p + 4) : readUint32BE(avifBytes, p + 4);
+      if (itemId > maxItemId) maxItemId = itemId;
+      const typeOffset = ver === 2 ? p + 8 : p + 10;
+      if (typeOffset + 4 <= infe.end) {
+        itemType = readAscii(avifBytes, typeOffset, 4);
+      }
+    }
+    if (itemType === 'Exif' && itemId >= 0) {
+      // Strip pre-existing Exif item so ComfyUI's first-match `find(item_type === 'Exif')`
+      // always reads our newly injected metadata item.
+      oldExifItemIds.add(itemId);
+    } else {
+      existingInfeSlices.push(avifBytes.subarray(infe.start, infe.end));
     }
   }
 
@@ -1921,7 +2595,9 @@ export function injectAvifMetadata(
       lp += lenSize;
       extents.push({ idx, offset, length });
     }
-    parsedIlocItems.push({ itemId, constructionMethod, dataRefIndex, baseOffset, extents });
+    if (!oldExifItemIds.has(itemId)) {
+      parsedIlocItems.push({ itemId, constructionMethod, dataRefIndex, baseOffset, extents });
+    }
   }
 
   // Build or update `iref` with `cdsc` (Exif -> primaryItemId)
@@ -1936,27 +2612,52 @@ export function injectAvifMetadata(
 
   let newIrefBox: Uint8Array;
   if (existingIrefBox) {
-    const existingIrefBody = avifBytes.subarray(
+    const irefVer = avifBytes[existingIrefBox.start + existingIrefBox.headerSize];
+    const refIdBytes = irefVer === 0 ? 2 : 4;
+    const existingRefSubBoxes = parseIsoBoxes(
+      avifBytes,
       existingIrefBox.start + existingIrefBox.headerSize + 4,
       existingIrefBox.end
     );
-    const ver = avifBytes[existingIrefBox.start + existingIrefBox.headerSize];
+    const keptRefSlices: Uint8Array[] = [];
+    for (const refBox of existingRefSubBoxes) {
+      const fromIdPos = refBox.start + refBox.headerSize;
+      const fromId =
+        refBox.type === 'cdsc' && fromIdPos + refIdBytes <= refBox.end
+          ? readUintBE(avifBytes, fromIdPos, refIdBytes)
+          : -1;
+      if (!oldExifItemIds.has(fromId)) {
+        keptRefSlices.push(avifBytes.subarray(refBox.start, refBox.end));
+      }
+    }
     newIrefBox = buildIsoFullBox(
       'iref',
-      ver,
+      irefVer,
       0,
-      concatBytes([existingIrefBody, cdscBox])
+      concatBytes([...keptRefSlices, cdscBox])
     );
   } else {
     newIrefBox = buildIsoFullBox('iref', irefUseLarge ? 1 : 0, 0, cdscBox);
   }
 
+  // Fold baseOffset into extent.offset for file-offset items (constructionMethod === 0)
+  // and enforce 4-byte offset/length + 0-byte baseOffset so ComfyUI's simplified parseIlocBox
+  // (which reads extent_offset/extent_length via getUint32) always parses exact offsets.
+  for (const item of parsedIlocItems) {
+    if (item.constructionMethod === 0 && item.baseOffset > 0) {
+      for (const ext of item.extents) {
+        ext.offset += item.baseOffset;
+      }
+      item.baseOffset = 0;
+    }
+  }
+
   // Compute new `iloc` box size before calculating exact byte shift
   const outIlocVer = useV3 ? 2 : ilocVer;
   const outItemIdSize = outIlocVer < 2 ? 2 : 4;
-  const outOffSize = Math.max(offSize, 4);
-  const outLenSize = Math.max(lenSize, 4);
-  const outBaseOffSize = baseOffSize; // keep existing baseOffset size (typically 0 or 4)
+  const outOffSize = 4;
+  const outLenSize = 4;
+  const outBaseOffSize = parsedIlocItems.some((it) => it.baseOffset > 0) ? 4 : 0;
   const outIdxSize = outIlocVer === 1 || outIlocVer === 2 ? idxSize : 0;
 
   const newIlocItems: IlocItem[] = [
@@ -2102,9 +2803,23 @@ export function injectAvifMetadata(
 
   const outBoxes: Uint8Array[] = [];
   for (const tb of topBoxes) {
-    if (tb.type === 'meta') outBoxes.push(finalMetaBox);
-    else if (tb.type === 'mdat') outBoxes.push(finalMdatBox);
-    else outBoxes.push(avifBytes.subarray(tb.start, tb.end));
+    if (tb.type === 'ftyp') {
+      const ftypSlice = avifBytes.slice(tb.start, tb.end);
+      // ComfyUI's AVIF metadata parser strictly requires major brand 'avif' (bytes 8..12)
+      if (ftypSlice.length >= 12) {
+        const major = readAscii(ftypSlice, 8, 4);
+        if (major === 'mif1' || major === 'avis') {
+          writeAscii(ftypSlice, 8, 'avif');
+        }
+      }
+      outBoxes.push(ftypSlice);
+    } else if (tb.type === 'meta') {
+      outBoxes.push(finalMetaBox);
+    } else if (tb.type === 'mdat') {
+      outBoxes.push(finalMdatBox);
+    } else {
+      outBoxes.push(avifBytes.subarray(tb.start, tb.end));
+    }
   }
 
   return concatBytes(outBoxes);

@@ -708,7 +708,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
           <p className="text-[11px] text-[#8E97A4] leading-relaxed">
             {settings.format === 'avif' &&
-              'Embeds full workflow and prompt JSON inside an ISOBMFF Exif box (no 64 KB limit). Dragging output onto ComfyUI restores the node graph.'}
+              'Embeds workflow and prompt JSON inside an ISOBMFF Exif box (converting A1111 tags into a ComfyUI graph + UserComment EXIF). Dragging output onto ComfyUI restores the node graph.'}
             {settings.format === 'png' &&
               'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI exports.'}
             {settings.format === 'jpeg' &&

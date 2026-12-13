@@ -37,7 +37,9 @@ export function computeStorageSummary(
   const containerOverhead =
     settings.format === 'avif' ? 650 : settings.format === 'jpeg' ? 750 : 250;
 
-  for (const item of items) {
+  const imageItems = items.filter((it) => it.itemKind !== 'passthrough');
+
+  for (const item of imageItems) {
     estimatedTotalSourceBytes += item.sourceSize;
 
     if (
@@ -64,7 +66,7 @@ export function computeStorageSummary(
     estimatedTotalOutputBytes += predictedBytes;
   }
 
-  if (items.length === 0) {
+  if (imageItems.length === 0) {
     const genericSourceBytes = 1_850_000;
     const genericMetaBytes = 18_000;
     const scaledPixels =

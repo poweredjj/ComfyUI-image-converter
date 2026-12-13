@@ -4,6 +4,7 @@ import {
   Archive,
   Check,
   Download,
+  File as FileIcon,
   FolderOpen,
   Image as ImageIcon,
   Loader2,
@@ -29,11 +30,13 @@ interface QueuePanelProps {
   isConvertingBatch: boolean;
   isConvertAndDownloadBusy?: boolean;
   thumbnailSize: ThumbnailSize;
+  copyUnsupportedFiles: boolean;
   storageSummary: StorageSummary;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
   onSelect: (id: string) => void;
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
+  onCopyUnsupportedFilesChange: (enabled: boolean) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
@@ -93,11 +96,13 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isConvertingBatch,
   isConvertAndDownloadBusy,
   thumbnailSize,
+  copyUnsupportedFiles,
   storageSummary,
   isCollapsed,
   onToggleCollapse,
   onSelect,
   onThumbnailSizeChange,
+  onCopyUnsupportedFilesChange,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
@@ -209,7 +214,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
         </div>
       </div>
 
-      {/* Top List Toolbar: Thumbnail Size S / M / L */}
+      {/* Top List Toolbar: Thumbnail Size S / M / L & Copy Unsupported Toggle */}
       <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#11151B] flex items-center justify-between gap-2 shrink-0">
         <span className="text-[11px] font-medium text-[#8E97A4] font-mono">
           {items.length} {items.length === 1 ? 'item' : 'items'}
@@ -236,6 +241,26 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
         </div>
       </div>
 
+      <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#0F1319] shrink-0">
+        <label
+          className={`flex items-center justify-between gap-2 w-full select-none ${
+            isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+          }`}
+          title="Copy non-image files (excluding .txt files used for metadata enrichment) unchanged into the output, preserving folder structure"
+        >
+          <span className="text-[11px] font-medium text-[#C8D0DC]">
+            Copy unsupported files
+          </span>
+          <input
+            type="checkbox"
+            checked={copyUnsupportedFiles}
+            disabled={isBusy}
+            onChange={(e) => onCopyUnsupportedFilesChange(e.target.checked)}
+            className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
+          />
+        </label>
+      </div>
+
       {/* Table Header */}
       <div className="grid grid-cols-[minmax(0,1fr)_64px_64px] items-center px-3.5 py-2 border-b border-[#262C36] bg-[#101318] text-[11px] font-medium text-[#8E97A4] shrink-0">
         <span>Name</span>
@@ -259,6 +284,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
           <div className={sizeCfg.listWrapClass}>
             {items.map((item) => {
               const isSelected = item.id === selectedId;
+              const isPassthrough = item.itemKind === 'passthrough';
               const isDone =
                 item.status === 'converted' || item.status === 'warning';
               const hasFolder = item.relativePath.includes('/');
@@ -267,10 +293,13 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 : '';
 
               let deltaText = '';
-              if (item.convertedSize !== undefined) {
-                const diffPct = Math.round(
-                  ((item.convertedSize - item.sourceSize) / item.sourceSize) * 100
-                );
+              if (!isPassthrough && item.convertedSize !== undefined) {
+                const diffPct =
+                  item.sourceSize > 0
+                    ? Math.round(
+                        ((item.convertedSize - item.sourceSize) / item.sourceSize) * 100
+                      )
+                    : 0;
                 deltaText = `${formatBytes(item.convertedSize)} (${diffPct > 0 ? '+' : ''}${diffPct}%)`;
               }
 
@@ -293,7 +322,19 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                     <div
                       className={`${sizeCfg.thumbSizeClass} shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center`}
                     >
-                      {item.thumbnailUrl ? (
+                      {isPassthrough ? (
+                        <div className="flex flex-col items-center justify-center gap-0.5 text-[#8E97A4]">
+                          <FileIcon className={`${sizeCfg.iconSizeClass} text-[#60A5FA]`} />
+                          {thumbnailSize !== 's' && (
+                            <span className="text-[9px] font-mono uppercase text-[#6B7482] max-w-[48px] truncate">
+                              {(item.name.includes('.')
+                                ? item.name.slice(item.name.lastIndexOf('.') + 1)
+                                : 'FILE'
+                              ).slice(0, 5)}
+                            </span>
+                          )}
+                        </div>
+                      ) : item.thumbnailUrl ? (
                         <img
                           src={item.thumbnailUrl}
                           alt={item.name}
@@ -323,15 +364,19 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                         <span>{formatBytes(item.sourceSize)}</span>
                         <span aria-hidden="true">·</span>
                         <span>
-                          {item.metadata.hasWorkflow
-                            ? 'Workflow'
-                            : item.metadata.hasPrompt
-                              ? 'Prompt'
-                              : item.metadata.parameters
-                                ? 'A1111'
-                                : Object.keys(item.metadata.extraTextChunks).length > 0
-                                  ? 'Extra meta'
-                                  : 'No metadata'}
+                          {isPassthrough
+                            ? isDone
+                              ? 'Copied (unchanged)'
+                              : 'Copy unchanged'
+                            : item.metadata.hasWorkflow
+                              ? 'Workflow'
+                              : item.metadata.hasPrompt
+                                ? 'Prompt'
+                                : item.metadata.parameters
+                                  ? 'A1111'
+                                  : Object.keys(item.metadata.extraTextChunks).length > 0
+                                    ? 'Extra meta'
+                                    : 'No metadata'}
                         </span>
                         {deltaText ? (
                           <>
@@ -372,7 +417,11 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                     {item.status === 'converted' && (
                       <span
                         className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#22C55E]/15 text-[#22C55E]"
-                        title="Converted · Metadata & dates verified 1:1"
+                        title={
+                          isPassthrough
+                            ? 'Copied byte-for-byte unchanged'
+                            : 'Converted · Metadata & dates verified 1:1'
+                        }
                       >
                         <Check className="w-4 h-4 stroke-[2.5]" />
                       </span>
@@ -408,16 +457,18 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                         onDownloadOne(item);
                       }}
                       className={`p-1.5 rounded-md border transition-colors cursor-pointer disabled:cursor-wait ${
-                        isDone && item.convertedBlob
+                        isPassthrough || (isDone && item.convertedBlob)
                           ? 'text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#252B36] border-[#2A303C]'
                           : 'text-[#6B7482] bg-[#141820]/60 border-[#262C36]/70 opacity-45 hover:opacity-100 hover:text-[#E6EAF0] hover:bg-[#1E242E] hover:border-[#2A303C]'
                       }`}
                       title={
                         item.status === 'converting'
                           ? 'Converting...'
-                          : isDone && item.convertedBlob
-                            ? `Download converted ${item.convertedFormat?.toUpperCase()}`
-                            : 'Convert and download'
+                          : isPassthrough
+                            ? 'Download unchanged file'
+                            : isDone && item.convertedBlob
+                              ? `Download converted ${item.convertedFormat?.toUpperCase()}`
+                              : 'Convert and download'
                       }
                       aria-label={`Download ${item.name}`}
                     >

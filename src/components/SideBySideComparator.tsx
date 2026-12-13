@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import {
   CheckCircle2,
   Columns2,
+  Download,
+  File as FileIcon,
   FileCode2,
   Grid,
   Loader2,
@@ -23,6 +25,7 @@ interface SideBySideComparatorProps {
   splitDirection: SplitDirection;
   onSplitDirectionChange: (direction: SplitDirection) => void;
   onConvertSingle: (item: ImageQueueItem) => void;
+  onDownloadOne?: (item: ImageQueueItem) => void;
   onOpenMetadata: () => void;
 }
 
@@ -32,6 +35,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   splitDirection,
   onSplitDirectionChange,
   onConvertSingle,
+  onDownloadOne,
   onOpenMetadata,
 }) => {
   const containerRef = useRef<HTMLElement>(null);
@@ -341,6 +345,45 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             <span aria-hidden="true">·</span>
             <span>AVIF ISOBMFF Exif</span>
           </div>
+        </div>
+      </main>
+    );
+  }
+
+  if (item.itemKind === 'passthrough') {
+    return (
+      <main className="flex-1 min-w-0 bg-[#0C0E12] flex flex-col min-h-0">
+        <div className="shrink-0 bg-[#101318] border-b border-[#262C36] h-9 px-4 flex items-center justify-between gap-3">
+          <span className="text-xs font-medium text-[#E6EAF0] truncate">
+            {item.name}
+          </span>
+          <span className="text-xs font-mono text-[#60A5FA] shrink-0">
+            {formatBytes(item.sourceSize)} · Copy unchanged
+          </span>
+        </div>
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+          <div className="w-12 h-12 rounded-xl bg-[#1A2230] border border-[#2D394D] flex items-center justify-center mb-4">
+            <FileIcon className="w-6 h-6 text-[#60A5FA]" />
+          </div>
+          <h2 className="font-display text-base font-semibold text-[#E6EAF0] mb-1.5">
+            Passthrough File (Unchanged)
+          </h2>
+          <p className="text-xs font-mono text-[#93C5FD] break-all max-w-lg mb-2">
+            {item.relativePath}
+          </p>
+          <p className="text-xs text-[#8E97A4] max-w-md leading-relaxed mb-5">
+            This non-image file will be copied byte-for-byte unchanged into the exported archive at its original subfolder path and filename.
+          </p>
+          {onDownloadOne && (
+            <button
+              type="button"
+              onClick={() => onDownloadOne(item)}
+              className="px-3.5 py-1.5 rounded-md bg-[#1A1E26] hover:bg-[#242A35] border border-[#2F3746] text-xs font-medium text-[#E6EAF0] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#4A9EFF]" />
+              Download Unchanged File
+            </button>
+          )}
         </div>
       </main>
     );

@@ -5,11 +5,12 @@ import {
 } from './comfyMetadata';
 import {
   convertComfyImageCore,
+  type ConvertExpectedIdentity,
   detectComputeCapabilitiesCore,
   generateThumbnailCore,
   measureSampleBytesPerPixelCore,
 } from './encodeCore';
-import { readImageDimensions } from './fileScanner';
+import { normalizeRelativePath, readImageDimensions } from './fileScanner';
 import type {
   ComfyMetadata,
   CompressionSettings,
@@ -27,6 +28,7 @@ export interface BackgroundConvertResult {
   format: TargetFormat;
   metadataVerified: boolean;
   warningMessage?: string;
+  correlationId?: string;
 }
 
 export interface BackgroundInspectResult {
@@ -62,7 +64,9 @@ class ManagedWorker {
     number,
     PendingTask & { timer?: ReturnType<typeof setTimeout> }
   >();
+  private convertChain: Promise<void> = Promise.resolve();
   public activeCount = 0;
+  public activeConvertCount = 0;
   public dead = false;
 
   constructor() {
@@ -92,6 +96,7 @@ class ManagedWorker {
       }
       this.pending.clear();
       this.activeCount = 0;
+      this.activeConvertCount = 0;
     };
     this.worker.onerror = (err) => {
       failAll(err.message || 'Background worker error');
@@ -131,6 +136,7 @@ class ManagedWorker {
           }
           this.pending.clear();
           this.activeCount = 0;
+          this.activeConvertCount = 0;
           reject(new Error('Background worker timed out'));
         }, timeoutMs);
       }
@@ -144,6 +150,21 @@ class ManagedWorker {
         this.dead = true;
         reject(err instanceof Error ? err : new Error('Failed to post message to worker'));
       }
+    });
+  }
+
+  runConvertExclusive(
+    req: Extract<WorkerRequestPayload, { type: 'convert' }>,
+    getNextId: () => number
+  ): Promise<WorkerResponse> {
+    this.activeConvertCount++;
+    const task = this.convertChain.then(() => this.run(req, getNextId()));
+    this.convertChain = task.then(
+      () => undefined,
+      () => undefined
+    );
+    return task.finally(() => {
+      this.activeConvertCount = Math.max(0, this.activeConvertCount - 1);
     });
   }
 
@@ -161,13 +182,16 @@ class ManagedWorker {
     }
     this.pending.clear();
     this.activeCount = 0;
+    this.activeConvertCount = 0;
   }
 }
 
 let nextRequestId = 1;
 let previewWorker: ManagedWorker | null = null;
 const batchWorkers: ManagedWorker[] = [];
+const inspectWorkers: ManagedWorker[] = [];
 const MAX_BATCH_WORKERS = 64;
+const MAX_INSPECT_WORKERS = 6;
 
 // Priority gate: image conversions (preview & batch) and metadata reads take priority over thumbnails
 let activeHighPriorityTasks = 0;
@@ -206,8 +230,31 @@ function getLeastBusyBatchWorker(targetPoolSize: number): ManagedWorker {
   }
   let best = batchWorkers[0];
   for (let i = 1; i < limit; i++) {
-    if (batchWorkers[i].activeCount < best.activeCount) {
+    if (
+      batchWorkers[i].activeConvertCount < best.activeConvertCount ||
+      (batchWorkers[i].activeConvertCount === best.activeConvertCount &&
+        batchWorkers[i].activeCount < best.activeCount)
+    ) {
       best = batchWorkers[i];
+    }
+  }
+  return best;
+}
+
+function getLeastBusyInspectWorker(targetPoolSize: number): ManagedWorker {
+  const limit = Math.max(1, Math.min(MAX_INSPECT_WORKERS, targetPoolSize));
+  for (let i = 0; i < inspectWorkers.length; i++) {
+    if (inspectWorkers[i].dead) {
+      inspectWorkers[i] = new ManagedWorker();
+    }
+  }
+  while (inspectWorkers.length < limit) {
+    inspectWorkers.push(new ManagedWorker());
+  }
+  let best = inspectWorkers[0];
+  for (let i = 1; i < limit; i++) {
+    if (inspectWorkers[i].activeCount < best.activeCount) {
+      best = inspectWorkers[i];
     }
   }
   return best;
@@ -236,7 +283,7 @@ function pumpThumbnailQueue(): void {
           const payload = await generateThumbnailCore(job.file, 224);
           blob = new Blob([payload.buffer], { type: payload.mimeType });
         } else {
-          const worker = getLeastBusyBatchWorker(2);
+          const worker = getLeastBusyInspectWorker(2);
           const res = await worker.run(
             { type: 'thumbnail', file: job.file, maxDim: 224 },
             nextRequestId++
@@ -303,37 +350,73 @@ export async function convertImageInWorker(
   file: File,
   metadata: ComfyMetadata,
   settings: CompressionSettings,
-  channel: 'preview' | 'batch'
+  channel: 'preview' | 'batch',
+  expectedIdentity?: ConvertExpectedIdentity
 ): Promise<BackgroundConvertResult> {
   activeHighPriorityTasks++;
+  const correlationId =
+    expectedIdentity?.correlationId ||
+    `job-${nextRequestId}-${Math.random().toString(36).slice(2, 8)}`;
+  const expected: ConvertExpectedIdentity = {
+    correlationId,
+    expectedName: expectedIdentity?.expectedName ?? file.name,
+    expectedSize: expectedIdentity?.expectedSize ?? file.size,
+    expectedWidth: expectedIdentity?.expectedWidth,
+    expectedHeight: expectedIdentity?.expectedHeight,
+  };
+
   try {
+    let payload: {
+      buffer: ArrayBuffer;
+      mimeType: string;
+      width: number;
+      height: number;
+      format: TargetFormat;
+      metadataVerified: boolean;
+      warningMessage?: string;
+      correlationId?: string;
+    };
+
     if (!supportsWorkers()) {
-      const payload = await convertComfyImageCore(file, metadata, settings);
-      return {
-        blob: new Blob([payload.buffer], { type: payload.mimeType }),
-        width: payload.width,
-        height: payload.height,
-        format: payload.format,
-        metadataVerified: payload.metadataVerified,
-        warningMessage: payload.warningMessage,
-      };
+      payload = await convertComfyImageCore(file, metadata, settings, expected);
+    } else {
+      const worker =
+        channel === 'preview'
+          ? getPreviewWorker()
+          : getLeastBusyBatchWorker(settings.concurrency);
+
+      const res = await worker.runConvertExclusive(
+        { type: 'convert', file, metadata, settings, expected },
+        () => nextRequestId++
+      );
+
+      if (res.type !== 'convert' || !res.ok) {
+        throw new Error('Unexpected worker response');
+      }
+      payload = res.payload;
     }
 
-    const worker =
-      channel === 'preview'
-        ? getPreviewWorker()
-        : getLeastBusyBatchWorker(settings.concurrency);
-
-    const res = await worker.run(
-      { type: 'convert', file, metadata, settings },
-      nextRequestId++
-    );
-
-    if (res.type !== 'convert' || !res.ok) {
-      throw new Error('Unexpected worker response');
+    if (payload.correlationId !== correlationId) {
+      throw new Error(
+        `Worker correlation mismatch for ${file.name}: expected ${correlationId}, got ${payload.correlationId ?? 'none'}`
+      );
+    }
+    if (expected.expectedWidth && expected.expectedHeight) {
+      const expectedOutW = Math.max(
+        1,
+        Math.round(expected.expectedWidth * settings.resizeScale)
+      );
+      const expectedOutH = Math.max(
+        1,
+        Math.round(expected.expectedHeight * settings.resizeScale)
+      );
+      if (payload.width !== expectedOutW || payload.height !== expectedOutH) {
+        throw new Error(
+          `Output dimension mismatch for ${file.name}: expected ${expectedOutW}x${expectedOutH}, got ${payload.width}x${payload.height}`
+        );
+      }
     }
 
-    const { payload } = res;
     return {
       blob: new Blob([payload.buffer], { type: payload.mimeType }),
       width: payload.width,
@@ -341,6 +424,7 @@ export async function convertImageInWorker(
       format: payload.format,
       metadataVerified: payload.metadataVerified,
       warningMessage: payload.warningMessage,
+      correlationId: payload.correlationId,
     };
   } finally {
     activeHighPriorityTasks = Math.max(0, activeHighPriorityTasks - 1);
@@ -410,8 +494,8 @@ export async function inspectImageInWorker(
     return inspectImageMainThreadFallback(file);
   }
 
-  const cappedPool = Math.max(2, Math.min(6, poolSize));
-  const worker = getLeastBusyBatchWorker(cappedPool);
+  const cappedPool = Math.max(2, Math.min(MAX_INSPECT_WORKERS, poolSize));
+  const worker = getLeastBusyInspectWorker(cappedPool);
   try {
     const res = await worker.run({ type: 'inspect', file }, nextRequestId++, 8000);
     if (res.type !== 'inspect' || !res.ok) {
@@ -427,8 +511,8 @@ export async function inspectImageInWorker(
 }
 
 export interface ZipStreamSession {
-  addFile: (path: string, blob: Blob, lastModified: number) => Promise<void>;
-  finalize: () => Promise<{ blob: Blob; entriesCount: number }>;
+  addFile: (path: string, blob: Blob, lastModified: number) => Promise<string>;
+  finalize: () => Promise<{ blob: Blob; entriesCount: number; writtenPaths: string[] }>;
   abort: () => void;
 }
 
@@ -436,20 +520,24 @@ export async function createZipStreamSession(): Promise<ZipStreamSession> {
   if (typeof Worker === 'undefined') {
     const zip = new JSZip();
     const usedPaths = new Set<string>();
+    const writtenPaths: string[] = [];
     let count = 0;
 
     const dedup = (rawPath: string) => {
-      const clean = rawPath.replace(/^\/+/, '') || 'image.bin';
+      const clean = normalizeRelativePath(rawPath) || 'image.bin';
       if (!usedPaths.has(clean)) {
         usedPaths.add(clean);
         return clean;
       }
-      const dot = clean.lastIndexOf('.');
-      const stem = dot > 0 ? clean.slice(0, dot) : clean;
-      const ext = dot > 0 ? clean.slice(dot) : '';
+      const lastSlash = clean.lastIndexOf('/');
+      const dir = lastSlash >= 0 ? clean.slice(0, lastSlash + 1) : '';
+      const base = lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean;
+      const dot = base.lastIndexOf('.');
+      const stem = dot > 0 ? base.slice(0, dot) : base;
+      const ext = dot > 0 ? base.slice(dot) : '';
       let counter = 2;
-      while (usedPaths.has(`${stem} (${counter})${ext}`)) counter++;
-      const unique = `${stem} (${counter})${ext}`;
+      while (usedPaths.has(`${dir}${stem} (${counter})${ext}`)) counter++;
+      const unique = `${dir}${stem} (${counter})${ext}`;
       usedPaths.add(unique);
       return unique;
     };
@@ -461,17 +549,20 @@ export async function createZipStreamSession(): Promise<ZipStreamSession> {
           compression: 'STORE',
           date: new Date(lastModified || Date.now()),
         });
+        writtenPaths.push(uniquePath);
         count++;
+        return uniquePath;
       },
       finalize: async () => {
         const blob = await zip.generateAsync({
           type: 'blob',
           compression: 'STORE',
         });
-        return { blob, entriesCount: count };
+        return { blob, entriesCount: count, writtenPaths: [...writtenPaths] };
       },
       abort: () => {
         usedPaths.clear();
+        writtenPaths.length = 0;
       },
     };
   }
@@ -521,16 +612,20 @@ export async function createZipStreamSession(): Promise<ZipStreamSession> {
   await send({ type: 'init' });
 
   // Serialize blob arrayBuffer transfers in insertion order while encoding runs in parallel
-  let enqueueChain = Promise.resolve();
+  let enqueueChain: Promise<unknown> = Promise.resolve();
 
   return {
     addFile: (path, blob, lastModified) => {
       const task = enqueueChain.then(async () => {
         const buf = await blob.arrayBuffer();
-        await send(
+        const res = await send(
           { type: 'add', path, buffer: buf, lastModified },
           [buf]
         );
+        if (res.type !== 'add' || !res.ok) {
+          throw new Error('Unexpected ZIP add response');
+        }
+        return res.writtenPath;
       });
       enqueueChain = task.catch(() => {});
       return task;
@@ -542,7 +637,11 @@ export async function createZipStreamSession(): Promise<ZipStreamSession> {
       if (res.type !== 'finalize' || !res.ok) {
         throw new Error('Unexpected ZIP finalize response');
       }
-      return { blob: res.blob, entriesCount: res.entriesCount };
+      return {
+        blob: res.blob,
+        entriesCount: res.entriesCount,
+        writtenPaths: res.writtenPaths,
+      };
     },
     abort: () => {
       for (const task of pending.values()) {

@@ -3,6 +3,7 @@ import encodeJpeg from '@jsquash/jpeg/encode';
 import UPNG from 'upng-js';
 import {
   extractComfyMetadata,
+  extractImageDimensionsFromBytes,
   injectAvifMetadata,
   injectJpegMetadata,
   injectPngMetadata,
@@ -17,6 +18,14 @@ import type {
   TargetFormat,
 } from '../types/converter';
 
+export interface ConvertExpectedIdentity {
+  correlationId?: string;
+  expectedName?: string;
+  expectedSize?: number;
+  expectedWidth?: number;
+  expectedHeight?: number;
+}
+
 export interface WorkerEncodedPayload {
   buffer: ArrayBuffer;
   mimeType: string;
@@ -25,6 +34,7 @@ export interface WorkerEncodedPayload {
   format: TargetFormat;
   metadataVerified: boolean;
   warningMessage?: string;
+  correlationId?: string;
 }
 
 const SAMPLE_SIZE = 192;
@@ -44,6 +54,21 @@ interface WebGL2Pipeline {
 
 let glPipeline: WebGL2Pipeline | null = null;
 let glPipelineFailed = false;
+let gpuLockTail: Promise<void> = Promise.resolve();
+
+async function withGpuLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const prev = gpuLockTail;
+  let release!: () => void;
+  gpuLockTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
 
 export function avifCrfToQuality(crf: number): number {
   const clamped = Math.max(0, Math.min(63, crf));
@@ -181,10 +206,17 @@ function renderBitmapOnGpuCanvas(
   if (!pipe) return null;
 
   const { canvas, gl, program, texture, vao } = pipe;
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    throw new Error(
+      `GPU pipeline canvas dimension mismatch (${canvas.width}x${canvas.height} vs ${targetWidth}x${targetHeight})`
+    );
+  }
   const isDownscale = targetWidth < bitmap.width || targetHeight < bitmap.height;
 
   gl.viewport(0, 0, targetWidth, targetHeight);
   gl.disable(gl.BLEND);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -207,7 +239,16 @@ function renderBitmapOnGpuCanvas(
   gl.bindVertexArray(null);
   gl.finish();
 
-  return canvas;
+  // Copy immediately to a fresh task-owned OffscreenCanvas so the shared WebGL2 canvas
+  // is never exposed across async encoding boundaries.
+  const isolated = new OffscreenCanvas(targetWidth, targetHeight);
+  const isoCtx = isolated.getContext('2d');
+  if (!isoCtx) {
+    return null;
+  }
+  isoCtx.globalCompositeOperation = 'copy';
+  isoCtx.drawImage(canvas, 0, 0, targetWidth, targetHeight);
+  return isolated;
 }
 
 function renderBitmapOn2DOffscreenCanvas(
@@ -859,9 +900,21 @@ async function encodeCanvasWithWebCodecsAv1(
 
 export async function decodeFileToImageDataWorkerSafe(
   file: File,
-  resizeScale: number
+  resizeScale: number,
+  expected?: ConvertExpectedIdentity
 ): Promise<{ imageData: ImageData; width: number; height: number }> {
   const bitmap = await createImageBitmap(file);
+  if (
+    expected?.expectedWidth &&
+    expected?.expectedHeight &&
+    (bitmap.width !== expected.expectedWidth || bitmap.height !== expected.expectedHeight)
+  ) {
+    const actual = `${bitmap.width}x${bitmap.height}`;
+    bitmap.close();
+    throw new Error(
+      `Source dimension mismatch for ${file.name}: expected ${expected.expectedWidth}x${expected.expectedHeight}, got ${actual}`
+    );
+  }
   const targetWidth = Math.max(1, Math.round(bitmap.width * resizeScale));
   const targetHeight = Math.max(1, Math.round(bitmap.height * resizeScale));
 
@@ -1003,7 +1056,8 @@ export async function encodeRawImageDataCore(
 
 async function encodeFastGpuPath(
   sourceFile: File,
-  settings: CompressionSettings
+  settings: CompressionSettings,
+  expected?: ConvertExpectedIdentity
 ): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
   if (typeof OffscreenCanvas === 'undefined') {
     return null;
@@ -1018,26 +1072,45 @@ async function encodeFastGpuPath(
   }
 
   const bitmap = await createImageBitmap(sourceFile);
+  if (
+    expected?.expectedWidth &&
+    expected?.expectedHeight &&
+    (bitmap.width !== expected.expectedWidth || bitmap.height !== expected.expectedHeight)
+  ) {
+    const actual = `${bitmap.width}x${bitmap.height}`;
+    bitmap.close();
+    throw new Error(
+      `Source dimension mismatch for ${sourceFile.name}: expected ${expected.expectedWidth}x${expected.expectedHeight}, got ${actual}`
+    );
+  }
   const width = Math.max(1, Math.round(bitmap.width * settings.resizeScale));
   const height = Math.max(1, Math.round(bitmap.height * settings.resizeScale));
   const powerPref: 'high-performance' | 'low-power' =
     settings.gpuId === 'low-power' ? 'low-power' : 'high-performance';
 
   try {
-    // Render on GPU WebGL2 canvas (with mipmap hardware downscale when scaled) or 2D OffscreenCanvas
-    const gpuCanvas =
-      renderBitmapOnGpuCanvas(bitmap, width, height, powerPref) ??
-      renderBitmapOn2DOffscreenCanvas(bitmap, width, height);
+    // Render on GPU WebGL2 canvas (serialized by per-worker GPU mutex & immediately copied
+    // to a dedicated task-owned OffscreenCanvas) or a fresh 2D OffscreenCanvas.
+    const isolatedCanvas = await withGpuLock(() => {
+      const gpuCopied = renderBitmapOnGpuCanvas(bitmap, width, height, powerPref);
+      return gpuCopied ?? renderBitmapOn2DOffscreenCanvas(bitmap, width, height);
+    });
+
+    if (isolatedCanvas.width !== width || isolatedCanvas.height !== height) {
+      throw new Error(
+        `Isolated GPU canvas size mismatch for ${sourceFile.name}: ${isolatedCanvas.width}x${isolatedCanvas.height} vs ${width}x${height}`
+      );
+    }
 
     if (settings.format === 'png') {
-      const pngBytes = await encodeViaOffscreenBlobStrict(gpuCanvas, 'image/png');
+      const pngBytes = await encodeViaOffscreenBlobStrict(isolatedCanvas, 'image/png');
       if (pngBytes) return { bytes: pngBytes, width, height };
       return null;
     }
 
     if (settings.format === 'jpeg') {
       const jpegBytes = await encodeViaOffscreenBlobStrict(
-        gpuCanvas,
+        isolatedCanvas,
         'image/jpeg',
         settings.jpeg.quality / 100
       );
@@ -1048,14 +1121,14 @@ async function encodeFastGpuPath(
     if (settings.format === 'avif') {
       const mappedQuality = avifCrfToQuality(settings.avif.crf);
       const nativeAvif = await encodeViaOffscreenBlobStrict(
-        gpuCanvas,
+        isolatedCanvas,
         'image/avif',
         mappedQuality / 100
       );
       if (nativeAvif) return { bytes: nativeAvif, width, height };
 
       const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
-        gpuCanvas,
+        isolatedCanvas,
         width,
         height,
         settings.avif.crf,
@@ -1075,8 +1148,26 @@ async function encodeFastGpuPath(
 export async function convertComfyImageCore(
   sourceFile: File,
   metadata: ComfyMetadata,
-  settings: CompressionSettings
+  settings: CompressionSettings,
+  expected?: ConvertExpectedIdentity
 ): Promise<WorkerEncodedPayload> {
+  if (
+    expected?.expectedName !== undefined &&
+    sourceFile.name !== expected.expectedName
+  ) {
+    throw new Error(
+      `Source file identity mismatch: expected "${expected.expectedName}", received "${sourceFile.name}"`
+    );
+  }
+  if (
+    expected?.expectedSize !== undefined &&
+    sourceFile.size !== expected.expectedSize
+  ) {
+    throw new Error(
+      `Source file size mismatch for "${sourceFile.name}": expected ${expected.expectedSize} B, got ${sourceFile.size} B`
+    );
+  }
+
   // Ensure source file modification timestamp is attached so output EXIF/PNG-tIME preserve dates 1:1
   const effectiveMetadata: ComfyMetadata = {
     ...metadata,
@@ -1091,7 +1182,7 @@ export async function convertComfyImageCore(
   let height = 0;
 
   if (settings.engine === 'gpu') {
-    const gpuResult = await encodeFastGpuPath(sourceFile, settings);
+    const gpuResult = await encodeFastGpuPath(sourceFile, settings, expected);
     if (gpuResult) {
       rawEncoded = gpuResult.bytes;
       width = gpuResult.width;
@@ -1102,7 +1193,8 @@ export async function convertComfyImageCore(
   if (!rawEncoded) {
     const decoded = await decodeFileToImageDataWorkerSafe(
       sourceFile,
-      settings.resizeScale
+      settings.resizeScale,
+      expected
     );
     width = decoded.width;
     height = decoded.height;
@@ -1126,6 +1218,19 @@ export async function convertComfyImageCore(
     }
   } else if (settings.format === 'avif') {
     finalBytes = injectAvifMetadata(rawEncoded, effectiveMetadata);
+  }
+
+  if (finalBytes.length === 0) {
+    throw new Error(`Encoder produced empty output for ${sourceFile.name}`);
+  }
+
+  // Verify encoded output dimensions strictly match the source image's target dimensions
+  const encodedDims = extractImageDimensionsFromBytes(finalBytes, settings.format);
+  if (!encodedDims || encodedDims.width !== width || encodedDims.height !== height) {
+    const gotLabel = encodedDims ? `${encodedDims.width}x${encodedDims.height}` : 'unknown';
+    throw new Error(
+      `Encoded output dimension integrity check failed for ${sourceFile.name}: expected ${width}x${height}, got ${gotLabel}`
+    );
   }
 
   // Verify 1:1 ComfyUI metadata & creation/modification timestamps in the generated output file
@@ -1154,6 +1259,7 @@ export async function convertComfyImageCore(
     format: settings.format,
     metadataVerified,
     warningMessage,
+    correlationId: expected?.correlationId,
   };
 }
 

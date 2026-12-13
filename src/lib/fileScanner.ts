@@ -20,6 +20,29 @@ export function isSidecarTextFile(file: File): boolean {
   return lower.endsWith('.txt') || file.type === 'text/plain';
 }
 
+export function normalizeRelativePath(rawPath: string): string {
+  const replaced = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts: string[] = [];
+  for (const seg of replaced.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') continue;
+    parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+export function getParentDirectory(path: string): string {
+  const norm = normalizeRelativePath(path);
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(0, idx) : '';
+}
+
+export function getFileNameFromPath(path: string): string {
+  const norm = normalizeRelativePath(path);
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
 export interface DiscoveredFile {
   file: File;
   relativePath: string;
@@ -38,7 +61,7 @@ export function normalizeSidecarPathInfo(rawPath: string): {
   baseLower: string;
   stemLower: string;
 } {
-  const clean = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const clean = normalizeRelativePath(rawPath);
   const lastSlash = clean.lastIndexOf('/');
   const dir = lastSlash >= 0 ? clean.slice(0, lastSlash).toLowerCase() : '';
   const baseLower = (lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean).toLowerCase();
@@ -51,14 +74,15 @@ export function parseSidecarRecord(
   relativePath: string,
   content: string
 ): SidecarTextRecord | null {
-  const { dir, baseLower } = normalizeSidecarPathInfo(relativePath);
+  const cleanRel = normalizeRelativePath(relativePath);
+  const { dir, baseLower } = normalizeSidecarPathInfo(cleanRel);
   if (!baseLower.endsWith('.txt')) return null;
 
   if (baseLower.endsWith('_info.txt')) {
     const targetStem = baseLower.slice(0, -'_info.txt'.length);
     if (!targetStem) return null;
     return {
-      relativePath,
+      relativePath: cleanRel,
       dir,
       targetStem,
       kind: 'info',
@@ -69,7 +93,7 @@ export function parseSidecarRecord(
   const targetStem = baseLower.slice(0, -'.txt'.length);
   if (!targetStem) return null;
   return {
-    relativePath,
+    relativePath: cleanRel,
     dir,
     targetStem,
     kind: 'txt',
@@ -77,17 +101,17 @@ export function parseSidecarRecord(
   };
 }
 
-export function findSidecarsForImage(
+export function findSidecarsWithPathsForImage(
   imageRelativePath: string,
   records: Iterable<SidecarTextRecord>
-): { txt?: string; info?: string } {
+): { txt?: string; info?: string; matchedPaths: string[] } {
   const { dir: imgDir, baseLower: imgBase, stemLower: imgStem } =
     normalizeSidecarPathInfo(imageRelativePath);
 
-  let txtSameDir: string | undefined;
-  let infoSameDir: string | undefined;
-  let txtFallback: string | undefined;
-  let infoFallback: string | undefined;
+  let txtSameDir: SidecarTextRecord | undefined;
+  let infoSameDir: SidecarTextRecord | undefined;
+  let txtFallback: SidecarTextRecord | undefined;
+  let infoFallback: SidecarTextRecord | undefined;
 
   for (const rec of records) {
     const stemMatch =
@@ -95,18 +119,33 @@ export function findSidecarsForImage(
     if (!stemMatch) continue;
 
     if (rec.dir === imgDir) {
-      if (rec.kind === 'info') infoSameDir = rec.content;
-      else txtSameDir = rec.content;
+      if (rec.kind === 'info') infoSameDir = rec;
+      else txtSameDir = rec;
     } else if (rec.dir === '' || imgDir === '') {
-      if (rec.kind === 'info') infoFallback = rec.content;
-      else txtFallback = rec.content;
+      if (rec.kind === 'info') infoFallback = rec;
+      else txtFallback = rec;
     }
   }
 
+  const chosenTxt = txtSameDir ?? txtFallback;
+  const chosenInfo = infoSameDir ?? infoFallback;
+  const matchedPaths: string[] = [];
+  if (chosenTxt) matchedPaths.push(chosenTxt.relativePath);
+  if (chosenInfo) matchedPaths.push(chosenInfo.relativePath);
+
   return {
-    txt: txtSameDir ?? txtFallback,
-    info: infoSameDir ?? infoFallback,
+    txt: chosenTxt?.content,
+    info: chosenInfo?.content,
+    matchedPaths,
   };
+}
+
+export function findSidecarsForImage(
+  imageRelativePath: string,
+  records: Iterable<SidecarTextRecord>
+): { txt?: string; info?: string } {
+  const { txt, info } = findSidecarsWithPathsForImage(imageRelativePath, records);
+  return { txt, info };
 }
 
 interface FileSystemFileHandleLike {
@@ -320,6 +359,7 @@ export interface ScanDataTransferOptions {
   onFound?: (count: number, currentName: string) => void;
   onFile?: (discovered: DiscoveredFile) => void;
   onTextFile?: (discovered: DiscoveredFile) => void;
+  onUnsupportedFile?: (discovered: DiscoveredFile) => void;
   onDiagnostics?: (diagnostics: ScanDiagnostics) => void;
   signal?: AbortSignal;
 }
@@ -328,7 +368,9 @@ interface EmitContext {
   out: DiscoveredFile[];
   seenImageKeys: Set<string>;
   seenTextKeys: Set<string>;
+  seenUnsupportedKeys: Set<string>;
   textCount: number;
+  unsupportedCount: number;
   diagnostics: ScanDiagnostics;
   options?: ScanDataTransferOptions;
 }
@@ -336,10 +378,13 @@ interface EmitContext {
 function emitDiscoveredFile(
   file: File | null | undefined,
   relativePath: string,
-  ctx: EmitContext
+  ctx: EmitContext,
+  fromDirectoryTraversal = false
 ): void {
   if (!file || ctx.options?.signal?.aborted) return;
-  if (file.size === 0) {
+
+  const isFolderStub = file.size === 0 && !fromDirectoryTraversal && !file.name.includes('.') && file.type === '';
+  if (isFolderStub || (file.size === 0 && isSupportedImageFile(file))) {
     ctx.diagnostics.zeroByteFiles++;
     if (!file.name.includes('.') && file.type === '') {
       pushUniqueBounded(ctx.diagnostics.directoryNames, file.name);
@@ -347,7 +392,7 @@ function emitDiscoveredFile(
     return;
   }
 
-  const cleanRel = relativePath.replace(/^\/+/, '') || file.name;
+  const cleanRel = normalizeRelativePath(relativePath) || normalizeRelativePath(file.name) || file.name;
   const dedupKey = `${cleanRel.toLowerCase()}|${file.size}|${file.lastModified}`;
 
   if (isSupportedImageFile(file)) {
@@ -365,8 +410,18 @@ function emitDiscoveredFile(
     ctx.diagnostics.discoveredTextFiles++;
     ctx.options?.onTextFile?.({ file, relativePath: cleanRel });
   } else {
+    if (ctx.seenUnsupportedKeys.has(dedupKey)) return;
+    ctx.seenUnsupportedKeys.add(dedupKey);
+    ctx.unsupportedCount++;
     ctx.diagnostics.unsupportedFiles++;
+    ctx.options?.onUnsupportedFile?.({ file, relativePath: cleanRel });
   }
+}
+
+function entrySortWeight(entry: FileSystemEntry): number {
+  if (entry.isFile && entry.name.toLowerCase().endsWith('.txt')) return 0;
+  if (entry.isFile) return 1;
+  return 2;
 }
 
 async function walkEntry(
@@ -384,7 +439,7 @@ async function walkEntry(
     if (!file || ctx.options?.signal?.aborted) return;
     ctx.diagnostics.entryFilesFound++;
     const rel = parentPath ? `${parentPath}/${file.name}` : file.name;
-    emitDiscoveredFile(file, rel, ctx);
+    emitDiscoveredFile(file, rel, ctx, Boolean(parentPath));
     return;
   }
 
@@ -396,6 +451,8 @@ async function walkEntry(
     }
     const nextPath = parentPath ? `${parentPath}/${dirEntry.name}` : dirEntry.name;
     const children = await readAllDirectoryEntries(dirEntry, ctx.diagnostics);
+    // Process .txt metadata sidecars in this directory before images so sidecars load deterministically first
+    children.sort((a, b) => entrySortWeight(a) - entrySortWeight(b));
     for (const child of children) {
       if (ctx.options?.signal?.aborted) return;
       try {
@@ -456,7 +513,7 @@ async function walkFileSystemHandle(
       if (!file || ctx.options?.signal?.aborted) return;
       ctx.diagnostics.handleFilesFound++;
       const rel = parentPath ? `${parentPath}/${file.name}` : file.name;
-      emitDiscoveredFile(file, rel, ctx);
+      emitDiscoveredFile(file, rel, ctx, Boolean(parentPath));
     } catch (err) {
       pushUniqueBounded(
         ctx.diagnostics.fileReadErrors,
@@ -487,7 +544,17 @@ async function walkFileSystemHandle(
               })()
             : null;
       if (!iterable) return;
+      const children: FileSystemHandleLike[] = [];
       for await (const child of iterable) {
+        if (ctx.options?.signal?.aborted) return;
+        children.push(child);
+      }
+      children.sort((a, b) => {
+        const wa = a.kind === 'file' && a.name.toLowerCase().endsWith('.txt') ? 0 : a.kind === 'file' ? 1 : 2;
+        const wb = b.kind === 'file' && b.name.toLowerCase().endsWith('.txt') ? 0 : b.kind === 'file' ? 1 : 2;
+        return wa - wb;
+      });
+      for (const child of children) {
         if (ctx.options?.signal?.aborted) return;
         try {
           await walkFileSystemHandle(child, nextPath, ctx);
@@ -545,12 +612,21 @@ export async function scanCapturedDataTransfer(
     out: [],
     seenImageKeys: new Set<string>(),
     seenTextKeys: new Set<string>(),
+    seenUnsupportedKeys: new Set<string>(),
     textCount: 0,
+    unsupportedCount: 0,
     diagnostics,
     options,
   };
 
-  for (const cap of snapshot.items) {
+  // Process top-level .txt files before top-level images/folders so sibling sidecars are registered early
+  const orderedItems = [...snapshot.items].sort((a, b) => {
+    const aTxt = a.entry?.isFile && a.entry.name.toLowerCase().endsWith('.txt') ? 0 : 1;
+    const bTxt = b.entry?.isFile && b.entry.name.toLowerCase().endsWith('.txt') ? 0 : 1;
+    return aTxt - bTxt;
+  });
+
+  for (const cap of orderedItems) {
     if (options.signal?.aborted) break;
     if (cap.entryError) {
       pushUniqueBounded(diagnostics.entryReadErrors, cap.entryError);
@@ -559,7 +635,7 @@ export async function scanCapturedDataTransfer(
       pushUniqueBounded(diagnostics.fileReadErrors, cap.directFileError);
     }
 
-    const prevCount = ctx.out.length + ctx.textCount;
+    const prevCount = ctx.out.length + ctx.textCount + ctx.unsupportedCount;
 
     if (cap.entry) {
       try {
@@ -571,7 +647,7 @@ export async function scanCapturedDataTransfer(
 
     if (
       !options.signal?.aborted &&
-      ctx.out.length + ctx.textCount === prevCount &&
+      ctx.out.length + ctx.textCount + ctx.unsupportedCount === prevCount &&
       cap.handlePromise
     ) {
       try {
@@ -589,26 +665,34 @@ export async function scanCapturedDataTransfer(
 
     if (
       !options.signal?.aborted &&
-      ctx.out.length + ctx.textCount === prevCount &&
+      ctx.out.length + ctx.textCount + ctx.unsupportedCount === prevCount &&
       cap.directFile
     ) {
       diagnostics.directFilesCount++;
       const rel =
         (cap.directFile as File & { webkitRelativePath?: string })
           .webkitRelativePath || cap.directFile.name;
-      emitDiscoveredFile(cap.directFile, rel, ctx);
+      emitDiscoveredFile(cap.directFile, rel, ctx, false);
     }
   }
 
   // Fallback for browsers or drop sources that populate dataTransfer.files only
-  if (!options.signal?.aborted && ctx.out.length + ctx.textCount === 0) {
-    for (const file of snapshot.files) {
+  if (
+    !options.signal?.aborted &&
+    ctx.out.length + ctx.textCount + ctx.unsupportedCount === 0
+  ) {
+    const orderedFiles = [...snapshot.files].sort((a, b) => {
+      const aTxt = a.name.toLowerCase().endsWith('.txt') ? 0 : 1;
+      const bTxt = b.name.toLowerCase().endsWith('.txt') ? 0 : 1;
+      return aTxt - bTxt;
+    });
+    for (const file of orderedFiles) {
       if (options.signal?.aborted) break;
       diagnostics.fallbackFilesCount++;
       const rel =
         (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
         file.name;
-      emitDiscoveredFile(file, rel, ctx);
+      emitDiscoveredFile(file, rel, ctx, false);
     }
   }
 
@@ -628,9 +712,12 @@ export function scanFileList(fileList: FileList): DiscoveredFile[] {
   const discovered: DiscoveredFile[] = [];
   for (const file of Array.from(fileList)) {
     if (!isSupportedImageFile(file)) continue;
-    const rel =
+    const rawRel =
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-    discovered.push({ file, relativePath: rel });
+    discovered.push({
+      file,
+      relativePath: normalizeRelativePath(rawRel) || file.name,
+    });
   }
   return discovered;
 }
@@ -638,19 +725,24 @@ export function scanFileList(fileList: FileList): DiscoveredFile[] {
 export function scanFileListWithSidecars(fileList: FileList): {
   images: DiscoveredFile[];
   textFiles: DiscoveredFile[];
+  unsupportedFiles: DiscoveredFile[];
 } {
   const images: DiscoveredFile[] = [];
   const textFiles: DiscoveredFile[] = [];
+  const unsupportedFiles: DiscoveredFile[] = [];
   for (const file of Array.from(fileList)) {
-    const rel =
+    const rawRel =
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const rel = normalizeRelativePath(rawRel) || file.name;
     if (isSupportedImageFile(file)) {
       images.push({ file, relativePath: rel });
     } else if (isSidecarTextFile(file)) {
       textFiles.push({ file, relativePath: rel });
+    } else {
+      unsupportedFiles.push({ file, relativePath: rel });
     }
   }
-  return { images, textFiles };
+  return { images, textFiles, unsupportedFiles };
 }
 
 export async function readImageDimensions(
@@ -696,10 +788,11 @@ export function formatBytes(bytes: number): string {
 }
 
 export function replaceExtension(path: string, format: TargetFormat): string {
+  const normalized = normalizeRelativePath(path) || path;
   const ext = format === 'jpeg' ? 'jpg' : format;
-  const lastSlash = path.lastIndexOf('/');
-  const dir = lastSlash >= 0 ? path.slice(0, lastSlash + 1) : '';
-  const base = lastSlash >= 0 ? path.slice(lastSlash + 1) : path;
+  const lastSlash = normalized.lastIndexOf('/');
+  const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash + 1) : '';
+  const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
   const dot = base.lastIndexOf('.');
   const stem = dot > 0 ? base.slice(0, dot) : base;
   return `${dir}${stem}.${ext}`;

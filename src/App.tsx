@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ExternalLink, FolderPlus, Upload, X } from 'lucide-react';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
+import { ReportModal, type NoticeReportState } from './components/ReportModal';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
@@ -9,7 +10,9 @@ import {
   captureDataTransferSnapshot,
   type CapturedDataTransferSnapshot,
   type DiscoveredFile,
-  findSidecarsForImage,
+  findSidecarsWithPathsForImage,
+  getParentDirectory,
+  normalizeRelativePath,
   parseSidecarRecord,
   replaceExtension,
   scanCapturedDataTransfer,
@@ -45,6 +48,7 @@ import type {
   ComputeCapabilities,
   ImageQueueItem,
   OperationState,
+  ReportListItem,
   TargetFormat,
 } from './types/converter';
 
@@ -179,6 +183,50 @@ function buildEmptyDropNotice(
   };
 }
 
+function getDiscoveredKey(d: DiscoveredFile): string {
+  const norm = normalizeRelativePath(d.relativePath) || d.file.name;
+  return `${norm.toLowerCase()}|${d.file.size}|${d.file.lastModified}`;
+}
+
+function getQueueItemKey(item: ImageQueueItem): string {
+  const norm = normalizeRelativePath(item.relativePath) || item.name;
+  return `${norm.toLowerCase()}|${item.sourceSize}|${item.sourceFile.lastModified}`;
+}
+
+function createPassthroughQueueItem(
+  file: File,
+  relativePath: string
+): ImageQueueItem {
+  const cleanRel = normalizeRelativePath(relativePath) || file.name;
+  return {
+    id: `pt-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+    itemKind: 'passthrough',
+    name: file.name,
+    relativePath: cleanRel,
+    sourceFile: file,
+    sourceUrl: '',
+    sourceFormat: 'unknown',
+    sourceSize: file.size,
+    width: 0,
+    height: 0,
+    metadata: {
+      extraTextChunks: {},
+      hasWorkflow: false,
+      hasPrompt: false,
+      rawContainer: 'Unchanged file',
+      totalMetadataBytes: 0,
+    },
+    status: 'idle',
+    metadataVerified: true,
+  };
+}
+
+function getUnsupportedReasonLabel(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  const ext = dot > 0 ? fileName.slice(dot).toLowerCase() : '';
+  return ext ? `Unsupported format (${ext})` : 'Unsupported file format';
+}
+
 export default function App() {
   const [settings, setSettings] = useState<CompressionSettings>(() =>
     loadSettings()
@@ -189,6 +237,7 @@ export default function App() {
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null);
+  const [reportModal, setReportModal] = useState<NoticeReportState | null>(null);
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('comfy-panel-left-collapsed') === '1';
@@ -222,6 +271,9 @@ export default function App() {
   const dragDepthRef = useRef<number>(0);
   const pendingDownloadIdsRef = useRef<Set<string>>(new Set());
   const sidecarMapRef = useRef<Map<string, SidecarTextRecord>>(new Map());
+  const unsupportedRegistryRef = useRef<Map<string, DiscoveredFile>>(new Map());
+  const copyUnsupportedRef = useRef<boolean>(settings.copyUnsupportedFiles);
+  copyUnsupportedRef.current = settings.copyUnsupportedFiles;
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
@@ -387,7 +439,7 @@ export default function App() {
     return () => {
       cancelThumbnailsForIds();
       for (const item of itemsRef.current) {
-        URL.revokeObjectURL(item.sourceUrl);
+        if (item.sourceUrl) URL.revokeObjectURL(item.sourceUrl);
         if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
         if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
@@ -419,6 +471,7 @@ export default function App() {
       driveScan: (
         pushFile: (discovered: DiscoveredFile) => void,
         pushTextFile: (discovered: DiscoveredFile) => void,
+        pushUnsupportedFile: (discovered: DiscoveredFile) => void,
         signal: AbortSignal
       ) => Promise<unknown>
     ) => {
@@ -441,10 +494,13 @@ export default function App() {
       const pendingQueue: DiscoveredFile[] = [];
       const readyBuffer: ImageQueueItem[] = [];
       const textReadPromises: Promise<void>[] = [];
+      const batchUnsupportedRaw: DiscoveredFile[] = [];
+      const batchTextRaw: DiscoveredFile[] = [];
       const readErrors: string[] = [];
       let discoveredCount = 0;
       let inspectedCount = 0;
       let addedCount = 0;
+      let passthroughAddedCount = 0;
       let lastFileName = '';
       let scanFinished = false;
       let activeWorkers = 0;
@@ -476,7 +532,7 @@ export default function App() {
           setSelectedId((prev) => prev ?? batch[0].id);
 
           for (const newItem of batch) {
-            if (!newItem.thumbnailUrl) {
+            if (newItem.itemKind !== 'passthrough' && !newItem.thumbnailUrl) {
               enqueueThumbnailInWorker(newItem.id, newItem.sourceFile, (thumbUrl) => {
                 const stillExists = itemsRef.current.some((it) => it.id === newItem.id);
                 if (!stillExists) {
@@ -538,8 +594,9 @@ export default function App() {
               } = await inspectImageInWorker(entry.file, effectiveConcurrency);
               if (abortController.signal.aborted) return;
 
-              const cleanRelPath = entry.relativePath.replace(/^\/+/, '');
-              const matchedSidecars = findSidecarsForImage(
+              const cleanRelPath =
+                normalizeRelativePath(entry.relativePath) || entry.file.name;
+              const matchedSidecars = findSidecarsWithPathsForImage(
                 cleanRelPath,
                 sidecarMapRef.current.values()
               );
@@ -559,6 +616,7 @@ export default function App() {
 
               const item: ImageQueueItem = {
                 id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+                itemKind: 'image',
                 name: entry.file.name,
                 relativePath: cleanRelPath,
                 sourceFile: entry.file,
@@ -608,6 +666,7 @@ export default function App() {
       abortController.signal.addEventListener('abort', onAbort, { once: true });
 
       const flushTimer = window.setInterval(flushUi, 60);
+      const skippedUnsupported: Array<{ discovered: DiscoveredFile; detail: string }> = [];
 
       const runIngest = async () => {
         try {
@@ -622,6 +681,7 @@ export default function App() {
               },
               (textDiscovered) => {
                 if (abortController.signal.aborted) return;
+                batchTextRaw.push(textDiscovered);
                 const task = (async () => {
                   let timer: ReturnType<typeof setTimeout> | undefined;
                   try {
@@ -635,7 +695,9 @@ export default function App() {
                       }),
                     ]);
                     if (abortController.signal.aborted) return;
-                    const cleanPath = textDiscovered.relativePath.replace(/^\/+/, '');
+                    const cleanPath =
+                      normalizeRelativePath(textDiscovered.relativePath) ||
+                      textDiscovered.file.name;
                     const record = parseSidecarRecord(cleanPath, content);
                     if (record) {
                       sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
@@ -647,6 +709,10 @@ export default function App() {
                   }
                 })();
                 textReadPromises.push(task);
+              },
+              (unsupportedDiscovered) => {
+                if (abortController.signal.aborted) return;
+                batchUnsupportedRaw.push(unsupportedDiscovered);
               },
               abortController.signal
             );
@@ -663,16 +729,21 @@ export default function App() {
           abortController.signal.removeEventListener('abort', onAbort);
           flushUi();
 
-          // Reconcile all sidecars against both newly added and pre-existing queue items
+          // Reconcile all sidecars against both newly added and pre-existing image items
           if (!abortController.signal.aborted && sidecarMapRef.current.size > 0) {
             const allRecords = Array.from(sidecarMapRef.current.values());
             setItems((prev) => {
               const next = prev.map((it) => {
-                const sidecars = findSidecarsForImage(it.relativePath, allRecords);
+                if (it.itemKind === 'passthrough') return it;
+                const sidecars = findSidecarsWithPathsForImage(
+                  it.relativePath,
+                  allRecords
+                );
                 if (!sidecars.txt && !sidecars.info) return it;
                 const nextMeta = mergeSidecarMetadata(it.metadata, sidecars);
                 if (nextMeta === it.metadata) return it;
-                if (isBatchZipActiveRef.current && it.status !== 'idle' && it.status !== 'queued') {
+                if (isBatchZipActiveRef.current && it.status !== 'idle') {
+                  // Never reset queued/converting/converted items mid-ZIP; runWorker reads latest metadata
                   return { ...it, metadata: nextMeta };
                 }
                 if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
@@ -706,6 +777,97 @@ export default function App() {
             });
           }
 
+          // Classify unsupported files vs .txt files actually used for metadata enrichment
+          if (!abortController.signal.aborted) {
+            const allRecords = Array.from(sidecarMapRef.current.values());
+            const matchedSidecarPaths = new Set<string>();
+            for (const it of itemsRef.current) {
+              if (it.itemKind === 'passthrough') continue;
+              const matched = findSidecarsWithPathsForImage(
+                it.relativePath,
+                allRecords
+              );
+              for (const mp of matched.matchedPaths) {
+                matchedSidecarPaths.add(mp.toLowerCase());
+              }
+            }
+
+            const batchCandidates: Array<{
+              discovered: DiscoveredFile;
+              detail: string;
+            }> = [];
+            const seenBatchKeys = new Set<string>();
+
+            for (const d of batchUnsupportedRaw) {
+              const cleanRel =
+                normalizeRelativePath(d.relativePath) || d.file.name;
+              const normDiscovered: DiscoveredFile = {
+                file: d.file,
+                relativePath: cleanRel,
+              };
+              const k = getDiscoveredKey(normDiscovered);
+              if (seenBatchKeys.has(k)) continue;
+              seenBatchKeys.add(k);
+              batchCandidates.push({
+                discovered: normDiscovered,
+                detail: getUnsupportedReasonLabel(d.file.name),
+              });
+            }
+
+            for (const t of batchTextRaw) {
+              const cleanRel =
+                normalizeRelativePath(t.relativePath) || t.file.name;
+              if (matchedSidecarPaths.has(cleanRel.toLowerCase())) {
+                continue;
+              }
+              const normDiscovered: DiscoveredFile = {
+                file: t.file,
+                relativePath: cleanRel,
+              };
+              const k = getDiscoveredKey(normDiscovered);
+              if (seenBatchKeys.has(k)) continue;
+              seenBatchKeys.add(k);
+              batchCandidates.push({
+                discovered: normDiscovered,
+                detail:
+                  'Unmatched .txt file (not paired with any image for metadata)',
+              });
+            }
+
+            const passthroughToAppend: ImageQueueItem[] = [];
+            const existingKeys = new Set(
+              itemsRef.current.map((it) => getQueueItemKey(it))
+            );
+
+            for (const cand of batchCandidates) {
+              const k = getDiscoveredKey(cand.discovered);
+              unsupportedRegistryRef.current.set(k, cand.discovered);
+              if (copyUnsupportedRef.current) {
+                if (!existingKeys.has(k)) {
+                  existingKeys.add(k);
+                  passthroughToAppend.push(
+                    createPassthroughQueueItem(
+                      cand.discovered.file,
+                      cand.discovered.relativePath
+                    )
+                  );
+                }
+              } else {
+                skippedUnsupported.push(cand);
+              }
+            }
+
+            if (passthroughToAppend.length > 0) {
+              passthroughAddedCount = passthroughToAppend.length;
+              setItems((prev) => {
+                const next = [...prev, ...passthroughToAppend];
+                itemsRef.current = next;
+                return next;
+              });
+              setSelectedId((prev) => prev ?? passthroughToAppend[0].id);
+            }
+          }
+
           if (scanAbortRef.current === abortController) {
             scanAbortRef.current = null;
           }
@@ -720,7 +882,13 @@ export default function App() {
           notifyScanOrBatchWaiters();
         }
 
-        return { addedCount, discoveredCount, readErrors };
+        return {
+          addedCount,
+          passthroughAddedCount,
+          discoveredCount,
+          readErrors,
+          skippedUnsupported,
+        };
       };
 
       const scanPromise = runIngest();
@@ -734,22 +902,41 @@ export default function App() {
     async (snapshot: CapturedDataTransferSnapshot) => {
       if (operation.active) return;
       let diagnostics: ScanDiagnostics | null = null;
-      const ingestResult = await streamIngest((pushFile, pushTextFile, signal) =>
-        scanCapturedDataTransfer(snapshot, {
-          onFile: pushFile,
-          onTextFile: pushTextFile,
-          onDiagnostics: (d) => {
-            diagnostics = d;
-          },
-          signal,
-        })
+      const ingestResult = await streamIngest(
+        (pushFile, pushTextFile, pushUnsupportedFile, signal) =>
+          scanCapturedDataTransfer(snapshot, {
+            onFile: pushFile,
+            onTextFile: pushTextFile,
+            onUnsupportedFile: pushUnsupportedFile,
+            onDiagnostics: (d) => {
+              diagnostics = d;
+            },
+            signal,
+          })
       );
 
+      if (ingestResult.skippedUnsupported.length > 0) {
+        const count = ingestResult.skippedUnsupported.length;
+        setReportModal({
+          variant: 'skipped',
+          title: `Skipped ${count} Unsupported ${count === 1 ? 'File' : 'Files'}`,
+          subtitle:
+            'Non-image files (excluding .txt files used for metadata enrichment) were skipped. Enable "Copy unsupported files" to include them unchanged.',
+          items: ingestResult.skippedUnsupported.map(({ discovered, detail }) => ({
+            path: discovered.relativePath,
+            detail,
+            size: discovered.file.size,
+          })),
+        });
+      }
+
+      const totalLoaded =
+        ingestResult.addedCount + ingestResult.passthroughAddedCount;
       const finalDiag = diagnostics as ScanDiagnostics | null;
-      if (ingestResult.addedCount > 0) {
+      if (totalLoaded > 0) {
         if (ingestResult.readErrors.length > 0) {
           setDropNotice({
-            title: `Loaded ${ingestResult.addedCount} image(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
+            title: `Loaded ${totalLoaded} file(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
             message:
               'Some files failed to read (on Windows, paths exceeding 260 characters cause NotFoundError in Chrome).',
             details: `errors=[${ingestResult.readErrors.slice(0, 3).join(' | ')}]`,
@@ -757,6 +944,8 @@ export default function App() {
         } else {
           setDropNotice(null);
         }
+      } else if (ingestResult.skippedUnsupported.length > 0) {
+        setDropNotice(null);
       } else if (finalDiag) {
         setDropNotice(buildEmptyDropNotice(finalDiag, ingestResult.readErrors));
       }
@@ -789,13 +978,18 @@ export default function App() {
       return;
     }
 
-    const { images, textFiles } = scanFileListWithSidecars(files);
+    const { images, textFiles, unsupportedFiles } =
+      scanFileListWithSidecars(files);
     const totalSelected = files.length;
 
     try {
-      if (images.length > 0 || textFiles.length > 0) {
+      if (
+        images.length > 0 ||
+        textFiles.length > 0 ||
+        unsupportedFiles.length > 0
+      ) {
         const ingestResult = await streamIngest(
-          async (pushFile, pushTextFile, signal) => {
+          async (pushFile, pushTextFile, pushUnsupportedFile, signal) => {
             for (const txtEntry of textFiles) {
               if (signal.aborted) break;
               pushTextFile(txtEntry);
@@ -804,13 +998,36 @@ export default function App() {
               if (signal.aborted) break;
               pushFile(entry);
             }
+            for (const unsupEntry of unsupportedFiles) {
+              if (signal.aborted) break;
+              pushUnsupportedFile(unsupEntry);
+            }
           }
         );
 
-        if (ingestResult.addedCount > 0) {
+        if (ingestResult.skippedUnsupported.length > 0) {
+          const count = ingestResult.skippedUnsupported.length;
+          setReportModal({
+            variant: 'skipped',
+            title: `Skipped ${count} Unsupported ${count === 1 ? 'File' : 'Files'}`,
+            subtitle:
+              'Non-image files (excluding .txt files used for metadata enrichment) were skipped. Enable "Copy unsupported files" to include them unchanged.',
+            items: ingestResult.skippedUnsupported.map(
+              ({ discovered, detail }) => ({
+                path: discovered.relativePath,
+                detail,
+                size: discovered.file.size,
+              })
+            ),
+          });
+        }
+
+        const totalLoaded =
+          ingestResult.addedCount + ingestResult.passthroughAddedCount;
+        if (totalLoaded > 0) {
           if (ingestResult.readErrors.length > 0) {
             setDropNotice({
-              title: `Loaded ${ingestResult.addedCount} image(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
+              title: `Loaded ${totalLoaded} file(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
               message:
                 'Some files could not be read by Chrome (on Windows, folder + filename > 260 characters causes NotFoundError).',
               details: `errors=[${ingestResult.readErrors.slice(0, 3).join(' | ')}]`,
@@ -818,6 +1035,8 @@ export default function App() {
           } else {
             setDropNotice(null);
           }
+        } else if (ingestResult.skippedUnsupported.length > 0) {
+          setDropNotice(null);
         } else if (images.length === 0) {
           setDropNotice({
             title: 'No supported images found in selection',
@@ -864,12 +1083,13 @@ export default function App() {
     setItems((prev) => {
       const target = prev.find((it) => it.id === id);
       if (target) {
-        URL.revokeObjectURL(target.sourceUrl);
+        if (target.sourceUrl) URL.revokeObjectURL(target.sourceUrl);
         if (target.thumbnailUrl) URL.revokeObjectURL(target.thumbnailUrl);
         if (target.convertedUrl) URL.revokeObjectURL(target.convertedUrl);
         if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
       }
       const next = prev.filter((it) => it.id !== id);
+      itemsRef.current = next;
       if (selectedId === id) {
         setSelectedId(next[0]?.id ?? null);
       }
@@ -881,26 +1101,84 @@ export default function App() {
     cancelThumbnailsForIds();
     pendingDownloadIdsRef.current.clear();
     sidecarMapRef.current.clear();
+    unsupportedRegistryRef.current.clear();
     setDropNotice(null);
+    setReportModal(null);
     for (const item of items) {
-      URL.revokeObjectURL(item.sourceUrl);
+      if (item.sourceUrl) URL.revokeObjectURL(item.sourceUrl);
       if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
       if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     }
+    itemsRef.current = [];
     setItems([]);
     setSelectedId(null);
   };
 
+  const handleToggleCopyUnsupportedFiles = useCallback((enabled: boolean) => {
+    copyUnsupportedRef.current = enabled;
+    setSettings((prev) => ({ ...prev, copyUnsupportedFiles: enabled }));
+
+    if (enabled) {
+      const existingKeys = new Set(
+        itemsRef.current.map((it) => getQueueItemKey(it))
+      );
+      const toAdd: ImageQueueItem[] = [];
+      for (const d of unsupportedRegistryRef.current.values()) {
+        const k = getDiscoveredKey(d);
+        if (existingKeys.has(k)) continue;
+        existingKeys.add(k);
+        toAdd.push(createPassthroughQueueItem(d.file, d.relativePath));
+      }
+      if (toAdd.length > 0) {
+        setItems((prev) => {
+          const next = [...prev, ...toAdd];
+          itemsRef.current = next;
+          return next;
+        });
+        setSelectedId((prev) => prev ?? toAdd[0].id);
+      }
+    } else {
+      setItems((prev) => {
+        const removedIds = new Set<string>();
+        const next = prev.filter((it) => {
+          if (it.itemKind === 'passthrough') {
+            removedIds.add(it.id);
+            if (it.sourceUrl) URL.revokeObjectURL(it.sourceUrl);
+            if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+            if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+            if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+            return false;
+          }
+          return true;
+        });
+        itemsRef.current = next;
+        if (selectedId && removedIds.has(selectedId)) {
+          setSelectedId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+    }
+  }, [selectedId]);
+
   const discardAllConverted = useCallback(() => {
     pendingDownloadIdsRef.current.clear();
-    setItems((prev) =>
-      prev.map((it) => {
+    setItems((prev) => {
+      const next = prev.map((it) => {
+        if (it.itemKind === 'passthrough') {
+          return {
+            ...it,
+            status: 'idle' as const,
+            statusMessage: undefined,
+            convertedBlob: undefined,
+            convertedSize: undefined,
+          };
+        }
         if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
         if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
         return {
           ...it,
-          status: 'idle',
+          status: 'idle' as const,
           statusMessage: undefined,
           convertedBlob: undefined,
           convertedUrl: undefined,
@@ -920,8 +1198,10 @@ export default function App() {
           previewSettingsSignature: undefined,
           previewError: undefined,
         };
-      })
-    );
+      });
+      itemsRef.current = next;
+      return next;
+    });
   }, []);
 
   const handleSettingsChange = useCallback(
@@ -948,56 +1228,143 @@ export default function App() {
       sig: string,
       channel: 'preview' | 'batch',
       abortIfStaleSig = false
-    ): Promise<{ blob: Blob; format: TargetFormat } | null> => {
-      setItems((prev) =>
-        prev.map((it) =>
+    ): Promise<{
+      blob: Blob;
+      format: TargetFormat;
+      passthrough?: boolean;
+      errorMessage?: string;
+    } | null> => {
+      if (item.itemKind === 'passthrough') {
+        try {
+          // Verify original file bytes are readable before marking copied
+          const verifySlice = await item.sourceFile.slice(0, Math.min(64, item.sourceFile.size)).arrayBuffer();
+          if (item.sourceFile.size > 0 && verifySlice.byteLength === 0) {
+            throw new Error(`Could not read passthrough file ${item.relativePath}`);
+          }
+          setItems((prev) => {
+            const next = prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'converted' as const,
+                    statusMessage: undefined,
+                    convertedBlob: item.sourceFile,
+                    convertedSize: item.sourceFile.size,
+                    metadataVerified: true,
+                    settingsSignature: sig,
+                  }
+                : it
+            );
+            itemsRef.current = next;
+            return next;
+          });
+          if (pendingDownloadIdsRef.current.has(item.id)) {
+            pendingDownloadIdsRef.current.delete(item.id);
+            triggerBlobDownload(item.sourceFile, item.name);
+          }
+          return {
+            blob: item.sourceFile,
+            format: activeSettings.format,
+            passthrough: true,
+          };
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Failed to read passthrough file';
+          setItems((prev) => {
+            const next = prev.map((it) =>
+              it.id === item.id
+                ? { ...it, status: 'error' as const, statusMessage: msg }
+                : it
+            );
+            itemsRef.current = next;
+            return next;
+          });
+          return { blob: new Blob(), format: activeSettings.format, errorMessage: msg };
+        }
+      }
+
+      setItems((prev) => {
+        const next = prev.map((it) =>
           it.id === item.id
             ? {
                 ...it,
-                status: 'converting',
+                status: 'converting' as const,
                 statusMessage: undefined,
                 isPreviewing: channel === 'preview',
                 previewError: undefined,
               }
             : it
-        )
-      );
+        );
+        itemsRef.current = next;
+        return next;
+      });
 
       try {
+        const expectedOutW = Math.max(
+          1,
+          Math.round(item.width * activeSettings.resizeScale)
+        );
+        const expectedOutH = Math.max(
+          1,
+          Math.round(item.height * activeSettings.resizeScale)
+        );
+        const expectedSrcPath =
+          normalizeRelativePath(item.relativePath || item.name) || item.name;
+
         const result = await convertImageInWorker(
           item.sourceFile,
           item.metadata,
           activeSettings,
-          channel
+          channel,
+          {
+            expectedName: item.name,
+            expectedSize: item.sourceSize,
+            expectedWidth: item.width,
+            expectedHeight: item.height,
+          }
         );
+
+        if (result.width !== expectedOutW || result.height !== expectedOutH) {
+          throw new Error(
+            `Output dimension mismatch for ${expectedSrcPath}: expected ${expectedOutW}x${expectedOutH}, got ${result.width}x${result.height}`
+          );
+        }
+        if (result.blob.size === 0) {
+          throw new Error(`Encoder produced empty output for ${expectedSrcPath}`);
+        }
+
         if (abortIfStaleSig && sig !== latestSigRef.current) {
-          setItems((prev) =>
-            prev.map((it) =>
+          setItems((prev) => {
+            const next = prev.map((it) =>
               it.id === item.id
                 ? {
                     ...it,
                     isPreviewing: false,
                     status: it.convertedUrl
                       ? it.statusMessage
-                        ? 'warning'
-                        : 'converted'
-                      : 'idle',
+                        ? ('warning' as const)
+                        : ('converted' as const)
+                      : ('idle' as const),
                   }
                 : it
-            )
-          );
+            );
+            itemsRef.current = next;
+            return next;
+          });
           return null;
         }
         const nextUrl = URL.createObjectURL(result.blob);
 
-        setItems((prev) =>
-          prev.map((it) => {
+        setItems((prev) => {
+          const next = prev.map((it) => {
             if (it.id !== item.id) return it;
             if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
             if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
             return {
               ...it,
-              status: result.warningMessage ? 'warning' : 'converted',
+              status: result.warningMessage
+                ? ('warning' as const)
+                : ('converted' as const),
               statusMessage: result.warningMessage,
               convertedBlob: result.blob,
               convertedUrl: nextUrl,
@@ -1017,8 +1384,10 @@ export default function App() {
               previewSettingsSignature: undefined,
               previewError: undefined,
             };
-          })
-        );
+          });
+          itemsRef.current = next;
+          return next;
+        });
 
         if (pendingDownloadIdsRef.current.has(item.id)) {
           pendingDownloadIdsRef.current.delete(item.id);
@@ -1033,65 +1402,71 @@ export default function App() {
           err instanceof BatchCancelledError ||
           (channel === 'batch' && cancelBatchRef.current)
         ) {
-          setItems((prev) =>
-            prev.map((it) =>
+          setItems((prev) => {
+            const next = prev.map((it) =>
               it.id === item.id
                 ? {
                     ...it,
                     isPreviewing: false,
                     status: it.convertedUrl
                       ? it.statusMessage
-                        ? 'warning'
-                        : 'converted'
-                      : 'idle',
+                        ? ('warning' as const)
+                        : ('converted' as const)
+                      : ('idle' as const),
                   }
                 : it
-            )
-          );
+            );
+            itemsRef.current = next;
+            return next;
+          });
           return null;
         }
         if (abortIfStaleSig && sig !== latestSigRef.current) {
-          setItems((prev) =>
-            prev.map((it) =>
+          setItems((prev) => {
+            const next = prev.map((it) =>
               it.id === item.id
                 ? {
                     ...it,
                     isPreviewing: false,
                     status: it.convertedUrl
                       ? it.statusMessage
-                        ? 'warning'
-                        : 'converted'
-                      : 'idle',
+                        ? ('warning' as const)
+                        : ('converted' as const)
+                      : ('idle' as const),
                   }
                 : it
-            )
-          );
+            );
+            itemsRef.current = next;
+            return next;
+          });
           return null;
         }
         const msg =
           err instanceof Error ? err.message : 'Failed to encode image';
-        setItems((prev) =>
-          prev.map((it) =>
+        setItems((prev) => {
+          const next = prev.map((it) =>
             it.id === item.id
               ? {
                   ...it,
                   isPreviewing: false,
-                  status: 'error',
+                  status: 'error' as const,
                   statusMessage: msg,
                   previewError: msg,
                   settingsSignature: sig,
                 }
               : it
-          )
-        );
-        return null;
+          );
+          itemsRef.current = next;
+          return next;
+        });
+        return { blob: new Blob(), format: activeSettings.format, errorMessage: msg };
       }
     },
     []
   );
 
   const handleConvertSingle = async (item: ImageQueueItem) => {
-    if (operation.active) return;
+    if (operation.active || item.itemKind === 'passthrough') return;
     const sig = getSettingsSignature(effectiveSettings);
     await convertItemWithSettings(item, effectiveSettings, sig, 'preview', true);
   };
@@ -1101,7 +1476,7 @@ export default function App() {
   useEffect(() => {
     if (operation.active || !selectedId) return;
     const target = itemsRef.current.find((it) => it.id === selectedId);
-    if (!target) return;
+    if (!target || target.itemKind === 'passthrough') return;
     if (target.isPreviewing || target.status === 'converting' || target.status === 'queued') {
       return;
     }
@@ -1116,7 +1491,14 @@ export default function App() {
     const delay = target.convertedUrl ? 220 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsRef.current.find((it) => it.id === selectedId);
-      if (!latest || latest.isPreviewing || latest.status === 'converting') return;
+      if (
+        !latest ||
+        latest.itemKind === 'passthrough' ||
+        latest.isPreviewing ||
+        latest.status === 'converting'
+      ) {
+        return;
+      }
       if (
         (latest.convertedUrl && latest.settingsSignature === currentSettingsSig) ||
         (latest.status === 'error' && latest.settingsSignature === currentSettingsSig)
@@ -1146,21 +1528,31 @@ export default function App() {
     if (operation.active || items.length === 0) return;
 
     const sig = getSettingsSignature(effectiveSettings);
-    const staleOrPending = items.filter(
-      (it) =>
+    const staleOrPending = items.filter((it) => {
+      if (it.itemKind === 'passthrough') {
+        return it.status !== 'converted' || !it.convertedBlob;
+      }
+      return (
         (it.status !== 'converted' && it.status !== 'warning') ||
         it.settingsSignature !== sig
-    );
+      );
+    });
     const targets = staleOrPending.length > 0 ? staleOrPending : items;
     const targetIds = new Set(targets.map((t) => t.id));
+    const batchErrors = new Map<string, string>();
+    const verifiedSuccessIds = new Set<string>();
 
     cancelBatchRef.current = false;
 
-    setItems((prev) =>
-      prev.map((it) =>
-        targetIds.has(it.id) ? { ...it, status: 'queued', statusMessage: undefined } : it
-      )
-    );
+    setItems((prev) => {
+      const next = prev.map((it) =>
+        targetIds.has(it.id)
+          ? { ...it, status: 'queued' as const, statusMessage: undefined }
+          : it
+      );
+      itemsRef.current = next;
+      return next;
+    });
 
     let completed = 0;
     const total = targets.length;
@@ -1226,8 +1618,9 @@ export default function App() {
     const runWorker = async () => {
       while (cursor < targets.length && !cancelBatchRef.current) {
         const index = cursor++;
-        const target = targets[index];
-        if (!target) break;
+        const rawTarget = targets[index];
+        if (!rawTarget) break;
+        const target = itemsRef.current.find((x) => x.id === rawTarget.id) ?? rawTarget;
 
         currentFileName = target.name;
         setOperation((prev) => ({
@@ -1235,7 +1628,14 @@ export default function App() {
           currentFileName,
         }));
 
-        await convertItemWithSettings(target, effectiveSettings, sig, 'batch');
+        const res = await convertItemWithSettings(target, effectiveSettings, sig, 'batch');
+        if (res && !res.errorMessage && (res.passthrough || res.blob.size > 0)) {
+          verifiedSuccessIds.add(target.id);
+        } else if (res?.errorMessage) {
+          batchErrors.set(target.id, res.errorMessage);
+        } else if (!cancelBatchRef.current) {
+          batchErrors.set(target.id, 'Conversion did not produce an output');
+        }
         completed++;
         completedPixels += Math.max(
           1,
@@ -1266,20 +1666,97 @@ export default function App() {
 
     // Revert any unstarted or interrupted items back cleanly if user cancelled
     if (cancelBatchRef.current) {
-      setItems((prev) =>
-        prev.map((it) =>
+      setItems((prev) => {
+        const next = prev.map((it) =>
           it.status === 'queued' || it.status === 'converting'
             ? {
                 ...it,
                 status: it.convertedUrl
                   ? it.statusMessage
-                    ? 'warning'
-                    : 'converted'
-                  : 'idle',
+                    ? ('warning' as const)
+                    : ('converted' as const)
+                  : ('idle' as const),
               }
             : it
-        )
-      );
+        );
+        itemsRef.current = next;
+        return next;
+      });
+    } else {
+      // Post-conversion completeness check over all items in queue
+      const issues: ReportListItem[] = [];
+      for (const it of itemsRef.current) {
+        const path = normalizeRelativePath(it.relativePath || it.name) || it.name;
+        const recordedErr = batchErrors.get(it.id);
+        if (recordedErr) {
+          issues.push({ path, detail: recordedErr, size: it.sourceSize });
+          continue;
+        }
+        if (it.itemKind === 'passthrough') {
+          if (
+            !verifiedSuccessIds.has(it.id) &&
+            (it.status !== 'converted' || !it.convertedBlob)
+          ) {
+            issues.push({
+              path,
+              detail: it.statusMessage || 'Passthrough file was not copied cleanly',
+              size: it.sourceSize,
+            });
+          }
+          continue;
+        }
+
+        const expectedW = Math.max(
+          1,
+          Math.round(it.width * effectiveSettings.resizeScale)
+        );
+        const expectedH = Math.max(
+          1,
+          Math.round(it.height * effectiveSettings.resizeScale)
+        );
+
+        if (it.status === 'error') {
+          issues.push({
+            path,
+            detail: it.statusMessage || 'Conversion failed',
+            size: it.sourceSize,
+          });
+        } else if (
+          (it.status !== 'converted' && it.status !== 'warning') ||
+          !it.convertedBlob ||
+          it.convertedBlob.size === 0 ||
+          it.settingsSignature !== sig
+        ) {
+          if (!verifiedSuccessIds.has(it.id)) {
+            issues.push({
+              path,
+              detail:
+                it.statusMessage ||
+                `Not converted cleanly (status: ${it.status})`,
+              size: it.sourceSize,
+            });
+          }
+        } else if (
+          it.convertedWidth !== expectedW ||
+          it.convertedHeight !== expectedH
+        ) {
+          issues.push({
+            path,
+            detail: `Dimension mismatch: expected ${expectedW}x${expectedH}, got ${it.convertedWidth ?? '?'}x${it.convertedHeight ?? '?'}`,
+            size: it.sourceSize,
+          });
+        }
+      }
+
+      if (issues.length > 0) {
+        setReportModal({
+          variant: 'verification-error',
+          title: `Conversion Incomplete (${issues.length} of ${itemsRef.current.length} files)`,
+          subtitle:
+            'Some files failed verification or were not converted. Review the errors below before discarding originals.',
+          items: issues,
+        });
+      }
     }
 
     setOperation(IDLE_OPERATION);
@@ -1306,22 +1783,79 @@ export default function App() {
     try {
       zipSession = await createZipStreamSession();
       zipSessionRef.current = zipSession;
-    } catch {
+    } catch (err) {
       isBatchZipActiveRef.current = false;
       setIsBatchZipActive(false);
+      setReportModal({
+        variant: 'verification-error',
+        title: 'ZIP Packaging Failed to Start',
+        subtitle: 'Could not initialize the archive worker for export.',
+        items: [
+          {
+            path: 'archive.zip',
+            detail: err instanceof Error ? err.message : 'Worker initialization failed',
+          },
+        ],
+      });
       return;
     }
 
     const zipAddPromises: Promise<void>[] = [];
+    const expectedZipTargets: Array<{
+      itemId: string;
+      sourcePath: string;
+      targetPath: string;
+      writtenPath?: string;
+    }> = [];
+    const batchErrors = new Map<string, string>();
+    const zipWriteErrors = new Map<string, string>();
+    const verifiedConvertedIds = new Set<string>();
+
     const queueZipEntry = (
       item: ImageQueueItem,
       blob: Blob,
-      format: TargetFormat
+      format: TargetFormat,
+      isPassthrough = false
     ) => {
       if (!zipSession || cancelBatchRef.current) return;
-      const outPath = replaceExtension(item.relativePath || item.name, format);
+      const cleanSrcPath =
+        normalizeRelativePath(item.relativePath || item.name) || item.name;
+      const outPath = isPassthrough
+        ? cleanSrcPath
+        : replaceExtension(cleanSrcPath, format);
+
+      if (getParentDirectory(outPath) !== getParentDirectory(cleanSrcPath)) {
+        const msg = `Target folder invariant violation: "${cleanSrcPath}" -> "${outPath}"`;
+        zipWriteErrors.set(item.id, msg);
+        return;
+      }
+
+      const record: {
+        itemId: string;
+        sourcePath: string;
+        targetPath: string;
+        writtenPath?: string;
+      } = {
+        itemId: item.id,
+        sourcePath: cleanSrcPath,
+        targetPath: outPath,
+      };
+      expectedZipTargets.push(record);
+
       zipAddPromises.push(
-        zipSession.addFile(outPath, blob, item.sourceFile.lastModified)
+        zipSession
+          .addFile(outPath, blob, item.sourceFile.lastModified)
+          .then((writtenPath) => {
+            record.writtenPath = writtenPath;
+          })
+          .catch((err) => {
+            if (!cancelBatchRef.current) {
+              zipWriteErrors.set(
+                item.id,
+                err instanceof Error ? err.message : 'ZIP write failed'
+              );
+            }
+          })
       );
     };
 
@@ -1342,38 +1876,70 @@ export default function App() {
         if (handledIds.has(it.id)) continue;
         handledIds.add(it.id);
 
+        if (it.itemKind === 'passthrough') {
+          if (it.status === 'converted' && it.convertedBlob) {
+            packedReadyCount++;
+            verifiedConvertedIds.add(it.id);
+            queueZipEntry(it, it.convertedBlob, effectiveSettings.format, true);
+          } else {
+            pendingConvertQueue.push(it);
+            discoveredTargetCount++;
+            if (!currentFileName) currentFileName = it.name;
+            newlyQueuedIds.push(it.id);
+          }
+          continue;
+        }
+
         if (
           (it.status === 'converted' || it.status === 'warning') &&
           it.settingsSignature === sig &&
           it.convertedBlob &&
           it.convertedFormat
         ) {
-          packedReadyCount++;
-          queueZipEntry(it, it.convertedBlob, it.convertedFormat);
-        } else {
-          pendingConvertQueue.push(it);
-          discoveredTargetCount++;
-          totalPixels += Math.max(
+          const expectedW = Math.max(
             1,
-            it.width *
-              it.height *
-              effectiveSettings.resizeScale *
-              effectiveSettings.resizeScale
+            Math.round(it.width * effectiveSettings.resizeScale)
           );
-          if (!currentFileName) currentFileName = it.name;
-          newlyQueuedIds.push(it.id);
+          const expectedH = Math.max(
+            1,
+            Math.round(it.height * effectiveSettings.resizeScale)
+          );
+          if (
+            it.convertedWidth === expectedW &&
+            it.convertedHeight === expectedH &&
+            it.convertedBlob.size > 0
+          ) {
+            packedReadyCount++;
+            verifiedConvertedIds.add(it.id);
+            queueZipEntry(it, it.convertedBlob, it.convertedFormat, false);
+            continue;
+          }
         }
+
+        pendingConvertQueue.push(it);
+        discoveredTargetCount++;
+        totalPixels += Math.max(
+          1,
+          it.width *
+            it.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
+        );
+        if (!currentFileName) currentFileName = it.name;
+        newlyQueuedIds.push(it.id);
       }
 
       if (newlyQueuedIds.length > 0) {
         const queuedSet = new Set(newlyQueuedIds);
-        setItems((prev) =>
-          prev.map((it) =>
+        setItems((prev) => {
+          const next = prev.map((it) =>
             queuedSet.has(it.id)
-              ? { ...it, status: 'queued', statusMessage: undefined }
+              ? { ...it, status: 'queued' as const, statusMessage: undefined }
               : it
-          )
-        );
+          );
+          itemsRef.current = next;
+          return next;
+        });
       }
     };
 
@@ -1412,6 +1978,124 @@ export default function App() {
       });
     };
 
+    const verifyAndReportPostZip = (
+      zipRes: { entriesCount: number; writtenPaths: string[] } | null,
+      zipFatalError?: string
+    ) => {
+      const issues: ReportListItem[] = [];
+      const writtenPathSet = new Set(zipRes?.writtenPaths ?? []);
+
+      for (const it of itemsRef.current) {
+        const cleanSrcPath =
+          normalizeRelativePath(it.relativePath || it.name) || it.name;
+        const bErr = batchErrors.get(it.id);
+        if (bErr) {
+          issues.push({ path: cleanSrcPath, detail: bErr, size: it.sourceSize });
+          continue;
+        }
+        const zErr = zipWriteErrors.get(it.id);
+        if (zErr) {
+          issues.push({ path: cleanSrcPath, detail: zErr, size: it.sourceSize });
+          continue;
+        }
+
+        if (it.itemKind !== 'passthrough') {
+          const expectedW = Math.max(
+            1,
+            Math.round(it.width * effectiveSettings.resizeScale)
+          );
+          const expectedH = Math.max(
+            1,
+            Math.round(it.height * effectiveSettings.resizeScale)
+          );
+          if (!verifiedConvertedIds.has(it.id)) {
+            if (it.status === 'error') {
+              issues.push({
+                path: cleanSrcPath,
+                detail: it.statusMessage || 'Conversion failed',
+                size: it.sourceSize,
+              });
+              continue;
+            }
+            if (
+              (it.status !== 'converted' && it.status !== 'warning') ||
+              !it.convertedBlob ||
+              it.convertedBlob.size === 0 ||
+              it.settingsSignature !== sig
+            ) {
+              issues.push({
+                path: cleanSrcPath,
+                detail:
+                  it.statusMessage ||
+                  `Not converted cleanly (status: ${it.status})`,
+                size: it.sourceSize,
+              });
+              continue;
+            }
+            if (it.convertedWidth !== expectedW || it.convertedHeight !== expectedH) {
+              issues.push({
+                path: cleanSrcPath,
+                detail: `Dimension mismatch: expected ${expectedW}x${expectedH}, got ${it.convertedWidth ?? '?'}x${it.convertedHeight ?? '?'}`,
+                size: it.sourceSize,
+              });
+              continue;
+            }
+          }
+        }
+
+        const expectedRec = expectedZipTargets.find((r) => r.itemId === it.id);
+        if (!expectedRec) {
+          issues.push({
+            path: cleanSrcPath,
+            detail: 'File was not queued into the ZIP archive',
+            size: it.sourceSize,
+          });
+        } else if (zipRes) {
+          if (
+            !expectedRec.writtenPath ||
+            !writtenPathSet.has(expectedRec.writtenPath)
+          ) {
+            issues.push({
+              path: cleanSrcPath,
+              detail: `Missing in finalized ZIP archive (expected "${expectedRec.targetPath}")`,
+              size: it.sourceSize,
+            });
+          } else if (
+            getParentDirectory(expectedRec.writtenPath) !==
+            getParentDirectory(cleanSrcPath)
+          ) {
+            issues.push({
+              path: cleanSrcPath,
+              detail: `Directory mismatch in ZIP: "${expectedRec.writtenPath}"`,
+              size: it.sourceSize,
+            });
+          }
+        }
+      }
+
+      if (zipFatalError) {
+        issues.push({
+          path: 'archive.zip',
+          detail: `Archive finalization error: ${zipFatalError}`,
+        });
+      } else if (zipRes && zipRes.entriesCount < itemsRef.current.length && issues.length === 0) {
+        issues.push({
+          path: 'archive.zip',
+          detail: `Archive contains ${zipRes.entriesCount} entries for ${itemsRef.current.length} queue items`,
+        });
+      }
+
+      if (issues.length > 0) {
+        setReportModal({
+          variant: 'verification-error',
+          title: `Conversion / Export Issues (${issues.length} issue${issues.length === 1 ? '' : 's'})`,
+          subtitle:
+            'Some files were not converted or failed ZIP verification. Review the affected files below.',
+          items: issues,
+        });
+      }
+    };
+
     if (
       discoveredTargetCount === 0 &&
       !isScanningRef.current &&
@@ -1433,6 +2117,14 @@ export default function App() {
             const stamp = new Date().toISOString().slice(0, 10);
             triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
           }
+          verifyAndReportPostZip(zipRes);
+        }
+      } catch (err) {
+        if (!cancelBatchRef.current) {
+          verifyAndReportPostZip(
+            null,
+            err instanceof Error ? err.message : 'ZIP finalization failed'
+          );
         }
       } finally {
         zipSessionRef.current = null;
@@ -1468,8 +2160,11 @@ export default function App() {
     const runWorker = async () => {
       while (!cancelBatchRef.current) {
         collectNewItems();
-        const target = pendingConvertQueue.shift();
-        if (target) {
+        const queuedItem = pendingConvertQueue.shift();
+        if (queuedItem) {
+          // Read latest item object from itemsRef.current so late-arriving sidecars are always included
+          const target =
+            itemsRef.current.find((x) => x.id === queuedItem.id) ?? queuedItem;
           activeConvertWorkers++;
           currentFileName = target.name;
           updateConvertingOperation(false);
@@ -1481,8 +2176,23 @@ export default function App() {
               sig,
               'batch'
             );
-            if (res && !cancelBatchRef.current) {
-              queueZipEntry(target, res.blob, res.format);
+            if (
+              res &&
+              !res.errorMessage &&
+              (res.passthrough || res.blob.size > 0) &&
+              !cancelBatchRef.current
+            ) {
+              verifiedConvertedIds.add(target.id);
+              queueZipEntry(
+                target,
+                res.blob,
+                res.format,
+                Boolean(res.passthrough)
+              );
+            } else if (res?.errorMessage && !cancelBatchRef.current) {
+              batchErrors.set(target.id, res.errorMessage);
+            } else if (!cancelBatchRef.current) {
+              batchErrors.set(target.id, 'Conversion returned no output');
             }
           } finally {
             completed++;
@@ -1551,20 +2261,22 @@ export default function App() {
       zipSessionRef.current = null;
       isBatchZipActiveRef.current = false;
       setIsBatchZipActive(false);
-      setItems((prev) =>
-        prev.map((it) =>
+      setItems((prev) => {
+        const next = prev.map((it) =>
           it.status === 'queued' || it.status === 'converting'
             ? {
                 ...it,
                 status: it.convertedUrl
                   ? it.statusMessage
-                    ? 'warning'
-                    : 'converted'
-                  : 'idle',
+                    ? ('warning' as const)
+                    : ('converted' as const)
+                  : ('idle' as const),
               }
             : it
-        )
-      );
+        );
+        itemsRef.current = next;
+        return next;
+      });
       setOperation(IDLE_OPERATION);
       return;
     }
@@ -1584,8 +2296,14 @@ export default function App() {
         const stamp = new Date().toISOString().slice(0, 10);
         triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
       }
-    } catch {
-      // Ignore if aborted during finalization
+      verifyAndReportPostZip(zipRes);
+    } catch (err) {
+      if (!cancelBatchRef.current) {
+        verifyAndReportPostZip(
+          null,
+          err instanceof Error ? err.message : 'ZIP finalization failed'
+        );
+      }
     } finally {
       zipSessionRef.current = null;
       isBatchZipActiveRef.current = false;
@@ -1607,6 +2325,11 @@ export default function App() {
   };
 
   const handleDownloadOne = (item: ImageQueueItem) => {
+    if (item.itemKind === 'passthrough') {
+      triggerBlobDownload(item.sourceFile, item.name);
+      return;
+    }
+
     const isReady =
       (item.status === 'converted' || item.status === 'warning') &&
       item.convertedBlob &&
@@ -1633,12 +2356,16 @@ export default function App() {
   };
 
   const handleDownloadAllConverted = async () => {
-    const ready = items.filter(
-      (it) =>
+    const ready = items.filter((it) => {
+      if (it.itemKind === 'passthrough') {
+        return it.status === 'converted' && Boolean(it.convertedBlob);
+      }
+      return (
         (it.status === 'converted' || it.status === 'warning') &&
-        it.convertedBlob &&
-        it.convertedFormat
-    );
+        Boolean(it.convertedBlob) &&
+        Boolean(it.convertedFormat)
+      );
+    });
     if (ready.length === 0 || operation.active) return;
 
     setOperation({
@@ -1657,10 +2384,12 @@ export default function App() {
 
       for (let i = 0; i < ready.length; i++) {
         const item = ready[i];
-        const outPath = replaceExtension(
-          item.relativePath || item.name,
-          item.convertedFormat!
-        );
+        const cleanSrcPath =
+          normalizeRelativePath(item.relativePath || item.name) || item.name;
+        const outPath =
+          item.itemKind === 'passthrough'
+            ? cleanSrcPath
+            : replaceExtension(cleanSrcPath, item.convertedFormat!);
         await zipSession.addFile(
           outPath,
           item.convertedBlob!,
@@ -1681,6 +2410,18 @@ export default function App() {
         const stamp = new Date().toISOString().slice(0, 10);
         triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
       }
+    } catch (err) {
+      setReportModal({
+        variant: 'verification-error',
+        title: 'ZIP Archive Creation Failed',
+        subtitle: 'An error occurred while packing the converted files.',
+        items: [
+          {
+            path: 'archive.zip',
+            detail: err instanceof Error ? err.message : 'ZIP write error',
+          },
+        ],
+      });
     } finally {
       zipSessionRef.current = null;
       setOperation(IDLE_OPERATION);
@@ -1695,6 +2436,17 @@ export default function App() {
   const storageSummary = useMemo(
     () => computeStorageSummary(items, settings, estimatedBpp, isEstimating),
     [items, settings, estimatedBpp, isEstimating]
+  );
+
+  const totalProcessedCount = useMemo(
+    () =>
+      items.filter((it) =>
+        it.itemKind === 'passthrough'
+          ? it.status === 'converted' && Boolean(it.convertedBlob)
+          : (it.status === 'converted' || it.status === 'warning') &&
+            Boolean(it.convertedBlob)
+      ).length,
+    [items]
   );
 
   const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
@@ -1774,7 +2526,11 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/png,image/jpeg,image/webp,image/avif,text/plain,.png,.jpg,.jpeg,.webp,.avif,.txt"
+        accept={
+          settings.copyUnsupportedFiles
+            ? undefined
+            : 'image/png,image/jpeg,image/webp,image/avif,text/plain,.png,.jpg,.jpeg,.webp,.avif,.txt'
+        }
         onChange={handleFileInputChange}
         className="hidden"
       />
@@ -1794,7 +2550,7 @@ export default function App() {
       <TopBar
         operation={operation}
         totalItems={items.length}
-        convertedCount={storageSummary.convertedCount}
+        convertedCount={totalProcessedCount}
         onAddFilesClick={() => fileInputRef.current?.click()}
         onAddFolderClick={() => folderInputRef.current?.click()}
         onClearQueue={handleClearQueue}
@@ -1867,6 +2623,7 @@ export default function App() {
             (operation.active && operation.kind !== 'scanning')
           }
           thumbnailSize={settings.thumbnailSize}
+          copyUnsupportedFiles={settings.copyUnsupportedFiles}
           storageSummary={storageSummary}
           isCollapsed={leftPanelCollapsed}
           onToggleCollapse={() =>
@@ -1884,6 +2641,7 @@ export default function App() {
           onThumbnailSizeChange={(thumbnailSize) =>
             setSettings((prev) => ({ ...prev, thumbnailSize }))
           }
+          onCopyUnsupportedFilesChange={handleToggleCopyUnsupportedFiles}
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}
@@ -1902,6 +2660,7 @@ export default function App() {
             setSettings((prev) => ({ ...prev, splitDirection }))
           }
           onConvertSingle={handleConvertSingle}
+          onDownloadOne={handleDownloadOne}
           onOpenMetadata={() => setMetadataModalOpen(true)}
         />
 
@@ -1945,12 +2704,18 @@ export default function App() {
       )}
 
       {/* Metadata Inspector Modal */}
-      {metadataModalOpen && (
+      {metadataModalOpen && selectedItem?.itemKind !== 'passthrough' && (
         <MetadataModal
           item={selectedItem}
           onClose={() => setMetadataModalOpen(false)}
         />
       )}
+
+      {/* Floating Scrollable Skipped / Conversion Verification Modal */}
+      <ReportModal
+        report={reportModal}
+        onClose={() => setReportModal(null)}
+      />
     </div>
   );
 }

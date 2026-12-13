@@ -88,6 +88,7 @@ export interface CompressionSettings {
   gpuId?: string;
   thumbnailSize: ThumbnailSize;
   splitDirection: SplitDirection;
+  copyUnsupportedFiles: boolean;
 }
 
 export type ConversionStatus =
@@ -98,8 +99,17 @@ export type ConversionStatus =
   | 'warning'
   | 'error';
 
+export type QueueItemKind = 'image' | 'passthrough';
+
+export interface ReportListItem {
+  path: string;
+  detail: string;
+  size?: number;
+}
+
 export interface ImageQueueItem {
   id: string;
+  itemKind?: QueueItemKind;
   name: string;
   relativePath: string;
   sourceFile: File;

@@ -69,37 +69,59 @@ export type ZipWorkerRequest =
 
 export type ZipWorkerResponse =
   | { id: number; type: 'init'; ok: true }
-  | { id: number; type: 'add'; ok: true; entriesCount: number }
-  | { id: number; type: 'finalize'; ok: true; blob: Blob; entriesCount: number }
+  | { id: number; type: 'add'; ok: true; entriesCount: number; writtenPath: string }
+  | {
+      id: number;
+      type: 'finalize';
+      ok: true;
+      blob: Blob;
+      entriesCount: number;
+      writtenPaths: string[];
+    }
   | { id: number; type: 'abort'; ok: true }
   | { id: number; type: ZipWorkerRequest['type']; ok: false; error: string };
 
 let chunks: Uint8Array[] = [];
 let cdRecords: CdRecord[] = [];
 let usedPaths = new Set<string>();
+let writtenPaths: string[] = [];
 let currentOffset = 0;
 
 function resetState(): void {
   chunks = [];
   cdRecords = [];
   usedPaths = new Set<string>();
+  writtenPaths = [];
   currentOffset = 0;
 }
 
+function normalizeZipPath(rawPath: string): string {
+  const replaced = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts: string[] = [];
+  for (const seg of replaced.split('/')) {
+    if (!seg || seg === '.' || seg === '..') continue;
+    parts.push(seg);
+  }
+  return parts.join('/') || 'image.bin';
+}
+
 function deduplicatePath(rawPath: string): string {
-  const clean = rawPath.replace(/^\/+/, '') || 'image.bin';
+  const clean = normalizeZipPath(rawPath);
   if (!usedPaths.has(clean)) {
     usedPaths.add(clean);
     return clean;
   }
-  const dot = clean.lastIndexOf('.');
-  const stem = dot > 0 ? clean.slice(0, dot) : clean;
-  const ext = dot > 0 ? clean.slice(dot) : '';
+  const lastSlash = clean.lastIndexOf('/');
+  const dir = lastSlash >= 0 ? clean.slice(0, lastSlash + 1) : '';
+  const base = lastSlash >= 0 ? clean.slice(lastSlash + 1) : clean;
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
   let counter = 2;
-  while (usedPaths.has(`${stem} (${counter})${ext}`)) {
+  while (usedPaths.has(`${dir}${stem} (${counter})${ext}`)) {
     counter++;
   }
-  const unique = `${stem} (${counter})${ext}`;
+  const unique = `${dir}${stem} (${counter})${ext}`;
   usedPaths.add(unique);
   return unique;
 }
@@ -152,6 +174,7 @@ self.onmessage = (event: MessageEvent<ZipWorkerRequest>) => {
         dosDate,
         localHeaderOffset: currentOffset,
       });
+      writtenPaths.push(uniquePath);
 
       chunks.push(lfh, data);
       currentOffset += lfh.length + data.length;
@@ -161,6 +184,7 @@ self.onmessage = (event: MessageEvent<ZipWorkerRequest>) => {
         type: 'add',
         ok: true,
         entriesCount: cdRecords.length,
+        writtenPath: uniquePath,
       };
       (self as unknown as Worker).postMessage(res);
       return;
@@ -214,6 +238,7 @@ self.onmessage = (event: MessageEvent<ZipWorkerRequest>) => {
         { type: 'application/zip' }
       );
       const entriesCount = cdRecords.length;
+      const finalWrittenPaths = [...writtenPaths];
       resetState();
 
       const res: ZipWorkerResponse = {
@@ -222,6 +247,7 @@ self.onmessage = (event: MessageEvent<ZipWorkerRequest>) => {
         ok: true,
         blob,
         entriesCount,
+        writtenPaths: finalWrittenPaths,
       };
       (self as unknown as Worker).postMessage(res);
     }

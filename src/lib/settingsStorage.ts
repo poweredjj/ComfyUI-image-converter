@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   gpuId: undefined,
   thumbnailSize: 's',
   splitDirection: 'vertical',
+  copyUnsupportedFiles: false,
 };
 
 export function loadSettings(): CompressionSettings {
@@ -129,6 +130,7 @@ export function loadSettings(): CompressionSettings {
         parsed.splitDirection === 'single'
           ? parsed.splitDirection
           : DEFAULT_SETTINGS.splitDirection,
+      copyUnsupportedFiles: Boolean(parsed.copyUnsupportedFiles),
     };
   } catch {
     return DEFAULT_SETTINGS;

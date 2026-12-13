@@ -117,7 +117,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span className="text-[#8E97A4] truncate">
                   {totalItems === 0
                     ? 'Idle · Drop ComfyUI images or folders to begin'
-                    : `Ready · ${totalItems} ${totalItems === 1 ? 'image' : 'images'} queued · ${convertedCount} converted`}
+                    : `Ready · ${totalItems} ${totalItems === 1 ? 'file' : 'files'} queued · ${convertedCount} converted`}
                 </span>
                 <span className="font-mono text-[#8E97A4] shrink-0">
                   {totalItems > 0

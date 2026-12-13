@@ -4,6 +4,7 @@ import {
 } from '../lib/comfyMetadata';
 import {
   convertComfyImageCore,
+  type ConvertExpectedIdentity,
   detectComputeCapabilitiesCore,
   generateThumbnailCore,
   generateThumbnailFromBitmapCore,
@@ -23,6 +24,7 @@ export type WorkerRequest =
       file: File;
       metadata: ComfyMetadata;
       settings: CompressionSettings;
+      expected?: ConvertExpectedIdentity;
     }
   | {
       id: number;
@@ -58,6 +60,7 @@ export type WorkerResponse =
         format: CompressionSettings['format'];
         metadataVerified: boolean;
         warningMessage?: string;
+        correlationId?: string;
       };
     }
   | {
@@ -109,7 +112,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const payload = await convertComfyImageCore(
         msg.file,
         msg.metadata,
-        msg.settings
+        msg.settings,
+        msg.expected
       );
       const response: WorkerResponse = {
         id: msg.id,
