@@ -708,11 +708,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
           <p className="text-[11px] text-[#8E97A4] leading-relaxed">
             {settings.format === 'avif' &&
-              'Embeds workflow and prompt JSON inside an ISOBMFF Exif box (converting A1111 tags into a ComfyUI graph + UserComment EXIF). Dragging output onto ComfyUI restores the node graph.'}
+              'Preserves workflow, prompt JSON, and A1111 parameters 1:1 inside an ISOBMFF Exif box (Make/Model + UserComment/ImageDescription). Dragging output onto ComfyUI restores the exact source metadata behavior.'}
             {settings.format === 'png' &&
-              'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI exports.'}
+              'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI and A1111 exports 1:1.'}
             {settings.format === 'jpeg' &&
-              'Embeds Prompt & Workflow in JPEG APP1 EXIF tags. Note: JPEG APP1 has a 64 KB limit—very large workflows will trigger a warning.'}
+              'Embeds Prompt, Workflow, and A1111 parameters in JPEG APP1 EXIF tags. Note: JPEG APP1 has a 64 KB limit—very large metadata will trigger a warning.'}
           </p>
         </div>
       </div>
