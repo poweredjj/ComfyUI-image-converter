@@ -1530,17 +1530,44 @@ export default function App() {
       if (next.format !== settings.format) {
         discardAllConverted();
       }
+      if (next.recompressAvif !== settings.recompressAvif) {
+        setSettings(next);
+        void handleToggleRecompressAvif(next.recompressAvif);
+        return;
+      }
       setSettings(next);
     },
-    [settings.format, discardAllConverted]
+    [
+      settings.format,
+      settings.recompressAvif,
+      discardAllConverted,
+      handleToggleRecompressAvif,
+    ]
   );
 
   const handleResetSettings = useCallback(() => {
     if (DEFAULT_SETTINGS.format !== settings.format) {
       discardAllConverted();
     }
-    setSettings(DEFAULT_SETTINGS);
-  }, [settings.format, discardAllConverted]);
+    const nextSettings: CompressionSettings = {
+      ...DEFAULT_SETTINGS,
+      thumbnailSize: settings.thumbnailSize,
+      splitDirection: settings.splitDirection,
+      copyUnsupportedFiles: settings.copyUnsupportedFiles,
+    };
+    setSettings(nextSettings);
+    if (nextSettings.recompressAvif !== settings.recompressAvif) {
+      void handleToggleRecompressAvif(nextSettings.recompressAvif);
+    }
+  }, [
+    settings.format,
+    settings.thumbnailSize,
+    settings.splitDirection,
+    settings.copyUnsupportedFiles,
+    settings.recompressAvif,
+    discardAllConverted,
+    handleToggleRecompressAvif,
+  ]);
 
   const convertItemWithSettings = useCallback(
     async (
