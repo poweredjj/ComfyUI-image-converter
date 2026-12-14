@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import {
   CheckCircle2,
   Columns2,
+  Compass,
   Download,
   File as FileIcon,
   FileCode2,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
 import type { ImageQueueItem, SplitDirection } from '../types/converter';
+import { ImageNavigator } from './ImageNavigator';
 
 interface SideBySideComparatorProps {
   item: ImageQueueItem | null;
@@ -47,6 +49,13 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const [checkerboard, setCheckerboard] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [holdingBefore, setHoldingBefore] = useState(false);
+  const [showNavigator, setShowNavigator] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('comfy-navigator-open') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const dragRef = useRef<{
     active: boolean;
@@ -238,6 +247,49 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const handleOneToOne = () => {
     applyZoomAtCenter(1);
   };
+
+  const handleToggleNavigator = () => {
+    setShowNavigator((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('comfy-navigator-open', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleNavigatorPanChange = useCallback((nextPan: { x: number; y: number }) => {
+    setZoomMode('custom');
+    setPan(nextPan);
+  }, []);
+
+  const handleNavigatorZoomChange = useCallback(
+    (nextScale: number, focusImgPoint?: { x: number; y: number }) => {
+      const clamped = Math.max(0.05, Math.min(16, nextScale));
+      if (focusImgPoint) {
+        setZoomMode('custom');
+        setScale(clamped);
+        setPan({
+          x: paneSize.width / 2 - focusImgPoint.x * clamped,
+          y: paneSize.height / 2 - focusImgPoint.y * clamped,
+        });
+        return;
+      }
+      const cx = paneSize.width / 2;
+      const cy = paneSize.height / 2;
+      const imgX = (cx - pan.x) / scale;
+      const imgY = (cy - pan.y) / scale;
+      setZoomMode('custom');
+      setScale(clamped);
+      setPan({
+        x: cx - imgX * clamped,
+        y: cy - imgY * clamped,
+      });
+    },
+    [paneSize.width, paneSize.height, pan.x, pan.y, scale]
+  );
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!item) return;
@@ -471,16 +523,36 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
 
         {/* Row 2: Fixed-height Non-Wrapping Comparator Controls */}
-        <div className="h-10 px-4 flex items-center justify-between gap-2 overflow-hidden">
-          <button
-            type="button"
-            onClick={onOpenMetadata}
-            className="px-2.5 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#232934] border border-[#2A303C] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            title="Inspect extracted ComfyUI workflow & prompt metadata"
-          >
-            <FileCode2 className="w-3.5 h-3.5 text-[#4A9EFF]" />
-            Metadata
-          </button>
+        <div className="h-10 px-3 flex items-center justify-between gap-2 overflow-x-auto">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenMetadata}
+              className="px-2 py-1 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#232934] border border-[#2A303C] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              title="Inspect extracted ComfyUI workflow & prompt metadata"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-[#4A9EFF]" />
+              Metadata
+            </button>
+            <button
+              type="button"
+              onClick={handleToggleNavigator}
+              aria-pressed={showNavigator}
+              className={`px-2 py-1 text-xs font-medium border rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                showNavigator
+                  ? 'bg-[#4A9EFF]/15 border-[#4A9EFF]/60 text-[#93C5FD]'
+                  : 'bg-[#1A1E26] hover:bg-[#232934] border-[#2A303C] text-[#E6EAF0]'
+              }`}
+              title="Toggle Photoshop-style Navigator minimap for zooming and independent panning"
+            >
+              <Compass
+                className={`w-3.5 h-3.5 ${
+                  showNavigator ? 'text-[#EF4444]' : 'text-[#4A9EFF]'
+                }`}
+              />
+              Navigator
+            </button>
+          </div>
 
           <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
             <button
@@ -634,7 +706,8 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
       </div>
 
-      {/* Synchronized Split Panes or Single Hold-to-Compare Pane */}
+      {/* Synchronized Split Panes or Single Hold-to-Compare Pane + Optional Floating Navigator */}
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
       {splitDirection === 'single' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
@@ -907,6 +980,33 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           </div>
         </div>
       )}
+
+        {showNavigator && (
+          <ImageNavigator
+            imageUrl={item.sourceUrl}
+            imageName={item.name}
+            imgWidth={imgWidth}
+            imgHeight={imgHeight}
+            paneWidth={paneSize.width}
+            paneHeight={paneSize.height}
+            scale={scale}
+            pan={pan}
+            zoomMode={zoomMode}
+            checkerboard={checkerboard}
+            onPanChange={handleNavigatorPanChange}
+            onZoomChange={handleNavigatorZoomChange}
+            onFit={handleFit}
+            onClose={() => {
+              setShowNavigator(false);
+              try {
+                localStorage.setItem('comfy-navigator-open', '0');
+              } catch {
+                // ignore
+              }
+            }}
+          />
+        )}
+      </div>
 
       {/* Subtle Bottom Helper Strip */}
       <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between gap-3 overflow-hidden text-[11px] text-[#6B7482]">

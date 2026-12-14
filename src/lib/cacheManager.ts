@@ -64,6 +64,7 @@ export interface BrowserCacheAudit {
 const UI_SETTINGS_KEYS = new Set([
   'comfy-panel-left-collapsed',
   'comfy-panel-right-collapsed',
+  'comfy-navigator-open',
 ]);
 
 function measureStorageStringBytes(key: string, val: string): number {
