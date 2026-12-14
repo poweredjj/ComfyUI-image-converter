@@ -115,7 +115,6 @@ export interface CompressionSettings {
   png: PngSettings;
   recompressAvif: boolean;
   diskCollisionPolicy: DiskCollisionPolicy;
-  resizeScale: 1 | 0.75 | 0.5;
   concurrency: number;
   useMaxConcurrency: boolean;
   engine: ComputeEngine;

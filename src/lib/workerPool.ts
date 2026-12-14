@@ -491,14 +491,8 @@ export async function convertImageInWorker(
       );
     }
     if (expected.expectedWidth && expected.expectedHeight) {
-      const expectedOutW = Math.max(
-        1,
-        Math.round(expected.expectedWidth * settings.resizeScale)
-      );
-      const expectedOutH = Math.max(
-        1,
-        Math.round(expected.expectedHeight * settings.resizeScale)
-      );
+      const expectedOutW = Math.max(1, expected.expectedWidth);
+      const expectedOutH = Math.max(1, expected.expectedHeight);
       if (payload.width !== expectedOutW || payload.height !== expectedOutH) {
         throw new Error(
           `Output dimension mismatch for ${file.name}: expected ${expectedOutW}x${expectedOutH}, got ${payload.width}x${payload.height}`

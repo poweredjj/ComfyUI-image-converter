@@ -1648,14 +1648,8 @@ export default function App() {
       });
 
       try {
-        const expectedOutW = Math.max(
-          1,
-          Math.round(item.width * activeSettings.resizeScale)
-        );
-        const expectedOutH = Math.max(
-          1,
-          Math.round(item.height * activeSettings.resizeScale)
-        );
+        const expectedOutW = Math.max(1, item.width);
+        const expectedOutH = Math.max(1, item.height);
         const expectedSrcPath =
           normalizeRelativePath(item.relativePath || item.name) || item.name;
 
@@ -1906,15 +1900,7 @@ export default function App() {
     let completed = 0;
     const total = targets.length;
     const totalPixels = targets.reduce(
-      (sum, it) =>
-        sum +
-        Math.max(
-          1,
-          it.width *
-            it.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        ),
+      (sum, it) => sum + Math.max(1, it.width * it.height),
       0
     );
     let completedPixels = 0;
@@ -1986,13 +1972,7 @@ export default function App() {
           batchErrors.set(target.id, 'Conversion did not produce an output');
         }
         completed++;
-        completedPixels += Math.max(
-          1,
-          target.width *
-            target.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        );
+        completedPixels += Math.max(1, target.width * target.height);
 
         const { elapsedSeconds, etaSeconds } = computeTiming();
         setOperation((prev) => ({
@@ -2055,14 +2035,8 @@ export default function App() {
           continue;
         }
 
-        const expectedW = Math.max(
-          1,
-          Math.round(it.width * effectiveSettings.resizeScale)
-        );
-        const expectedH = Math.max(
-          1,
-          Math.round(it.height * effectiveSettings.resizeScale)
-        );
+        const expectedW = Math.max(1, it.width);
+        const expectedH = Math.max(1, it.height);
 
         if (it.status === 'error') {
           issues.push({
@@ -2245,14 +2219,8 @@ export default function App() {
           it.convertedBlob &&
           it.convertedFormat
         ) {
-          const expectedW = Math.max(
-            1,
-            Math.round(it.width * effectiveSettings.resizeScale)
-          );
-          const expectedH = Math.max(
-            1,
-            Math.round(it.height * effectiveSettings.resizeScale)
-          );
+          const expectedW = Math.max(1, it.width);
+          const expectedH = Math.max(1, it.height);
           if (
             it.convertedWidth === expectedW &&
             it.convertedHeight === expectedH &&
@@ -2267,13 +2235,7 @@ export default function App() {
 
         pendingConvertQueue.push(it);
         discoveredTargetCount++;
-        totalPixels += Math.max(
-          1,
-          it.width *
-            it.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        );
+        totalPixels += Math.max(1, it.width * it.height);
         if (!currentFileName) currentFileName = it.name;
         newlyQueuedIds.push(it.id);
       }
@@ -2349,14 +2311,8 @@ export default function App() {
         }
 
         if (it.itemKind !== 'passthrough') {
-          const expectedW = Math.max(
-            1,
-            Math.round(it.width * effectiveSettings.resizeScale)
-          );
-          const expectedH = Math.max(
-            1,
-            Math.round(it.height * effectiveSettings.resizeScale)
-          );
+          const expectedW = Math.max(1, it.width);
+          const expectedH = Math.max(1, it.height);
           if (!verifiedConvertedIds.has(it.id)) {
             if (it.status === 'error') {
               issues.push({
@@ -2545,13 +2501,7 @@ export default function App() {
             }
           } finally {
             completed++;
-            completedPixels += Math.max(
-              1,
-              target.width *
-                target.height *
-                effectiveSettings.resizeScale *
-                effectiveSettings.resizeScale
-            );
+            completedPixels += Math.max(1, target.width * target.height);
             activeConvertWorkers--;
             currentFileName = target.name;
             updateConvertingOperation(false);
@@ -2909,15 +2859,7 @@ export default function App() {
     let completed = 0;
     const total = targets.length;
     const totalPixels = targets.reduce(
-      (sum, it) =>
-        sum +
-        Math.max(
-          1,
-          it.width *
-            it.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        ),
+      (sum, it) => sum + Math.max(1, it.width * it.height),
       0
     );
     let completedPixels = 0;
@@ -3057,13 +2999,7 @@ export default function App() {
         }
 
         completed++;
-        completedPixels += Math.max(
-          1,
-          target.width *
-            target.height *
-            effectiveSettings.resizeScale *
-            effectiveSettings.resizeScale
-        );
+        completedPixels += Math.max(1, target.width * target.height);
         const { elapsedSeconds, etaSeconds } = computeTiming();
         setOperation((prev) => ({
           ...prev,

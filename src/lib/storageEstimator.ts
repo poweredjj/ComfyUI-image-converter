@@ -64,8 +64,7 @@ export function computeStorageSummary(
     }
 
     const scaledPixels =
-      Math.max(1, Math.round(item.width * settings.resizeScale)) *
-      Math.max(1, Math.round(item.height * settings.resizeScale));
+      Math.max(1, item.width) * Math.max(1, item.height);
     const metaBytes = item.metadata.totalMetadataBytes;
     const predictedBytes = Math.round(
       scaledPixels * estimatedBpp + metaBytes + containerOverhead
@@ -76,9 +75,7 @@ export function computeStorageSummary(
   if (imageItems.length === 0) {
     const genericSourceBytes = 1_850_000;
     const genericMetaBytes = 18_000;
-    const scaledPixels =
-      Math.round(1024 * settings.resizeScale) *
-      Math.round(1024 * settings.resizeScale);
+    const scaledPixels = 1024 * 1024;
     estimatedTotalSourceBytes = genericSourceBytes;
     estimatedTotalOutputBytes = Math.round(
       scaledPixels * estimatedBpp + genericMetaBytes + containerOverhead

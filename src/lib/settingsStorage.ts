@@ -31,7 +31,6 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   },
   recompressAvif: false,
   diskCollisionPolicy: 'rename',
-  resizeScale: 1,
   concurrency: getInitialCpuDefaultConcurrency(),
   useMaxConcurrency: false,
   engine: 'gpu',
@@ -113,12 +112,6 @@ export function loadSettings(): CompressionSettings {
       recompressAvif: Boolean(parsed.recompressAvif),
       diskCollisionPolicy:
         parsed.diskCollisionPolicy === 'overwrite' ? 'overwrite' : 'rename',
-      resizeScale:
-        parsed.resizeScale === 1 ||
-        parsed.resizeScale === 0.75 ||
-        parsed.resizeScale === 0.5
-          ? parsed.resizeScale
-          : DEFAULT_SETTINGS.resizeScale,
       concurrency: clampedConc,
       useMaxConcurrency: Boolean(parsed.useMaxConcurrency),
       engine:
@@ -187,6 +180,5 @@ export function getSettingsSignature(settings: CompressionSettings): string {
     gpuId: settings.gpuId,
     avif: settings.avif,
     png: settings.png,
-    resizeScale: settings.resizeScale,
   });
 }

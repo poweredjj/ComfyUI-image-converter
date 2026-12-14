@@ -1078,7 +1078,6 @@ async function encodeCanvasWithWebCodecsAv1(
 
 export async function decodeFileToImageDataWorkerSafe(
   file: File,
-  resizeScale: number,
   expected?: ConvertExpectedIdentity
 ): Promise<{ imageData: ImageData; width: number; height: number }> {
   const bitmap = await createImageBitmap(file);
@@ -1093,8 +1092,8 @@ export async function decodeFileToImageDataWorkerSafe(
       `Source dimension mismatch for ${file.name}: expected ${expected.expectedWidth}x${expected.expectedHeight}, got ${actual}`
     );
   }
-  const targetWidth = Math.max(1, Math.round(bitmap.width * resizeScale));
-  const targetHeight = Math.max(1, Math.round(bitmap.height * resizeScale));
+  const targetWidth = Math.max(1, bitmap.width);
+  const targetHeight = Math.max(1, bitmap.height);
 
   if (typeof OffscreenCanvas !== 'undefined') {
     const canvas = new OffscreenCanvas(targetWidth, targetHeight);
@@ -1102,10 +1101,6 @@ export async function decodeFileToImageDataWorkerSafe(
     if (!ctx) {
       bitmap.close();
       throw new Error('Unable to acquire OffscreenCanvas 2D context');
-    }
-    if (resizeScale !== 1) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
     }
     ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
     bitmap.close();
@@ -1120,10 +1115,6 @@ export async function decodeFileToImageDataWorkerSafe(
   if (!ctx) {
     bitmap.close();
     throw new Error('Unable to acquire 2D canvas context');
-  }
-  if (resizeScale !== 1) {
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
   }
   ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
   bitmap.close();
@@ -1243,8 +1234,8 @@ async function prepareFastGpuIsolatedCanvas(
       `Source dimension mismatch for ${sourceFile.name}: expected ${expected.expectedWidth}x${expected.expectedHeight}, got ${actual}`
     );
   }
-  const width = Math.max(1, Math.round(bitmap.width * settings.resizeScale));
-  const height = Math.max(1, Math.round(bitmap.height * settings.resizeScale));
+  const width = Math.max(1, bitmap.width);
+  const height = Math.max(1, bitmap.height);
   const powerPref: 'high-performance' | 'low-power' =
     settings.gpuId === 'low-power' ? 'low-power' : 'high-performance';
 
@@ -1356,7 +1347,6 @@ export async function convertComfyImageCore(
     if (refImageData) return refImageData;
     const decoded = await decodeFileToImageDataWorkerSafe(
       sourceFile,
-      settings.resizeScale,
       expected
     );
     width = decoded.width;
@@ -1626,7 +1616,6 @@ export async function measureSampleBytesPerPixelCore(
     // Keep estimation sample snappy even when user sets max AVIF effort (speed 0)
     const fastSampleSettings: CompressionSettings = {
       ...settings,
-      resizeScale: 1,
       avif: { ...settings.avif, speed: Math.max(settings.avif.speed, 6) },
     };
     sampleBytes = await encodeRawImageDataCore(sample, fastSampleSettings);
