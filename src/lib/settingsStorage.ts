@@ -18,7 +18,6 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   format: 'avif',
   avif: {
     crf: 18,
-    speed: 0, // Effort 10/10 (max compression)
     subsample: '420',
     lossless: false,
     qualityMode: 'manual',
@@ -73,12 +72,6 @@ export function loadSettings(): CompressionSettings {
         ? Math.max(0, Math.min(63, Math.round(rawCrf)))
         : DEFAULT_SETTINGS.avif.crf;
 
-    const rawSpeed = parsed?.avif?.speed;
-    const clampedSpeed =
-      typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)
-        ? Math.max(0, Math.min(9, Math.round(rawSpeed)))
-        : DEFAULT_SETTINGS.avif.speed;
-
     const rawTargetSsim = parsed?.avif?.targetSsim;
     const clampedTargetSsim =
       typeof rawTargetSsim === 'number' && Number.isFinite(rawTargetSsim)
@@ -97,10 +90,10 @@ export function loadSettings(): CompressionSettings {
           ? parsed.format
           : 'avif', // Migrate removed 'jpeg' target cleanly to 'avif'
       avif: {
-        ...DEFAULT_SETTINGS.avif,
-        ...(parsed.avif || {}),
         crf: clampedCrf,
-        speed: clampedSpeed,
+        subsample:
+          parsed?.avif?.subsample === '444' ? '444' : '420',
+        lossless: Boolean(parsed?.avif?.lossless),
         qualityMode:
           parsed?.avif?.qualityMode === 'targetSsim' ? 'targetSsim' : 'manual',
         targetSsim: clampedTargetSsim,

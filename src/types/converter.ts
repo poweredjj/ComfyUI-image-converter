@@ -96,7 +96,6 @@ export interface ComfyMetadata {
 
 export interface AvifSettings {
   crf: number; // 0..63 (lower = higher quality, default 18)
-  speed: number; // 0..9 internal libaom speed (0 = effort 10 max compression, 9 = effort 1 fastest)
   subsample: '420' | '444';
   lossless: boolean;
   qualityMode: QualityMode;

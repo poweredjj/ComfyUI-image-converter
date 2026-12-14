@@ -464,7 +464,6 @@ export default function App() {
     settings.format,
     settings.engine,
     settings.avif.crf,
-    settings.avif.speed,
     settings.avif.subsample,
     settings.avif.lossless,
     settings.avif.qualityMode,

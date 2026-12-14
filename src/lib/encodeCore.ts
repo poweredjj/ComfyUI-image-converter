@@ -1169,16 +1169,19 @@ async function encodeViaCanvasFallback(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+const MAX_AVIF_SPEED = 0; // Maximum encoder effort (10/10) for highest quality/compression
+
 export async function encodeRawImageDataCore(
   imageData: ImageData,
-  settings: CompressionSettings
+  settings: CompressionSettings,
+  speedOverride?: number
 ): Promise<Uint8Array> {
   if (settings.format === 'avif') {
     const mappedQuality = avifCrfToQuality(settings.avif.crf);
     try {
       const buffer = await encodeAvif(imageData, {
         quality: settings.avif.lossless ? 100 : mappedQuality,
-        speed: settings.avif.speed,
+        speed: speedOverride ?? MAX_AVIF_SPEED,
         subsample: settings.avif.subsample === '444' || settings.avif.lossless ? 3 : 1,
         lossless: settings.avif.lossless,
         bitDepth: 8,
@@ -1261,7 +1264,8 @@ async function encodeIsolatedCanvas(
   isolatedCanvas: OffscreenCanvas,
   width: number,
   height: number,
-  settings: CompressionSettings
+  settings: CompressionSettings,
+  speedOverride?: number
 ): Promise<Uint8Array | null> {
   if (settings.format === 'png') {
     return encodeViaOffscreenBlobStrict(isolatedCanvas, 'image/png');
@@ -1282,7 +1286,7 @@ async function encodeIsolatedCanvas(
       height,
       settings.avif.crf,
       settings.avif.subsample,
-      settings.avif.speed
+      speedOverride ?? MAX_AVIF_SPEED
     );
     if (webCodecsAvif) return webCodecsAvif;
     return null;
@@ -1363,7 +1367,7 @@ export async function convertComfyImageCore(
   if (isAutoCrf) {
     const refData = await ensureRefImageData();
     const targetSsim = Math.max(0.9, Math.min(0.999, settings.avif.targetSsim));
-    const probeSpeed = Math.max(settings.avif.speed, 6);
+    const probeSpeed = 6;
     const probeCache = new Map<
       number,
       { bytes: Uint8Array; ssim: number; psnr: number; usedExactSpeed: boolean }
@@ -1375,15 +1379,21 @@ export async function convertComfyImageCore(
         avif: {
           ...settings.avif,
           crf,
-          speed: useExactSpeed ? settings.avif.speed : probeSpeed,
         },
       };
+      const targetSpeed = useExactSpeed ? MAX_AVIF_SPEED : probeSpeed;
       let bytes: Uint8Array | null = null;
       if (gpuPrep) {
-        bytes = await encodeIsolatedCanvas(gpuPrep.canvas, width, height, probeSettings);
+        bytes = await encodeIsolatedCanvas(
+          gpuPrep.canvas,
+          width,
+          height,
+          probeSettings,
+          targetSpeed
+        );
       }
       if (!bytes) {
-        bytes = await encodeRawImageDataCore(refData, probeSettings);
+        bytes = await encodeRawImageDataCore(refData, probeSettings, targetSpeed);
       }
       const decodedProbe = await decodeEncodedBytesToRgba(
         bytes,
@@ -1398,7 +1408,7 @@ export async function convertComfyImageCore(
         bytes,
         ssim: metrics.ssim,
         psnr: metrics.psnr,
-        usedExactSpeed: useExactSpeed || settings.avif.speed >= 6,
+        usedExactSpeed: useExactSpeed,
       };
     };
 
@@ -1606,19 +1616,15 @@ export async function measureSampleBytesPerPixelCore(
             SAMPLE_SIZE,
             settings.avif.crf,
             settings.avif.subsample,
-            Math.max(settings.avif.speed, 6)
+            6
           ));
       }
     }
   }
 
   if (!sampleBytes) {
-    // Keep estimation sample snappy even when user sets max AVIF effort (speed 0)
-    const fastSampleSettings: CompressionSettings = {
-      ...settings,
-      avif: { ...settings.avif, speed: Math.max(settings.avif.speed, 6) },
-    };
-    sampleBytes = await encodeRawImageDataCore(sample, fastSampleSettings);
+    // Keep estimation sample snappy while real exports always encode at MAX_AVIF_SPEED (0)
+    sampleBytes = await encodeRawImageDataCore(sample, settings, 6);
   }
 
   const payloadBytes = Math.max(256, sampleBytes.length - 350);

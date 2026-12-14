@@ -46,9 +46,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     onChange({ ...settings, format });
   };
 
-  // Map internal speed (0 best .. 9 fastest) to user-friendly Effort (1 fastest .. 10 best)
-  const effortValue = Math.max(1, Math.min(10, 10 - settings.avif.speed));
-
   const gpuAdapters = capabilities?.gpuAdapters ?? [];
   const selectedGpu =
     gpuAdapters.find((g) => g.id === settings.gpuId) ?? gpuAdapters[0];
@@ -405,36 +402,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 )}
               </div>
             )}
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-[#8E97A4]">Encoder Effort</span>
-                <span className="font-mono text-[#E6EAF0]">
-                  {effortValue}/10
-                </span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={10}
-                step={1}
-                value={effortValue}
-                onChange={(e) =>
-                  onChange({
-                    ...settings,
-                    avif: {
-                      ...settings.avif,
-                      speed: Math.max(0, Math.min(9, 10 - Number(e.target.value))),
-                    },
-                  })
-                }
-                className="w-full studio-slider"
-              />
-              <div className="flex justify-between text-[10px] text-[#6B7482]">
-                <span>1 (Fast Batch)</span>
-                <span>10 (Max Compression)</span>
-              </div>
-            </div>
 
             {!settings.avif.lossless && (
               <div className="space-y-2">
