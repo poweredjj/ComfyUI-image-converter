@@ -334,7 +334,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     <input
                       type="range"
                       min={0.95}
-                      max={0.996}
+                      max={0.999}
                       step={0.001}
                       value={settings.avif.targetSsim}
                       onChange={(e) =>

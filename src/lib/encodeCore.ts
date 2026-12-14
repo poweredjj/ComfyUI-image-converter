@@ -1373,8 +1373,8 @@ export async function convertComfyImageCore(
       };
     };
 
-    // Bounded binary search over CRF [6..44] (max 6 probes) to find largest CRF meeting targetSsim
-    let low = 6;
+    // Bounded binary search over CRF [1..44] (max 6 probes) to find largest CRF meeting targetSsim
+    let low = 1;
     let high = 44;
     let bestPassingCrf: number | null = null;
     let probes = 0;
@@ -1392,7 +1392,7 @@ export async function convertComfyImageCore(
       }
     }
 
-    chosenCrf = bestPassingCrf ?? 6;
+    chosenCrf = bestPassingCrf ?? 1;
     const cached = probeCache.get(chosenCrf);
     if (cached && cached.usedExactSpeed) {
       rawEncoded = cached.bytes;
