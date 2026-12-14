@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, FolderPlus, Upload, X } from 'lucide-react';
 import { CacheModal } from './components/CacheModal';
+import { CreditsModal } from './components/CreditsModal';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
 import { ReportModal, type NoticeReportState } from './components/ReportModal';
@@ -251,6 +252,7 @@ export default function App() {
   const [operation, setOperation] = useState<OperationState>(IDLE_OPERATION);
   const [metadataModalOpen, setMetadataModalOpen] = useState(false);
   const [cacheModalOpen, setCacheModalOpen] = useState(false);
+  const [creditsModalOpen, setCreditsModalOpen] = useState(false);
   const [cacheAudit, setCacheAudit] = useState<BrowserCacheAudit | null>(null);
   const [isRefreshingCacheAudit, setIsRefreshingCacheAudit] = useState(false);
   const [cacheActionNote, setCacheActionNote] = useState<string | null>(null);
@@ -377,7 +379,7 @@ export default function App() {
   // Keyboard navigation (ArrowUp / ArrowDown) across queue list
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (metadataModalOpen || cacheModalOpen) return;
+      if (metadataModalOpen || cacheModalOpen || creditsModalOpen) return;
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
 
@@ -411,7 +413,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [metadataModalOpen, cacheModalOpen]);
+  }, [metadataModalOpen, cacheModalOpen, creditsModalOpen]);
 
   // Persist compression settings to localStorage whenever changed
   useEffect(() => {
@@ -2749,6 +2751,7 @@ export default function App() {
         onClearQueue={handleClearQueue}
         onCancelOperation={handleCancelOperation}
         onOpenCachePanel={() => setCacheModalOpen(true)}
+        onOpenCreditsPanel={() => setCreditsModalOpen(true)}
       />
 
       {dropNotice && (
@@ -2918,6 +2921,12 @@ export default function App() {
         onClearCache={() => void executeClearWorkingCache('manual')}
         onResetSavedSettings={() => void handleResetSavedSettings()}
         onClose={() => setCacheModalOpen(false)}
+      />
+
+      {/* Credits, GitHub Source & GPL-3.0 License Modal */}
+      <CreditsModal
+        open={creditsModalOpen}
+        onClose={() => setCreditsModalOpen(false)}
       />
 
       {/* Floating Scrollable Skipped / Conversion Verification Modal */}

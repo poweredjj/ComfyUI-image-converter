@@ -1,5 +1,5 @@
 import React from 'react';
-import { Database, FolderPlus, ImagePlus, Trash2, X } from 'lucide-react';
+import { Database, FolderPlus, ImagePlus, Info, Trash2, X } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
 import type { OperationState } from '../types/converter';
 
@@ -13,6 +13,7 @@ interface TopBarProps {
   onClearQueue: () => void;
   onCancelOperation: () => void;
   onOpenCachePanel: () => void;
+  onOpenCreditsPanel: () => void;
 }
 
 function formatDurationCompact(totalSec: number): string {
@@ -36,6 +37,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onClearQueue,
   onCancelOperation,
   onOpenCachePanel,
+  onOpenCreditsPanel,
 }) => {
   const pct =
     operation.total > 0
@@ -177,6 +179,15 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className="font-mono text-[11px] text-[#8E97A4]">
             {formatBytes(cacheBytes)}
           </span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenCreditsPanel}
+          className="px-2.5 py-1.5 text-xs font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#222833] border border-[#2A303C] rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer"
+          title="Credits, GitHub source, ComfyUI attribution & GPL-3.0 license"
+        >
+          <Info className="w-3.5 h-3.5 text-[#4A9EFF]" />
+          <span>Credits</span>
         </button>
         {totalItems > 0 && (
           <button
