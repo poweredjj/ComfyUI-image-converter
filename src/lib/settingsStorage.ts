@@ -15,18 +15,11 @@ function getInitialCpuDefaultConcurrency(): number {
 }
 
 export const DEFAULT_SETTINGS: CompressionSettings = {
-  format: 'avif',
   avif: {
     crf: 18,
     subsample: '420',
-    lossless: false,
     qualityMode: 'manual',
     targetSsim: 0.985,
-  },
-  png: {
-    mode: 'lossless',
-    maxColors: 256,
-    stripNonComfyChunks: false,
   },
   recompressAvif: false,
   diskCollisionPolicy: 'rename',
@@ -85,22 +78,13 @@ export function loadSettings(): CompressionSettings {
         : DEFAULT_SETTINGS.concurrency;
 
     return {
-      format:
-        parsed.format === 'avif' || parsed.format === 'png'
-          ? parsed.format
-          : 'avif', // Migrate removed 'jpeg' target cleanly to 'avif'
       avif: {
         crf: clampedCrf,
         subsample:
           parsed?.avif?.subsample === '444' ? '444' : '420',
-        lossless: Boolean(parsed?.avif?.lossless),
         qualityMode:
           parsed?.avif?.qualityMode === 'targetSsim' ? 'targetSsim' : 'manual',
         targetSsim: clampedTargetSsim,
-      },
-      png: {
-        ...DEFAULT_SETTINGS.png,
-        ...(parsed.png || {}),
       },
       recompressAvif: Boolean(parsed.recompressAvif),
       diskCollisionPolicy:
@@ -168,10 +152,9 @@ export function clearAllSettingsStorage(): void {
 
 export function getSettingsSignature(settings: CompressionSettings): string {
   return JSON.stringify({
-    format: settings.format,
+    format: 'avif',
     engine: settings.engine,
     gpuId: settings.gpuId,
     avif: settings.avif,
-    png: settings.png,
   });
 }

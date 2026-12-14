@@ -42,7 +42,7 @@ export function computeStorageSummary(
   let estimatedTotalSourceBytes = 0;
   let estimatedTotalOutputBytes = 0;
 
-  const containerOverhead = settings.format === 'avif' ? 650 : 250;
+  const containerOverhead = 650;
 
   const imageItems = items.filter((it) => it.itemKind !== 'passthrough');
 
@@ -107,6 +107,6 @@ export function computeStorageSummary(
     estimatedDeltaPercent,
     estimatedBpp,
     isEstimating,
-    sampleFormat: settings.format,
+    sampleFormat: 'avif',
   };
 }

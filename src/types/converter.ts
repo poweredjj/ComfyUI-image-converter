@@ -1,4 +1,4 @@
-export type TargetFormat = 'avif' | 'png';
+export type TargetFormat = 'avif';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
 export type ThumbnailSize = 's' | 'm' | 'l';
 export type SplitDirection = 'vertical' | 'horizontal' | 'wipe' | 'single';
@@ -9,7 +9,7 @@ export type DiffAmplification = 'off' | 1 | 4 | 12;
 
 export interface QualityMetrics {
   ssim: number; // 0..1 perceptual structural similarity
-  psnr: number; // dB (Infinity capped at 99.9 in UI when lossless)
+  psnr: number; // dB (capped at 99.9 in UI)
   chosenCrf?: number; // present when Auto-CRF picked a CRF
 }
 
@@ -97,21 +97,12 @@ export interface ComfyMetadata {
 export interface AvifSettings {
   crf: number; // 0..63 (lower = higher quality, default 18)
   subsample: '420' | '444';
-  lossless: boolean;
   qualityMode: QualityMode;
   targetSsim: number; // e.g. 0.985
 }
 
-export interface PngSettings {
-  mode: 'lossless' | 'quantized';
-  maxColors: number; // 16..256 when quantized
-  stripNonComfyChunks: boolean;
-}
-
 export interface CompressionSettings {
-  format: TargetFormat;
   avif: AvifSettings;
-  png: PngSettings;
   recompressAvif: boolean;
   diskCollisionPolicy: DiskCollisionPolicy;
   concurrency: number;

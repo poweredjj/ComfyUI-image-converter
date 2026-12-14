@@ -16,6 +16,7 @@ import type {
   ComputeCapabilities,
   QualityMetrics,
   SourceFormat,
+  TargetFormat,
 } from '../types/converter';
 
 export type WorkerRequest =
@@ -58,7 +59,7 @@ export type WorkerResponse =
         mimeType: string;
         width: number;
         height: number;
-        format: CompressionSettings['format'];
+        format: TargetFormat;
         metadataVerified: boolean;
         qualityMetrics?: QualityMetrics;
         warningMessage?: string;

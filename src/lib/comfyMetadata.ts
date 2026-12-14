@@ -2641,39 +2641,13 @@ export function verifyConvertedMetadata1To1(
   }
 
   const expectedTs = resolveCanonicalTimestamps(source.timestamps);
-  if (targetFormat === 'png') {
-    if (expectedTs.pngTime) {
-      const actual = target.timestamps?.pngTime;
-      if (
-        !actual ||
-        actual.year !== expectedTs.pngTime.year ||
-        actual.month !== expectedTs.pngTime.month ||
-        actual.day !== expectedTs.pngTime.day ||
-        actual.hour !== expectedTs.pngTime.hour ||
-        actual.minute !== expectedTs.pngTime.minute ||
-        actual.second !== expectedTs.pngTime.second
-      ) {
-        mismatches.push('png-tIME');
-      }
-    }
-    if (expectedTs.exifDateTime) {
-      if (
-        target.timestamps?.exifDateTime !== expectedTs.exifDateTime ||
-        target.timestamps?.exifDateTimeOriginal !== expectedTs.exifDateTimeOriginal ||
-        target.timestamps?.exifDateTimeDigitized !== expectedTs.exifDateTimeDigitized
-      ) {
-        mismatches.push('exif-dates');
-      }
-    }
-  } else {
-    if (expectedTs.exifDateTime) {
-      if (
-        target.timestamps?.exifDateTime !== expectedTs.exifDateTime ||
-        target.timestamps?.exifDateTimeOriginal !== expectedTs.exifDateTimeOriginal ||
-        target.timestamps?.exifDateTimeDigitized !== expectedTs.exifDateTimeDigitized
-      ) {
-        mismatches.push('exif-dates');
-      }
+  if (expectedTs.exifDateTime) {
+    if (
+      target.timestamps?.exifDateTime !== expectedTs.exifDateTime ||
+      target.timestamps?.exifDateTimeOriginal !== expectedTs.exifDateTimeOriginal ||
+      target.timestamps?.exifDateTimeDigitized !== expectedTs.exifDateTimeDigitized
+    ) {
+      mismatches.push('exif-dates');
     }
   }
 

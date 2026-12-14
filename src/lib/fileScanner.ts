@@ -899,19 +899,90 @@ export async function pickDirectoryHandle(
   return dir;
 }
 
+export interface DiskScanError {
+  path: string;
+  detail: string;
+}
+
+export function formatDiskAccessError(
+  err: unknown,
+  targetPath: string,
+  action: string
+): string {
+  const errName =
+    err instanceof Error
+      ? err.name
+      : typeof err === 'object' && err !== null && 'name' in err
+        ? String((err as { name: unknown }).name)
+        : 'Error';
+  const errMsg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : String(err);
+  const lower = `${errName} ${errMsg}`.toLowerCase();
+  const relLen = targetPath.length;
+
+  if (
+    errName === 'NotFoundError' ||
+    lower.includes('max_path') ||
+    lower.includes('enametoolong') ||
+    lower.includes('path too long')
+  ) {
+    const extraHint =
+      relLen >= 110 || targetPath.includes('_converted')
+        ? ` (relative path ${relLen} chars; Windows 260-char MAX_PATH limit likely exceeded — try moving the folder closer to drive root or shortening filenames)`
+        : ' (possible Windows 260-char MAX_PATH limit if parent folders are deep, or file was moved/deleted)';
+    return `Failed to ${action}${extraHint}. [${errName}: ${errMsg}]`;
+  }
+
+  if (
+    errName === 'NoModificationAllowedError' ||
+    errName === 'NotReadableError' ||
+    errName === 'InvalidStateError' ||
+    errName === 'InvalidModificationError' ||
+    lower.includes('lock') ||
+    lower.includes('in use') ||
+    lower.includes('sharing violation') ||
+    lower.includes('busy') ||
+    lower.includes('read-only')
+  ) {
+    return `Failed to ${action}: file or folder is locked by another application (image viewer, Explorer preview, ComfyUI, antivirus) or marked read-only. [${errName}: ${errMsg}]`;
+  }
+
+  if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+    return `Failed to ${action}: browser or OS permission denied. [${errName}: ${errMsg}]`;
+  }
+
+  if (errName === 'QuotaExceededError') {
+    return `Failed to ${action}: insufficient disk space available. [${errName}: ${errMsg}]`;
+  }
+
+  return `Failed to ${action} [${errName}: ${errMsg}]`;
+}
+
 export interface DiskScanOptions {
   recompressAvif: boolean;
   onFile: (discovered: DiscoveredFile) => void;
   onTextFile: (discovered: DiscoveredFile) => void;
   onSkippedAvif?: (relativePath: string) => void;
+  onError?: (error: DiskScanError) => void;
   signal?: AbortSignal;
 }
 
 export async function scanDiskDirectoryRW(
   rootDirHandle: DiskDirHandleRW,
   options: DiskScanOptions
-): Promise<{ skippedAvifCount: number }> {
+): Promise<{ skippedAvifCount: number; scanErrors: DiskScanError[] }> {
   let skippedAvifCount = 0;
+  const scanErrors: DiskScanError[] = [];
+
+  const recordError = (path: string, detail: string) => {
+    const entry: DiskScanError = { path, detail };
+    scanErrors.push(entry);
+    options.onError?.(entry);
+  };
 
   const walk = async (
     dirHandle: DiskDirHandleRW,
@@ -919,22 +990,32 @@ export async function scanDiskDirectoryRW(
   ): Promise<void> => {
     if (options.signal?.aborted) return;
 
-    const iterable =
-      typeof dirHandle.values === 'function'
-        ? dirHandle.values()
-        : typeof dirHandle.entries === 'function'
-          ? (async function* () {
-              for await (const [, child] of dirHandle.entries!()) {
-                yield child;
-              }
-            })()
-          : null;
-    if (!iterable) return;
-
+    const dirLabel = parentRel || dirHandle.name || '(root)';
     const children: FileSystemHandle[] = [];
-    for await (const child of iterable) {
-      if (options.signal?.aborted) return;
-      children.push(child);
+
+    try {
+      const iterable =
+        typeof dirHandle.values === 'function'
+          ? dirHandle.values()
+          : typeof dirHandle.entries === 'function'
+            ? (async function* () {
+                for await (const [, child] of dirHandle.entries!()) {
+                  yield child;
+                }
+              })()
+            : null;
+      if (!iterable) return;
+
+      for await (const child of iterable) {
+        if (options.signal?.aborted) return;
+        children.push(child);
+      }
+    } catch (err) {
+      recordError(
+        dirLabel,
+        formatDiskAccessError(err, dirLabel, 'open/list folder')
+      );
+      return;
     }
 
     // Read .txt sidecars before images, and directories after files
@@ -967,10 +1048,17 @@ export async function scanDiskDirectoryRW(
 
       if (child.kind === 'file') {
         const fileHandle = child as DiskHandleRW;
+        const fallbackRel = parentRel
+          ? `${parentRel}/${child.name}`
+          : child.name;
         let file: File;
         try {
           file = await fileHandle.getFile();
-        } catch {
+        } catch (err) {
+          recordError(
+            fallbackRel,
+            formatDiskAccessError(err, fallbackRel, 'read file from disk')
+          );
           continue;
         }
         if (options.signal?.aborted) return;
@@ -999,7 +1087,7 @@ export async function scanDiskDirectoryRW(
   };
 
   await walk(rootDirHandle, '');
-  return { skippedAvifCount };
+  return { skippedAvifCount, scanErrors };
 }
 
 async function entryExistsInDir(
@@ -1039,9 +1127,16 @@ async function resolveUniqueNameInDir(
 
 async function writeBlobToFileHandle(
   handle: DiskHandleRW,
-  blob: Blob
+  blob: Blob,
+  displayPath: string
 ): Promise<void> {
-  const writable = await handle.createWritable();
+  let writable: FileSystemWritableFileStream;
+  try {
+    writable = await handle.createWritable();
+  } catch (err) {
+    throw new Error(formatDiskAccessError(err, displayPath, 'open file for writing'));
+  }
+
   try {
     await writable.write(blob);
     await writable.close();
@@ -1051,13 +1146,21 @@ async function writeBlobToFileHandle(
     } catch {
       // ignore abort error
     }
-    throw err;
+    throw new Error(formatDiskAccessError(err, displayPath, 'write file to disk'));
   }
-  const verified = await handle.getFile();
-  if (verified.size !== blob.size) {
-    throw new Error(
-      `Disk write verification failed for "${handle.name}": expected ${blob.size} B, wrote ${verified.size} B`
-    );
+
+  try {
+    const verified = await handle.getFile();
+    if (verified.size !== blob.size) {
+      throw new Error(
+        `Disk write verification failed for "${displayPath}": expected ${blob.size} B, wrote ${verified.size} B`
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Disk write verification failed')) {
+      throw err;
+    }
+    throw new Error(formatDiskAccessError(err, displayPath, 'verify written file on disk'));
   }
 }
 
@@ -1090,23 +1193,40 @@ export async function writeConvertedItemInPlace(params: {
   );
   if (!rwGranted) {
     throw new Error(
-      `Read/write permission denied for directory containing "${relativePath}"`
+      `Read/write permission denied for directory containing "${relativePath}". Original file was NOT modified.`
     );
   }
 
+  const parentRel = getParentDirectory(relativePath);
+  const convertedDirRel = parentRel ? `${parentRel}/_converted` : '_converted';
+
   // 1. Create or open <dir>/_converted/
-  const convertedDir = (await parentDirHandle.getDirectoryHandle('_converted', {
-    create: true,
-  })) as DiskDirHandleRW;
+  let convertedDir: DiskDirHandleRW;
+  try {
+    convertedDir = (await parentDirHandle.getDirectoryHandle('_converted', {
+      create: true,
+    })) as DiskDirHandleRW;
+  } catch (err) {
+    throw new Error(
+      `${formatDiskAccessError(err, convertedDirRel, 'create _converted backup folder')} Original file was NOT modified.`
+    );
+  }
 
   // 2. Determine backup filename in _converted/
   const backupFileName =
     collisionPolicy === 'rename'
       ? await resolveUniqueNameInDir(convertedDir, sourceFile.name)
       : sourceFile.name;
+  const backupPath = parentRel
+    ? `${parentRel}/_converted/${backupFileName}`
+    : `_converted/${backupFileName}`;
+  const outFileName = replaceExtension(sourceFile.name, targetFormat);
+  const outputPath = parentRel ? `${parentRel}/${outFileName}` : outFileName;
 
   // 3. Move original into _converted/ (prefer native FileSystemFileHandle.move(), fallback to verified copy + delete)
   let moved = false;
+  let movedBackupHandle: DiskHandleRW | null = null;
+
   if (typeof fileHandle.move === 'function') {
     try {
       await fileHandle.move(convertedDir, backupFileName);
@@ -1120,33 +1240,87 @@ export async function writeConvertedItemInPlace(params: {
         );
       }
       moved = true;
+      movedBackupHandle = checkHandle;
     } catch {
       moved = false;
     }
   }
 
   if (!moved) {
-    const freshSrc = await fileHandle.getFile().catch(() => sourceFile);
-    const backupHandle = (await convertedDir.getFileHandle(backupFileName, {
-      create: true,
-    })) as DiskHandleRW;
-    await writeBlobToFileHandle(backupHandle, freshSrc);
-    // Only delete original entry after verified backup copy succeeded
-    await parentDirHandle.removeEntry(fileHandle.name);
+    // Re-read live file from disk handle without falling back to stale memory reference,
+    // so missing/locked/MAX_PATH source files are detected before writing anything.
+    let freshSrc: File;
+    try {
+      freshSrc = await fileHandle.getFile();
+    } catch (err) {
+      throw new Error(
+        `${formatDiskAccessError(err, relativePath, 'access original file before backup')} Original file was NOT modified.`
+      );
+    }
+
+    let backupHandle: DiskHandleRW;
+    try {
+      backupHandle = (await convertedDir.getFileHandle(backupFileName, {
+        create: true,
+      })) as DiskHandleRW;
+    } catch (err) {
+      throw new Error(
+        `${formatDiskAccessError(err, backupPath, 'create backup file in _converted')} Original file was NOT modified.`
+      );
+    }
+
+    try {
+      await writeBlobToFileHandle(backupHandle, freshSrc, backupPath);
+    } catch (err) {
+      await convertedDir.removeEntry(backupFileName).catch(() => {});
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`${reason} Original file was NOT modified.`);
+    }
+
+    // Only delete original entry after verified backup copy succeeded.
+    // If removing the original fails (e.g. file locked by another process), roll back the backup copy.
+    try {
+      await parentDirHandle.removeEntry(fileHandle.name);
+      movedBackupHandle = backupHandle;
+    } catch (err) {
+      await convertedDir.removeEntry(backupFileName).catch(() => {});
+      throw new Error(
+        `${formatDiskAccessError(err, relativePath, 'move original file (could not remove source)')} Backup copy was rolled back; original file was left untouched.`
+      );
+    }
   }
 
   // 4. Write converted output directly into parentDirHandle
-  const outFileName = replaceExtension(sourceFile.name, targetFormat);
-  const outHandle = (await parentDirHandle.getFileHandle(outFileName, {
-    create: true,
-  })) as DiskHandleRW;
-  await writeBlobToFileHandle(outHandle, outputBlob);
+  try {
+    const outHandle = (await parentDirHandle.getFileHandle(outFileName, {
+      create: true,
+    })) as DiskHandleRW;
+    await writeBlobToFileHandle(outHandle, outputBlob, outputPath);
+  } catch (err) {
+    // Best-effort restore original from _converted/ back to its original slot if writing converted output failed
+    let restored = false;
+    if (movedBackupHandle && typeof movedBackupHandle.move === 'function') {
+      try {
+        await movedBackupHandle.move(parentDirHandle, sourceFile.name);
+        restored = true;
+      } catch {
+        restored = false;
+      }
+    }
+    const reason =
+      err instanceof Error
+        ? err.message.startsWith('Failed to ') ||
+          err.message.startsWith('Disk write verification failed')
+          ? err.message
+          : formatDiskAccessError(err, outputPath, 'write converted file')
+        : formatDiskAccessError(err, outputPath, 'write converted file');
+    throw new Error(
+      restored
+        ? `${reason} Original file was restored to its source folder.`
+        : `${reason} Note: original file remains safely backed up at "${backupPath}".`
+    );
+  }
 
-  const parentRel = getParentDirectory(relativePath);
-  const backupPath = parentRel
-    ? `${parentRel}/_converted/${backupFileName}`
-    : `_converted/${backupFileName}`;
-  const outputPath = parentRel ? `${parentRel}/${outFileName}` : outFileName;
   return { backupPath, outputPath };
 }
 
@@ -1160,15 +1334,31 @@ export async function exportBlobToFolderTree(
   const fileName = parts.pop() || 'image.avif';
 
   let currentDir = rootDirHandle;
+  let walkedPath = '';
   for (const seg of parts) {
-    currentDir = (await currentDir.getDirectoryHandle(seg, {
-      create: true,
-    })) as DiskDirHandleRW;
+    walkedPath = walkedPath ? `${walkedPath}/${seg}` : seg;
+    try {
+      currentDir = (await currentDir.getDirectoryHandle(seg, {
+        create: true,
+      })) as DiskDirHandleRW;
+    } catch (err) {
+      throw new Error(
+        formatDiskAccessError(err, walkedPath, 'create output subfolder')
+      );
+    }
   }
 
-  const outHandle = (await currentDir.getFileHandle(fileName, {
-    create: true,
-  })) as DiskHandleRW;
-  await writeBlobToFileHandle(outHandle, blob);
+  let outHandle: DiskHandleRW;
+  try {
+    outHandle = (await currentDir.getFileHandle(fileName, {
+      create: true,
+    })) as DiskHandleRW;
+  } catch (err) {
+    throw new Error(
+      formatDiskAccessError(err, clean, 'create output file')
+    );
+  }
+
+  await writeBlobToFileHandle(outHandle, blob, clean);
   return clean;
 }

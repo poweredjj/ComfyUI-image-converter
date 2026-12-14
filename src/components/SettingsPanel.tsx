@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Cpu,
   Database,
+  Info,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
@@ -13,7 +14,6 @@ import type {
   CompressionSettings,
   ComputeCapabilities,
   StorageSummary,
-  TargetFormat,
 } from '../types/converter';
 
 interface SettingsPanelProps {
@@ -41,10 +41,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onReset,
   onOpenCachePanel,
 }) => {
-  const setFormat = (format: TargetFormat) => {
-    if (isBusy) return;
-    onChange({ ...settings, format });
-  };
 
   const gpuAdapters = capabilities?.gpuAdapters ?? [];
   const selectedGpu =
@@ -84,7 +80,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           title="Expand Compression Settings panel"
         >
           <span className="[writing-mode:vertical-rl] text-[11px] font-medium tracking-wide uppercase">
-            Settings ({settings.format.toUpperCase()})
+            Settings (AVIF)
           </span>
         </button>
       </aside>
@@ -121,35 +117,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5 min-h-0">
-        {/* Output Format Switcher */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <label className="font-medium text-[#8E97A4]">
-              Output Format
-            </label>
-            <span className="text-[10px] font-mono text-[#6B7482]">
-              PNG → AVIF Focus
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-            {(['avif', 'png'] as TargetFormat[]).map((fmt) => {
-              const active = settings.format === fmt;
-              return (
-                <button
-                  key={fmt}
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => setFormat(fmt)}
-                  className={`py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
-                    active
-                      ? 'bg-[#4A9EFF] text-[#0B0E14]'
-                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-                  }`}
-                >
-                  {fmt.toUpperCase()}
-                </button>
-              );
-            })}
+        {/* Target Format Notice */}
+        <div className="rounded-lg border border-[#263549] bg-[#101824] px-3 py-2.5 flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-[#4A9EFF] shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium text-[#E6EAF0]">
+              Output Format: AVIF
+            </p>
+            <p className="text-[11px] text-[#8E97A4] leading-relaxed">
+              All files will be converted to lossy AVIF to minimize file size while preserving ComfyUI workflows.
+            </p>
           </div>
         </div>
 
@@ -209,7 +186,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   ? 'bg-[#252C38] text-[#E6EAF0]'
                   : 'text-[#8E97A4] hover:text-[#E6EAF0]'
               }`}
-              title="Use deterministic CPU WebAssembly encoders (libaom, UPNG)"
+              title="Use deterministic CPU WebAssembly encoder (libaom AVIF)"
             >
               <Cpu className="w-3.5 h-3.5" />
               CPU (WASM)
@@ -256,9 +233,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           <p className="text-[10px] text-[#6B7482] leading-relaxed">
             {settings.engine === 'gpu'
-              ? settings.format === 'avif' &&
-                !settings.avif.lossless &&
-                !capabilities?.hasWebCodecsAv1 &&
+              ? !capabilities?.hasWebCodecsAv1 &&
                 !capabilities?.hasNativeAvifBlob
                 ? `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2'} active. Browser lacks WebCodecs AV1; AVIF uses WASM fallback.`
                 : `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2 GPU'} scaling & hardware/native codecs active.`
@@ -267,25 +242,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
 
         {/* AVIF Controls */}
-        {settings.format === 'avif' && (
-          <div className="space-y-4">
-            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
-              <span>Lossless AVIF</span>
-              <input
-                type="checkbox"
-                checked={settings.avif.lossless}
-                onChange={(e) =>
-                  onChange({
-                    ...settings,
-                    avif: { ...settings.avif, lossless: e.target.checked },
-                  })
-                }
-                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
-              />
-            </label>
-
-            {!settings.avif.lossless && (
-              <div className="space-y-3">
+        <div className="space-y-4">
+          <div className="space-y-3">
                 <div className="space-y-1.5">
                   <span className="block text-xs text-[#8E97A4]">
                     Quality Mode
@@ -357,7 +315,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       className="w-full studio-slider"
                     />
                     <div className="flex justify-between text-[10px] text-[#6B7482]">
-                      <span>0 (Lossless)</span>
+                      <span>0 (Max Quality)</span>
                       <span>18 (Default)</span>
                       <span>63 (Smallest)</span>
                     </div>
@@ -401,58 +359,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </div>
                 )}
               </div>
-            )}
 
-            {!settings.avif.lossless && (
-              <div className="space-y-2">
-                <span className="block text-xs text-[#8E97A4]">
-                  Chroma Subsampling
-                </span>
-                <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...settings,
-                        avif: { ...settings.avif, subsample: '420' },
-                      })
-                    }
-                    className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                      settings.avif.subsample === '420'
-                        ? 'bg-[#252C38] text-[#E6EAF0]'
-                        : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-                    }`}
-                  >
-                    4:2:0 (Compact)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChange({
-                        ...settings,
-                        avif: { ...settings.avif, subsample: '444' },
-                      })
-                    }
-                    className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                      settings.avif.subsample === '444'
-                        ? 'bg-[#252C38] text-[#E6EAF0]'
-                        : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-                    }`}
-                  >
-                    4:4:4 (Sharp)
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* PNG Controls */}
-        {settings.format === 'png' && (
-          <div className="space-y-4">
             <div className="space-y-2">
               <span className="block text-xs text-[#8E97A4]">
-                Compression Mode
+                Chroma Subsampling
               </span>
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
                 <button
@@ -460,83 +370,36 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   onClick={() =>
                     onChange({
                       ...settings,
-                      png: { ...settings.png, mode: 'lossless' },
+                      avif: { ...settings.avif, subsample: '420' },
                     })
                   }
                   className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    settings.png.mode === 'lossless'
+                    settings.avif.subsample === '420'
                       ? 'bg-[#252C38] text-[#E6EAF0]'
                       : 'text-[#8E97A4] hover:text-[#E6EAF0]'
                   }`}
                 >
-                  Lossless
+                  4:2:0 (Compact)
                 </button>
                 <button
                   type="button"
                   onClick={() =>
                     onChange({
                       ...settings,
-                      png: { ...settings.png, mode: 'quantized' },
+                      avif: { ...settings.avif, subsample: '444' },
                     })
                   }
                   className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    settings.png.mode === 'quantized'
+                    settings.avif.subsample === '444'
                       ? 'bg-[#252C38] text-[#E6EAF0]'
                       : 'text-[#8E97A4] hover:text-[#E6EAF0]'
                   }`}
                 >
-                  Quantized
+                  4:4:4 (Sharp)
                 </button>
               </div>
             </div>
-
-            {settings.png.mode === 'quantized' && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#8E97A4]">Palette Colors</span>
-                  <span className="font-mono text-[#E6EAF0]">
-                    {settings.png.maxColors}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={32}
-                  max={256}
-                  step={16}
-                  value={settings.png.maxColors}
-                  onChange={(e) =>
-                    onChange({
-                      ...settings,
-                      png: {
-                        ...settings.png,
-                        maxColors: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full studio-slider"
-                />
-              </div>
-            )}
-
-            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
-              <span>Strip Non-Comfy Ancillary Chunks</span>
-              <input
-                type="checkbox"
-                checked={settings.png.stripNonComfyChunks}
-                onChange={(e) =>
-                  onChange({
-                    ...settings,
-                    png: {
-                      ...settings.png,
-                      stripNonComfyChunks: e.target.checked,
-                    },
-                  })
-                }
-                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
-              />
-            </label>
           </div>
-        )}
 
         {/* Shared Resize, AVIF Policy & Disk Backup Conflict */}
         <div className="pt-4 border-t border-[#222832] space-y-4">
@@ -714,10 +577,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <span>ComfyUI Workflow Preservation</span>
           </div>
           <p className="text-[11px] leading-relaxed text-[#8E97A4]">
-            {settings.format === 'avif' &&
-              'Preserves workflow, prompt JSON, and A1111 parameters 1:1 inside an ISOBMFF Exif box (and adds a ComfyUI-compatible workflow bridge for A1111-only sources so dropping AVIF into ComfyUI loads the workflow).'}
-            {settings.format === 'png' &&
-              'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI and A1111 exports 1:1.'}
+            Preserves workflow, prompt JSON, and A1111 parameters 1:1 inside an ISOBMFF Exif box (and adds a ComfyUI-compatible workflow bridge for A1111-only sources so dropping AVIF into ComfyUI loads the workflow).
           </p>
         </div>
       </div>

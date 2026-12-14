@@ -2,7 +2,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
-A local, browser-based batch image converter tailored for **ComfyUI** and **Automatic1111** AI-generated images. Focused on **PNG → AVIF** (with PNG optimization support), it converts large folders of PNG, JPEG, WebP, and AVIF images while preserving workflows, prompts, generation parameters, timestamps, and folder structures — **100% client-side with zero uploads**.
+A local, browser-based batch image converter tailored for **ComfyUI** and **Automatic1111** AI-generated images. Focused on lossy **AVIF** conversion, it compresses large folders of PNG, JPEG, WebP, and AVIF images while preserving workflows, prompts, generation parameters, timestamps, and folder structures — **100% client-side with zero uploads**.
 
 **Repository:** <https://github.com/poweredjj/ComfyUI-image-converter>
 
@@ -14,7 +14,7 @@ A local, browser-based batch image converter tailored for **ComfyUI** and **Auto
 2. **Inspect & Compare (`Wipe`, `Diff`, `Navigator`)** — Compare original vs. converted outputs using `Vertical`, `Horizontal`, interactive `Wipe` curtain, or `Single` views, toggle the amplified `Diff` pixel-error overlay (`4× / 12× / 1×`), inspect live perceptual **SSIM / PSNR** quality scores, and pan zoomed details with the Photoshop-style **Navigator**.
 3. **Manual CRF or Auto-CRF (SSIM Floor)** — Encode AVIF manually by CRF or let **Auto-CRF** binary-search the smallest file meeting your target perceptual SSIM floor (default `0.985`). Optional **Recompress AVIF** toggle (off by default) skips or treats existing `.avif` files as unsupported so you don't accidentally re-encode already compressed assets.
 4. **Sidecar Metadata Enrichment** — Automatically pairs `.txt` / `.info` metadata files with matching images when embedded chunks are missing.
-5. **Hardware & Multi-Thread Encoding** — Supports GPU acceleration (WebGL2 scaling + WebCodecs hardware AV1 where available) and multi-threaded CPU WebAssembly encoders (`libaom`, `UPNG`).
+5. **Hardware & Multi-Thread Encoding** — Supports GPU acceleration (WebGL2 scaling + WebCodecs hardware AV1 where available) and multi-threaded CPU WebAssembly encoding (`libaom` at maximum effort).
 6. **Direct Folder Export or ZIP** — Save directly into a target folder without archiving (**Save to Folder**), run in-place disk conversion (**Convert in Place (`_converted`)**), or export a fast, uncompressed (`STORE`) `.zip` archive retaining original folder paths.
 7. **Privacy & Automatic Cache Cleanup** — Everything runs locally inside your browser. Temporary converted blobs, thumbnails, and idle Web Worker WASM buffers can be inspected and cleared anytime in the **Cache** panel and automatically expire after **24 hours**.
 
@@ -50,7 +50,7 @@ npm run lint
 ## Credits & Acknowledgements
 
 - **ComfyUI & ComfyUI Frontend:** <https://github.com/Comfy-Org/ComfyUI> · <https://github.com/Comfy-Org/ComfyUI_frontend> · <https://www.comfy.org>
-- **Codecs & Libraries:** `@jsquash/avif` (libaom), `upng-js`, `pako`, `jszip`, React, Tailwind CSS, and Lucide Icons.
+- **Codecs & Libraries:** `@jsquash/avif` (libaom), `pako`, `jszip`, React, Tailwind CSS, and Lucide Icons.
 
 ---
 

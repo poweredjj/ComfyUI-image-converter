@@ -23,9 +23,11 @@ import {
   captureDataTransferSnapshot,
   type CapturedDataTransferSnapshot,
   type DiscoveredFile,
+  type DiskScanError,
   ensureDirectoryPermission,
   exportBlobToFolderTree,
   findSidecarsWithPathsForImage,
+  formatDiskAccessError,
   getParentDirectory,
   isAvifFile,
   isFileSystemAccessAvailable,
@@ -302,6 +304,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const linkedDiskRootHandleRef = useRef<DiskDirHandleRW | null>(null);
+  const diskScanIssuesRef = useRef<ReportListItem[]>([]);
   const cancelBatchRef = useRef<boolean>(false);
   const scanAbortRef = useRef<AbortController | null>(null);
   const zipSessionRef = useRef<ZipStreamSession | null>(null);
@@ -461,16 +464,12 @@ export default function App() {
       window.clearTimeout(timer);
     };
   }, [
-    settings.format,
     settings.engine,
+    settings.gpuId,
     settings.avif.crf,
     settings.avif.subsample,
-    settings.avif.lossless,
     settings.avif.qualityMode,
     settings.avif.targetSsim,
-    settings.png.mode,
-    settings.png.maxColors,
-    settings.png.stripNonComfyChunks,
   ]);
 
   // Revoke object URLs on unmount
@@ -536,6 +535,7 @@ export default function App() {
       const batchUnsupportedRaw: DiscoveredFile[] = [];
       const batchTextRaw: DiscoveredFile[] = [];
       const readErrors: string[] = [];
+      const readErrorItems: ReportListItem[] = [];
       let discoveredCount = 0;
       let inspectedCount = 0;
       let addedCount = 0;
@@ -690,12 +690,27 @@ export default function App() {
                 flushUi();
               }
             } catch (err) {
-              if (!abortController.signal.aborted && readErrors.length < 12) {
+              if (!abortController.signal.aborted) {
+                const cleanErrPath =
+                  normalizeRelativePath(entry.relativePath) || entry.file.name;
                 const msg =
                   err instanceof Error
                     ? `${err.name}: ${err.message}`
                     : String(err);
-                readErrors.push(`${entry.file.name}: ${msg}`);
+                if (readErrors.length < 12) {
+                  readErrors.push(`${entry.file.name}: ${msg}`);
+                }
+                if (readErrorItems.length < 1000) {
+                  readErrorItems.push({
+                    path: cleanErrPath,
+                    detail: formatDiskAccessError(
+                      err,
+                      cleanErrPath,
+                      'read image'
+                    ),
+                    size: entry.file.size,
+                  });
+                }
               }
             } finally {
               inspectedCount++;
@@ -753,8 +768,23 @@ export default function App() {
                     if (record) {
                       sidecarMapRef.current.set(cleanPath.toLowerCase(), record);
                     }
-                  } catch {
-                    // ignore unreadable or timed out text file
+                  } catch (err) {
+                    if (!abortController.signal.aborted) {
+                      const cleanErrPath =
+                        normalizeRelativePath(textDiscovered.relativePath) ||
+                        textDiscovered.file.name;
+                      if (readErrorItems.length < 1000) {
+                        readErrorItems.push({
+                          path: cleanErrPath,
+                          detail: formatDiskAccessError(
+                            err,
+                            cleanErrPath,
+                            'read sidecar .txt'
+                          ),
+                          size: textDiscovered.file.size,
+                        });
+                      }
+                    }
                   } finally {
                     if (timer !== undefined) clearTimeout(timer);
                   }
@@ -939,6 +969,7 @@ export default function App() {
           passthroughAddedCount,
           discoveredCount,
           readErrors,
+          readErrorItems,
           skippedUnsupported,
         };
       };
@@ -968,6 +999,19 @@ export default function App() {
             signal,
           })
       );
+
+      if (ingestResult.readErrorItems.length > 0) {
+        const seen = new Set(
+          diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
+        );
+        for (const err of ingestResult.readErrorItems) {
+          const k = `${err.path}::${err.detail}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            diskScanIssuesRef.current.push(err);
+          }
+        }
+      }
 
       if (ingestResult.skippedUnsupported.length > 0) {
         const count = ingestResult.skippedUnsupported.length;
@@ -1060,6 +1104,19 @@ export default function App() {
             }
           }
         );
+
+        if (ingestResult.readErrorItems.length > 0) {
+          const seen = new Set(
+            diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
+          );
+          for (const err of ingestResult.readErrorItems) {
+            const k = `${err.path}::${err.detail}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              diskScanIssuesRef.current.push(err);
+            }
+          }
+        }
 
         if (ingestResult.skippedUnsupported.length > 0) {
           const count = ingestResult.skippedUnsupported.length;
@@ -1159,6 +1216,7 @@ export default function App() {
     sidecarMapRef.current.clear();
     unsupportedRegistryRef.current.clear();
     linkedDiskRootHandleRef.current = null;
+    diskScanIssuesRef.current = [];
     setLinkedDiskFolderName(null);
     setDropNotice(null);
     setReportModal(null);
@@ -1246,17 +1304,10 @@ export default function App() {
     }
     setLeftPanelCollapsed(false);
     setRightPanelCollapsed(false);
-    if (DEFAULT_SETTINGS.format !== settings.format) {
-      setItems((prev) => {
-        const next = clearQueueWorkingBuffers(prev);
-        itemsRef.current = next;
-        return next;
-      });
-    }
     setSettings(DEFAULT_SETTINGS);
     setCacheActionNote('Saved browser settings reset to defaults.');
     await refreshCacheAudit();
-  }, [settings.format, refreshCacheAudit]);
+  }, [refreshCacheAudit]);
 
   // Run 24h auto-purge check on startup, periodically every 60s, and on tab visibility restore
   useEffect(() => {
@@ -1413,7 +1464,8 @@ export default function App() {
             itemsRef.current.map((it) => getQueueItemKey(it))
           );
           const rootHandle = linkedDiskRootHandleRef.current;
-          await streamIngest(
+          const extraScanErrors: DiskScanError[] = [];
+          const resIngest = await streamIngest(
             (pushFile, pushTextFile, _pushUnsupported, signal) =>
               scanDiskDirectoryRW(rootHandle, {
                 recompressAvif: true,
@@ -1426,9 +1478,22 @@ export default function App() {
                   }
                 },
                 onTextFile: pushTextFile,
+                onError: (err) => extraScanErrors.push(err),
                 signal,
               })
           );
+          if (extraScanErrors.length > 0 || resIngest.readErrorItems.length > 0) {
+            const seen = new Set(
+              diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
+            );
+            for (const err of [...extraScanErrors, ...resIngest.readErrorItems]) {
+              const key = `${err.path}::${err.detail}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                diskScanIssuesRef.current.push(err);
+              }
+            }
+          }
         }
       } else {
         const existingKeys = new Set(
@@ -1480,55 +1545,8 @@ export default function App() {
     [operation.active, selectedId, streamIngest]
   );
 
-  const discardAllConverted = useCallback(() => {
-    pendingDownloadIdsRef.current.clear();
-    setItems((prev) => {
-      const next = prev.map((it) => {
-        if (it.itemKind === 'passthrough') {
-          return {
-            ...it,
-            status: 'idle' as const,
-            statusMessage: undefined,
-            convertedBlob: undefined,
-            convertedSize: undefined,
-          };
-        }
-        if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
-        if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
-        return {
-          ...it,
-          status: 'idle' as const,
-          statusMessage: undefined,
-          convertedBlob: undefined,
-          convertedUrl: undefined,
-          convertedFormat: undefined,
-          convertedSize: undefined,
-          convertedWidth: undefined,
-          convertedHeight: undefined,
-          qualityMetrics: undefined,
-          metadataVerified: false,
-          settingsSignature: undefined,
-          isPreviewing: false,
-          previewUrl: undefined,
-          previewFormat: undefined,
-          previewSize: undefined,
-          previewWidth: undefined,
-          previewHeight: undefined,
-          previewVerified: undefined,
-          previewSettingsSignature: undefined,
-          previewError: undefined,
-        };
-      });
-      itemsRef.current = next;
-      return next;
-    });
-  }, []);
-
   const handleSettingsChange = useCallback(
     (next: CompressionSettings) => {
-      if (next.format !== settings.format) {
-        discardAllConverted();
-      }
       if (next.recompressAvif !== settings.recompressAvif) {
         setSettings(next);
         void handleToggleRecompressAvif(next.recompressAvif);
@@ -1536,18 +1554,10 @@ export default function App() {
       }
       setSettings(next);
     },
-    [
-      settings.format,
-      settings.recompressAvif,
-      discardAllConverted,
-      handleToggleRecompressAvif,
-    ]
+    [settings.recompressAvif, handleToggleRecompressAvif]
   );
 
   const handleResetSettings = useCallback(() => {
-    if (DEFAULT_SETTINGS.format !== settings.format) {
-      discardAllConverted();
-    }
     const nextSettings: CompressionSettings = {
       ...DEFAULT_SETTINGS,
       thumbnailSize: settings.thumbnailSize,
@@ -1559,12 +1569,10 @@ export default function App() {
       void handleToggleRecompressAvif(nextSettings.recompressAvif);
     }
   }, [
-    settings.format,
     settings.thumbnailSize,
     settings.splitDirection,
     settings.copyUnsupportedFiles,
     settings.recompressAvif,
-    discardAllConverted,
     handleToggleRecompressAvif,
   ]);
 
@@ -1611,7 +1619,7 @@ export default function App() {
           }
           return {
             blob: item.sourceFile,
-            format: activeSettings.format,
+            format: 'avif',
             passthrough: true,
           };
         } catch (err) {
@@ -1626,7 +1634,7 @@ export default function App() {
             itemsRef.current = next;
             return next;
           });
-          return { blob: new Blob(), format: activeSettings.format, errorMessage: msg };
+          return { blob: new Blob(), format: 'avif', errorMessage: msg };
         }
       }
 
@@ -1801,7 +1809,7 @@ export default function App() {
           itemsRef.current = next;
           return next;
         });
-        return { blob: new Blob(), format: activeSettings.format, errorMessage: msg };
+        return { blob: new Blob(), format: 'avif', errorMessage: msg };
       }
     },
     []
@@ -1921,7 +1929,7 @@ export default function App() {
     setOperation({
       active: true,
       kind: 'converting',
-      label: `Converting (${effectiveSettings.engine.toUpperCase()}) to ${effectiveSettings.format.toUpperCase()}`,
+      label: `Converting (${effectiveSettings.engine.toUpperCase()}) to AVIF`,
       completed: 0,
       total,
       currentFileName,
@@ -2070,13 +2078,14 @@ export default function App() {
         }
       }
 
-      if (issues.length > 0) {
+      const allIssues = [...diskScanIssuesRef.current, ...issues];
+      if (allIssues.length > 0) {
         setReportModal({
           variant: 'verification-error',
-          title: `Conversion Incomplete (${issues.length} of ${itemsRef.current.length} files)`,
+          title: `Conversion Incomplete (${allIssues.length} issue${allIssues.length === 1 ? '' : 's'})`,
           subtitle:
-            'Some files failed verification or were not converted. Review the errors below before discarding originals.',
-          items: issues,
+            'Some files failed verification, were unreadable on disk, or were not converted. Review the errors below before discarding originals.',
+          items: allIssues,
         });
       }
     }
@@ -2202,7 +2211,7 @@ export default function App() {
           if (it.status === 'converted' && it.convertedBlob) {
             packedReadyCount++;
             verifiedConvertedIds.add(it.id);
-            queueZipEntry(it, it.convertedBlob, effectiveSettings.format, true);
+            queueZipEntry(it, it.convertedBlob, 'avif', true);
           } else {
             pendingConvertQueue.push(it);
             discoveredTargetCount++;
@@ -2389,13 +2398,14 @@ export default function App() {
         });
       }
 
-      if (issues.length > 0) {
+      const allIssues = [...diskScanIssuesRef.current, ...issues];
+      if (allIssues.length > 0) {
         setReportModal({
           variant: 'verification-error',
-          title: `Conversion / Export Issues (${issues.length} issue${issues.length === 1 ? '' : 's'})`,
+          title: `Conversion / Export Issues (${allIssues.length} issue${allIssues.length === 1 ? '' : 's'})`,
           subtitle:
-            'Some files were not converted or failed ZIP verification. Review the affected files below.',
-          items: issues,
+            'Some files could not be read, failed conversion, or failed ZIP verification. Review the affected files below.',
+          items: allIssues,
         });
       }
     };
@@ -2769,15 +2779,18 @@ export default function App() {
     setSelectedId(null);
 
     linkedDiskRootHandleRef.current = dirHandle;
+    diskScanIssuesRef.current = [];
     setLinkedDiskFolderName(dirHandle.name);
 
     let skippedAvifCount = 0;
+    const scanErrors: DiskScanError[] = [];
     const ingestResult = await streamIngest(
       async (pushFile, pushTextFile, _pushUnsupported, signal) => {
         const res = await scanDiskDirectoryRW(dirHandle, {
           recompressAvif: recompressAvifRef.current,
           onFile: pushFile,
           onTextFile: pushTextFile,
+          onError: (err) => scanErrors.push(err),
           signal,
         });
         skippedAvifCount = res.skippedAvifCount;
@@ -2785,8 +2798,36 @@ export default function App() {
       }
     );
 
+    const combinedScanIssues: ReportListItem[] = [];
+    const seenIssueKeys = new Set<string>();
+    for (const err of [...scanErrors, ...ingestResult.readErrorItems]) {
+      const k = `${err.path}::${err.detail}`;
+      if (!seenIssueKeys.has(k)) {
+        seenIssueKeys.add(k);
+        combinedScanIssues.push(err);
+      }
+    }
+    diskScanIssuesRef.current = combinedScanIssues;
+
     if (ingestResult.addedCount === 0) {
-      if (skippedAvifCount > 0) {
+      if (combinedScanIssues.length > 0) {
+        setDropNotice({
+          title: `Failed to read files in "${dirHandle.name}" (${combinedScanIssues.length} error${combinedScanIssues.length === 1 ? '' : 's'})`,
+          message:
+            'Windows path length (>260 chars), file locks, or permissions prevented reading the folder contents. See the error report for details.',
+          details: combinedScanIssues
+            .slice(0, 3)
+            .map((e) => `${e.path}: ${e.detail}`)
+            .join(' | '),
+        });
+        setReportModal({
+          variant: 'verification-error',
+          title: `Disk Folder Scan Errors (${combinedScanIssues.length})`,
+          subtitle:
+            'These folders or files could not be accessed (e.g. Windows MAX_PATH, locked files, or permissions).',
+          items: combinedScanIssues,
+        });
+      } else if (skippedAvifCount > 0) {
         setDropNotice({
           title: `Skipped ${skippedAvifCount} existing .avif file(s) in "${dirHandle.name}"`,
           message:
@@ -2799,11 +2840,15 @@ export default function App() {
             'Subfolders named "_converted" are automatically skipped to avoid re-processing backed-up originals.',
         });
       }
-    } else if (ingestResult.readErrors.length > 0) {
+    } else if (combinedScanIssues.length > 0) {
       setDropNotice({
-        title: `Linked "${dirHandle.name}" (${ingestResult.addedCount} loaded, ${ingestResult.readErrors.length} failed)`,
-        message: 'Some files could not be read from disk.',
-        details: ingestResult.readErrors.slice(0, 3).join(' | '),
+        title: `Linked "${dirHandle.name}" (${ingestResult.addedCount} loaded, ${combinedScanIssues.length} unreadable)`,
+        message:
+          'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will be included in the end-of-conversion error report.',
+        details: combinedScanIssues
+          .slice(0, 3)
+          .map((e) => `${e.path}: ${e.detail}`)
+          .join(' | '),
       });
     }
   }, [operation.active, streamIngest]);
@@ -2880,7 +2925,7 @@ export default function App() {
     setOperation({
       active: true,
       kind: 'converting',
-      label: `Converting & backing up originals to _converted/ (${effectiveSettings.format.toUpperCase()})`,
+      label: 'Converting & backing up originals to _converted/ (AVIF)',
       completed: 0,
       total,
       currentFileName,
@@ -3035,23 +3080,41 @@ export default function App() {
         itemsRef.current = next;
         return next;
       });
-    } else if (diskErrors.size > 0) {
-      const issues: ReportListItem[] = [];
-      for (const [id, detail] of diskErrors.entries()) {
-        const item = itemsRef.current.find((x) => x.id === id);
-        issues.push({
-          path: item?.relativePath || item?.name || id,
-          detail,
-          size: item?.sourceSize,
+    } else {
+      const issues: ReportListItem[] = [...diskScanIssuesRef.current];
+      for (const target of targets) {
+        const latest =
+          itemsRef.current.find((x) => x.id === target.id) ?? target;
+        const cleanPath =
+          normalizeRelativePath(latest.relativePath || latest.name) ||
+          latest.name;
+        const recordedErr = diskErrors.get(target.id);
+        if (recordedErr) {
+          issues.push({
+            path: cleanPath,
+            detail: recordedErr,
+            size: latest.sourceSize,
+          });
+        } else if (latest.diskExportState !== 'moved_and_written') {
+          issues.push({
+            path: cleanPath,
+            detail:
+              latest.statusMessage ||
+              'File was not moved to _converted/ and written on disk',
+            size: latest.sourceSize,
+          });
+        }
+      }
+
+      if (issues.length > 0) {
+        setReportModal({
+          variant: 'verification-error',
+          title: `Disk In-Place Export Had ${issues.length} Issue${issues.length === 1 ? '' : 's'}`,
+          subtitle:
+            'Originals for failed or unreadable items were NOT deleted or overwritten. Review all path, lock, permission, and write issues below.',
+          items: issues,
         });
       }
-      setReportModal({
-        variant: 'verification-error',
-        title: `Disk In-Place Export Had ${issues.length} Issue${issues.length === 1 ? '' : 's'}`,
-        subtitle:
-          'Originals for failed items were NOT deleted or overwritten. Review the details below.',
-        items: issues,
-      });
     }
 
     setOperation(IDLE_OPERATION);
@@ -3211,10 +3274,7 @@ export default function App() {
         const outPath =
           it.itemKind === 'passthrough'
             ? cleanSrcPath
-            : replaceExtension(
-                cleanSrcPath,
-                it.convertedFormat ?? effectiveSettings.format
-              );
+            : replaceExtension(cleanSrcPath, it.convertedFormat ?? 'avif');
 
         try {
           await exportBlobToFolderTree(destRoot, outPath, blob);
@@ -3239,12 +3299,13 @@ export default function App() {
       setOperation(IDLE_OPERATION);
     }
 
-    if (writeErrors.length > 0) {
+    const allExportIssues = [...diskScanIssuesRef.current, ...writeErrors];
+    if (allExportIssues.length > 0) {
       setReportModal({
         variant: 'verification-error',
-        title: `Folder Export Incomplete (${writeErrors.length} issue${writeErrors.length === 1 ? '' : 's'})`,
-        subtitle: `Some files could not be written into "${destRoot.name}".`,
-        items: writeErrors,
+        title: `Folder Export Incomplete (${allExportIssues.length} issue${allExportIssues.length === 1 ? '' : 's'})`,
+        subtitle: `Some files could not be read or written into "${destRoot.name}". Review the errors below.`,
+        items: allExportIssues,
       });
     }
   }, [operation.active, effectiveSettings, convertItemWithSettings]);

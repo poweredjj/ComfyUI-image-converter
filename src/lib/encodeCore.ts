@@ -1,10 +1,8 @@
 import encodeAvif from '@jsquash/avif/encode';
-import UPNG from 'upng-js';
 import {
   extractComfyMetadata,
   extractImageDimensionsFromBytes,
   injectAvifMetadata,
-  injectPngMetadata,
   verifyConvertedMetadata1To1,
 } from './comfyMetadata';
 import { getSettingsSignature } from './settingsStorage';
@@ -90,13 +88,8 @@ export function avifCrfToQuality(crf: number): number {
   return Math.max(0, Math.min(100, Math.round(100 - (clamped / 63) * 100)));
 }
 
-export function getTargetMimeType(format: TargetFormat): string {
-  switch (format) {
-    case 'avif':
-      return 'image/avif';
-    case 'png':
-      return 'image/png';
-  }
+export function getTargetMimeType(_format: TargetFormat = 'avif'): string {
+  return 'image/avif';
 }
 
 export function computeSsimAndPsnr(
@@ -1176,36 +1169,23 @@ export async function encodeRawImageDataCore(
   settings: CompressionSettings,
   speedOverride?: number
 ): Promise<Uint8Array> {
-  if (settings.format === 'avif') {
-    const mappedQuality = avifCrfToQuality(settings.avif.crf);
-    try {
-      const buffer = await encodeAvif(imageData, {
-        quality: settings.avif.lossless ? 100 : mappedQuality,
-        speed: speedOverride ?? MAX_AVIF_SPEED,
-        subsample: settings.avif.subsample === '444' || settings.avif.lossless ? 3 : 1,
-        lossless: settings.avif.lossless,
-        bitDepth: 8,
-      });
-      return new Uint8Array(buffer);
-    } catch {
-      return encodeViaCanvasFallback(
-        imageData,
-        'image/avif',
-        mappedQuality / 100
-      );
-    }
+  const mappedQuality = avifCrfToQuality(settings.avif.crf);
+  try {
+    const buffer = await encodeAvif(imageData, {
+      quality: mappedQuality,
+      speed: speedOverride ?? MAX_AVIF_SPEED,
+      subsample: settings.avif.subsample === '444' ? 3 : 1,
+      lossless: false,
+      bitDepth: 8,
+    });
+    return new Uint8Array(buffer);
+  } catch {
+    return encodeViaCanvasFallback(
+      imageData,
+      'image/avif',
+      mappedQuality / 100
+    );
   }
-
-  const cnum = settings.png.mode === 'quantized' ? settings.png.maxColors : 0;
-  const rgbaCopy = new Uint8Array(imageData.data.length);
-  rgbaCopy.set(imageData.data);
-  const pngArrayBuffer = UPNG.encode(
-    [rgbaCopy.buffer],
-    imageData.width,
-    imageData.height,
-    cnum
-  );
-  return new Uint8Array(pngArrayBuffer);
 }
 
 async function prepareFastGpuIsolatedCanvas(
@@ -1214,14 +1194,6 @@ async function prepareFastGpuIsolatedCanvas(
   expected?: ConvertExpectedIdentity
 ): Promise<{ canvas: OffscreenCanvas; width: number; height: number } | null> {
   if (typeof OffscreenCanvas === 'undefined') {
-    return null;
-  }
-
-  // Quantized PNG & lossless AVIF require exact palette/lossless CPU encoders
-  if (
-    (settings.format === 'png' && settings.png.mode === 'quantized') ||
-    (settings.format === 'avif' && settings.avif.lossless)
-  ) {
     return null;
   }
 
@@ -1267,31 +1239,23 @@ async function encodeIsolatedCanvas(
   settings: CompressionSettings,
   speedOverride?: number
 ): Promise<Uint8Array | null> {
-  if (settings.format === 'png') {
-    return encodeViaOffscreenBlobStrict(isolatedCanvas, 'image/png');
-  }
+  const mappedQuality = avifCrfToQuality(settings.avif.crf);
+  const nativeAvif = await encodeViaOffscreenBlobStrict(
+    isolatedCanvas,
+    'image/avif',
+    mappedQuality / 100
+  );
+  if (nativeAvif) return nativeAvif;
 
-  if (settings.format === 'avif') {
-    const mappedQuality = avifCrfToQuality(settings.avif.crf);
-    const nativeAvif = await encodeViaOffscreenBlobStrict(
-      isolatedCanvas,
-      'image/avif',
-      mappedQuality / 100
-    );
-    if (nativeAvif) return nativeAvif;
-
-    const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
-      isolatedCanvas,
-      width,
-      height,
-      settings.avif.crf,
-      settings.avif.subsample,
-      speedOverride ?? MAX_AVIF_SPEED
-    );
-    if (webCodecsAvif) return webCodecsAvif;
-    return null;
-  }
-
+  const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
+    isolatedCanvas,
+    width,
+    height,
+    settings.avif.crf,
+    settings.avif.subsample,
+    speedOverride ?? MAX_AVIF_SPEED
+  );
+  if (webCodecsAvif) return webCodecsAvif;
   return null;
 }
 
@@ -1359,10 +1323,7 @@ export async function convertComfyImageCore(
     return refImageData;
   };
 
-  const isAutoCrf =
-    settings.format === 'avif' &&
-    !settings.avif.lossless &&
-    settings.avif.qualityMode === 'targetSsim';
+  const isAutoCrf = settings.avif.qualityMode === 'targetSsim';
 
   if (isAutoCrf) {
     const refData = await ensureRefImageData();
@@ -1451,25 +1412,16 @@ export async function convertComfyImageCore(
     }
   }
 
-  let finalBytes: Uint8Array = rawEncoded;
+  const targetFormat: TargetFormat = 'avif';
+  const finalBytes = injectAvifMetadata(rawEncoded, effectiveMetadata);
   let warningMessage: string | undefined;
-
-  if (settings.format === 'png') {
-    finalBytes = injectPngMetadata(
-      rawEncoded,
-      effectiveMetadata,
-      settings.png.stripNonComfyChunks
-    );
-  } else if (settings.format === 'avif') {
-    finalBytes = injectAvifMetadata(rawEncoded, effectiveMetadata);
-  }
 
   if (finalBytes.length === 0) {
     throw new Error(`Encoder produced empty output for ${sourceFile.name}`);
   }
 
   // Verify encoded output dimensions strictly match the source image's target dimensions
-  const encodedDims = extractImageDimensionsFromBytes(finalBytes, settings.format);
+  const encodedDims = extractImageDimensionsFromBytes(finalBytes, targetFormat);
   if (!encodedDims || encodedDims.width !== width || encodedDims.height !== height) {
     const gotLabel = encodedDims ? `${encodedDims.width}x${encodedDims.height}` : 'unknown';
     throw new Error(
@@ -1478,11 +1430,11 @@ export async function convertComfyImageCore(
   }
 
   // Verify 1:1 ComfyUI metadata & creation/modification timestamps in the generated output file
-  const verify = extractComfyMetadata(finalBytes, `out.${settings.format}`);
+  const verify = extractComfyMetadata(finalBytes, 'out.avif');
   const check = verifyConvertedMetadata1To1(
     effectiveMetadata,
     verify.metadata,
-    settings.format
+    targetFormat
   );
   const metadataVerified = check.verified;
   if (!check.verified && !warningMessage) {
@@ -1502,7 +1454,7 @@ export async function convertComfyImageCore(
       const refData = await ensureRefImageData();
       const decodedOut = await decodeEncodedBytesToRgba(
         finalBytes,
-        getTargetMimeType(settings.format),
+        getTargetMimeType(targetFormat),
         width,
         height
       );
@@ -1529,10 +1481,10 @@ export async function convertComfyImageCore(
 
   return {
     buffer: copied.buffer,
-    mimeType: getTargetMimeType(settings.format),
+    mimeType: getTargetMimeType(targetFormat),
     width,
     height,
-    format: settings.format,
+    format: targetFormat,
     metadataVerified,
     qualityMetrics,
     warningMessage,
@@ -1592,33 +1544,27 @@ export async function measureSampleBytesPerPixelCore(
 
   if (
     settings.engine === 'gpu' &&
-    typeof OffscreenCanvas !== 'undefined' &&
-    !(settings.format === 'png' && settings.png.mode === 'quantized') &&
-    !(settings.format === 'avif' && settings.avif.lossless)
+    typeof OffscreenCanvas !== 'undefined'
   ) {
     const canvas = new OffscreenCanvas(SAMPLE_SIZE, SAMPLE_SIZE);
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.putImageData(sample, 0, 0);
-      if (settings.format === 'png') {
-        sampleBytes = await encodeViaOffscreenBlobStrict(canvas, 'image/png');
-      } else if (settings.format === 'avif') {
-        const mappedQuality = avifCrfToQuality(settings.avif.crf);
-        sampleBytes =
-          (await encodeViaOffscreenBlobStrict(
-            canvas,
-            'image/avif',
-            mappedQuality / 100
-          )) ??
-          (await encodeCanvasWithWebCodecsAv1(
-            canvas,
-            SAMPLE_SIZE,
-            SAMPLE_SIZE,
-            settings.avif.crf,
-            settings.avif.subsample,
-            6
-          ));
-      }
+      const mappedQuality = avifCrfToQuality(settings.avif.crf);
+      sampleBytes =
+        (await encodeViaOffscreenBlobStrict(
+          canvas,
+          'image/avif',
+          mappedQuality / 100
+        )) ??
+        (await encodeCanvasWithWebCodecsAv1(
+          canvas,
+          SAMPLE_SIZE,
+          SAMPLE_SIZE,
+          settings.avif.crf,
+          settings.avif.subsample,
+          6
+        ));
     }
   }
 

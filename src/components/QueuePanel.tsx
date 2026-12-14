@@ -207,7 +207,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 Drop images or folders anywhere
               </p>
               <p className="text-[11px] text-[#8E97A4] truncate">
-                PNG, JPEG, WebP, AVIF · PNG → AVIF Focus
+                Input: PNG, JPEG, WebP, AVIF → Output: AVIF
               </p>
             </div>
           </div>
