@@ -14,6 +14,7 @@ import type {
   ComfyMetadata,
   CompressionSettings,
   ComputeCapabilities,
+  QualityMetrics,
   SourceFormat,
 } from '../types/converter';
 
@@ -59,6 +60,7 @@ export type WorkerResponse =
         height: number;
         format: CompressionSettings['format'];
         metadataVerified: boolean;
+        qualityMetrics?: QualityMetrics;
         warningMessage?: string;
         correlationId?: string;
       };

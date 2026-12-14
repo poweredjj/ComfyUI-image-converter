@@ -276,6 +276,7 @@ export function clearQueueWorkingBuffers(
       convertedSize: undefined,
       convertedWidth: undefined,
       convertedHeight: undefined,
+      qualityMetrics: undefined,
       metadataVerified: false,
       settingsSignature: undefined,
       isPreviewing: false,

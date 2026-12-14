@@ -214,7 +214,7 @@ export const CreditsModal: React.FC<CreditsModalProps> = ({ open, onClose }) => 
                 <span>Usage &amp; Local Privacy</span>
               </div>
               <p className="text-[11px] text-[#8E97A4] leading-relaxed">
-                Drop images or folders, adjust AVIF/JPEG/PNG settings, compare side-by-side, and export a directory-preserving ZIP. All decoding, metadata inspection, and encoding execute locally in your browser — no files are ever uploaded. Temporary working cache auto-clears every 24 hours.
+                Drop images or folders (or link a local folder with Disk RW), tune AVIF/PNG settings or Auto-CRF SSIM targeting, inspect Wipe &amp; Diff quality, and export to disk or ZIP. All processing executes locally in your browser with zero uploads; temporary cache auto-clears every 24 hours.
               </p>
             </div>
 
@@ -226,10 +226,9 @@ export const CreditsModal: React.FC<CreditsModalProps> = ({ open, onClose }) => 
               <p className="text-[11px] text-[#8E97A4] leading-relaxed">
                 Built with{' '}
                 <span className="font-mono text-[#E6EAF0]">@jsquash/avif</span> (libaom),{' '}
-                <span className="font-mono text-[#E6EAF0]">@jsquash/jpeg</span> (MozJPEG),{' '}
                 <span className="font-mono text-[#E6EAF0]">upng-js</span>,{' '}
                 <span className="font-mono text-[#E6EAF0]">pako</span>,{' '}
-                <span className="font-mono text-[#E6EAF0]">jszip</span>, custom Web Worker STORE-ZIP streaming, WebGL2, and WebCodecs APIs.
+                <span className="font-mono text-[#E6EAF0]">jszip</span>, custom Web Worker STORE-ZIP streaming, SSIM/PSNR visual quality metering, File System Access API, WebGL2, and WebCodecs APIs.
               </p>
             </div>
           </div>
@@ -238,7 +237,7 @@ export const CreditsModal: React.FC<CreditsModalProps> = ({ open, onClose }) => 
           <div className="rounded-md border border-[#242A33] bg-[#0F1217] px-3.5 py-2.5 flex items-start gap-2.5 text-[11px] text-[#8E97A4] leading-relaxed">
             <BookOpen className="w-3.5 h-3.5 text-[#4A9EFF] shrink-0 mt-0.5" />
             <span>
-              Note: ComfyUI currently reads workflows from dropped <strong className="text-[#E6EAF0]">PNG</strong> and <strong className="text-[#E6EAF0]">AVIF</strong> files (not JPEG). Choose AVIF or PNG when you plan to drop converted images back into ComfyUI.
+              Tip: Both <strong className="text-[#E6EAF0]">AVIF</strong> and <strong className="text-[#E6EAF0]">PNG</strong> preserve full ComfyUI workflows so converted images reload cleanly when dropped back into ComfyUI.
             </span>
           </div>
         </div>

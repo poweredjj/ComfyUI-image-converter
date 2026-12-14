@@ -23,15 +23,22 @@ import {
   captureDataTransferSnapshot,
   type CapturedDataTransferSnapshot,
   type DiscoveredFile,
+  ensureDirectoryPermission,
+  exportBlobToFolderTree,
   findSidecarsWithPathsForImage,
   getParentDirectory,
+  isAvifFile,
+  isFileSystemAccessAvailable,
   normalizeRelativePath,
   parseSidecarRecord,
+  pickDirectoryHandle,
   replaceExtension,
   scanCapturedDataTransfer,
   type ScanDiagnostics,
+  scanDiskDirectoryRW,
   scanFileListWithSidecars,
   type SidecarTextRecord,
+  writeConvertedItemInPlace,
 } from './lib/fileScanner';
 import { mergeSidecarMetadata } from './lib/comfyMetadata';
 import {
@@ -62,6 +69,7 @@ import {
 import type {
   CompressionSettings,
   ComputeCapabilities,
+  DiskDirHandleRW,
   ImageQueueItem,
   OperationState,
   ReportListItem,
@@ -238,6 +246,9 @@ function createPassthroughQueueItem(
 }
 
 function getUnsupportedReasonLabel(fileName: string): string {
+  if (fileName.toLowerCase().endsWith('.avif')) {
+    return 'AVIF recompression disabled (enable "Recompress AVIF" to re-encode)';
+  }
   const dot = fileName.lastIndexOf('.');
   const ext = dot > 0 ? fileName.slice(dot).toLowerCase() : '';
   return ext ? `Unsupported format (${ext})` : 'Unsupported file format';
@@ -283,9 +294,14 @@ export default function App() {
 
   const [isScanning, setIsScanning] = useState(false);
   const [isBatchZipActive, setIsBatchZipActive] = useState(false);
+  const [linkedDiskFolderName, setLinkedDiskFolderName] = useState<string | null>(
+    null
+  );
+  const diskAccessSupported = useMemo(() => isFileSystemAccessAvailable(), []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const linkedDiskRootHandleRef = useRef<DiskDirHandleRW | null>(null);
   const cancelBatchRef = useRef<boolean>(false);
   const scanAbortRef = useRef<AbortController | null>(null);
   const zipSessionRef = useRef<ZipStreamSession | null>(null);
@@ -295,6 +311,8 @@ export default function App() {
   const unsupportedRegistryRef = useRef<Map<string, DiscoveredFile>>(new Map());
   const copyUnsupportedRef = useRef<boolean>(settings.copyUnsupportedFiles);
   copyUnsupportedRef.current = settings.copyUnsupportedFiles;
+  const recompressAvifRef = useRef<boolean>(settings.recompressAvif);
+  recompressAvifRef.current = settings.recompressAvif;
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
@@ -449,9 +467,8 @@ export default function App() {
     settings.avif.speed,
     settings.avif.subsample,
     settings.avif.lossless,
-    settings.jpeg.quality,
-    settings.jpeg.progressive,
-    settings.jpeg.subsample,
+    settings.avif.qualityMode,
+    settings.avif.targetSsim,
     settings.png.mode,
     settings.png.maxColors,
     settings.png.stripNonComfyChunks,
@@ -663,6 +680,7 @@ export default function App() {
                 metadata: mergedMetadata,
                 status: 'idle',
                 metadataVerified: false,
+                diskHandles: entry.diskHandles,
               };
               readyBuffer.push(item);
               addedCount++;
@@ -793,6 +811,7 @@ export default function App() {
                   convertedSize: undefined,
                   convertedWidth: undefined,
                   convertedHeight: undefined,
+                  qualityMetrics: undefined,
                   metadataVerified: false,
                   settingsSignature: undefined,
                   isPreviewing: false,
@@ -939,6 +958,8 @@ export default function App() {
       const ingestResult = await streamIngest(
         (pushFile, pushTextFile, pushUnsupportedFile, signal) =>
           scanCapturedDataTransfer(snapshot, {
+            recompressAvif: recompressAvifRef.current,
+            skipConvertedDirs: true,
             onFile: pushFile,
             onTextFile: pushTextFile,
             onUnsupportedFile: pushUnsupportedFile,
@@ -1012,8 +1033,10 @@ export default function App() {
       return;
     }
 
-    const { images, textFiles, unsupportedFiles } =
-      scanFileListWithSidecars(files);
+    const { images, textFiles, unsupportedFiles } = scanFileListWithSidecars(
+      files,
+      { recompressAvif: recompressAvifRef.current, skipConvertedDirs: true }
+    );
     const totalSelected = files.length;
 
     try {
@@ -1136,6 +1159,8 @@ export default function App() {
     pendingDownloadIdsRef.current.clear();
     sidecarMapRef.current.clear();
     unsupportedRegistryRef.current.clear();
+    linkedDiskRootHandleRef.current = null;
+    setLinkedDiskFolderName(null);
     setDropNotice(null);
     setReportModal(null);
     for (const item of itemsRef.current) {
@@ -1330,6 +1355,132 @@ export default function App() {
     }
   }, [selectedId]);
 
+  const handleToggleRecompressAvif = useCallback(
+    async (enabled: boolean) => {
+      if (
+        operation.active ||
+        isScanningRef.current ||
+        isBatchZipActiveRef.current
+      ) {
+        return;
+      }
+      recompressAvifRef.current = enabled;
+      setSettings((prev) => ({ ...prev, recompressAvif: enabled }));
+
+      if (enabled) {
+        const avifEntries: Array<{ key: string; discovered: DiscoveredFile }> =
+          [];
+        for (const [key, d] of unsupportedRegistryRef.current.entries()) {
+          if (isAvifFile(d.file)) {
+            avifEntries.push({ key, discovered: d });
+          }
+        }
+        if (avifEntries.length > 0) {
+          const avifKeySet = new Set(avifEntries.map((e) => e.key));
+          for (const e of avifEntries) {
+            unsupportedRegistryRef.current.delete(e.key);
+          }
+
+          setItems((prev) => {
+            const next = prev.filter((it) => {
+              if (
+                it.itemKind === 'passthrough' &&
+                avifKeySet.has(getQueueItemKey(it))
+              ) {
+                if (it.sourceUrl) URL.revokeObjectURL(it.sourceUrl);
+                if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+                if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+                if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+                return false;
+              }
+              return true;
+            });
+            itemsRef.current = next;
+            return next;
+          });
+
+          await streamIngest(
+            async (pushFile, _pushText, _pushUnsupported, signal) => {
+              for (const entry of avifEntries) {
+                if (signal.aborted) break;
+                pushFile(entry.discovered);
+              }
+            }
+          );
+        }
+
+        if (linkedDiskRootHandleRef.current) {
+          const existingKeys = new Set(
+            itemsRef.current.map((it) => getQueueItemKey(it))
+          );
+          const rootHandle = linkedDiskRootHandleRef.current;
+          await streamIngest(
+            (pushFile, pushTextFile, _pushUnsupported, signal) =>
+              scanDiskDirectoryRW(rootHandle, {
+                recompressAvif: true,
+                onFile: (discovered) => {
+                  if (
+                    isAvifFile(discovered.file) &&
+                    !existingKeys.has(getDiscoveredKey(discovered))
+                  ) {
+                    pushFile(discovered);
+                  }
+                },
+                onTextFile: pushTextFile,
+                signal,
+              })
+          );
+        }
+      } else {
+        const existingKeys = new Set(
+          itemsRef.current.map((it) => getQueueItemKey(it))
+        );
+        const removedIds = new Set<string>();
+        const passthroughAdditions: ImageQueueItem[] = [];
+
+        setItems((prev) => {
+          const next: ImageQueueItem[] = [];
+          for (const it of prev) {
+            if (it.itemKind !== 'passthrough' && isAvifFile(it.sourceFile)) {
+              removedIds.add(it.id);
+              if (it.sourceUrl) URL.revokeObjectURL(it.sourceUrl);
+              if (it.thumbnailUrl) URL.revokeObjectURL(it.thumbnailUrl);
+              if (it.convertedUrl) URL.revokeObjectURL(it.convertedUrl);
+              if (it.previewUrl) URL.revokeObjectURL(it.previewUrl);
+
+              if (!it.diskHandles) {
+                const discovered: DiscoveredFile = {
+                  file: it.sourceFile,
+                  relativePath: it.relativePath,
+                };
+                const k = getDiscoveredKey(discovered);
+                unsupportedRegistryRef.current.set(k, discovered);
+                if (copyUnsupportedRef.current && !existingKeys.has(k)) {
+                  existingKeys.add(k);
+                  passthroughAdditions.push(
+                    createPassthroughQueueItem(
+                      discovered.file,
+                      discovered.relativePath
+                    )
+                  );
+                }
+              }
+              continue;
+            }
+            next.push(it);
+          }
+          const combined = [...next, ...passthroughAdditions];
+          itemsRef.current = combined;
+          if (selectedId && removedIds.has(selectedId)) {
+            setSelectedId(combined[0]?.id ?? null);
+          }
+          return combined;
+        });
+      }
+    },
+    [operation.active, selectedId, streamIngest]
+  );
+
   const discardAllConverted = useCallback(() => {
     pendingDownloadIdsRef.current.clear();
     setItems((prev) => {
@@ -1355,6 +1506,7 @@ export default function App() {
           convertedSize: undefined,
           convertedWidth: undefined,
           convertedHeight: undefined,
+          qualityMetrics: undefined,
           metadataVerified: false,
           settingsSignature: undefined,
           isPreviewing: false,
@@ -1541,6 +1693,7 @@ export default function App() {
               convertedSize: result.blob.size,
               convertedWidth: result.width,
               convertedHeight: result.height,
+              qualityMetrics: result.qualityMetrics,
               metadataVerified: result.metadataVerified,
               settingsSignature: sig,
               isPreviewing: false,
@@ -2597,6 +2750,543 @@ export default function App() {
     }
   };
 
+  const handleOpenDiskFolderClick = useCallback(async () => {
+    if (operation.active || isScanningRef.current || isBatchZipActiveRef.current) {
+      return;
+    }
+
+    let dirHandle: DiskDirHandleRW;
+    try {
+      dirHandle = await pickDirectoryHandle('readwrite');
+    } catch (err) {
+      const errName = (err as { name?: string })?.name;
+      if (errName === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const embedded = isEmbeddedInIframe();
+      setDropNotice({
+        title: 'Direct Disk Folder Access Unavailable',
+        message: embedded
+          ? 'Browser security blocks read/write folder picker inside an embedded preview iframe. Click "Open in New Tab" to use direct disk conversion & _converted backup, or use Add Folder + ZIP.'
+          : msg.includes('unavailable')
+            ? 'Direct folder read/write requires a Chromium desktop browser (Chrome / Edge). Use Add Folder + ZIP in this browser.'
+            : msg,
+        showAddFolderButton: true,
+        showOpenNewTabLink: embedded,
+      });
+      return;
+    }
+
+    cancelThumbnailsForIds();
+    pendingDownloadIdsRef.current.clear();
+    sidecarMapRef.current.clear();
+    unsupportedRegistryRef.current.clear();
+    setDropNotice(null);
+    setReportModal(null);
+    for (const item of itemsRef.current) {
+      if (item.sourceUrl) URL.revokeObjectURL(item.sourceUrl);
+      if (item.thumbnailUrl) URL.revokeObjectURL(item.thumbnailUrl);
+      if (item.convertedUrl) URL.revokeObjectURL(item.convertedUrl);
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    itemsRef.current = [];
+    setItems([]);
+    setSelectedId(null);
+
+    linkedDiskRootHandleRef.current = dirHandle;
+    setLinkedDiskFolderName(dirHandle.name);
+
+    let skippedAvifCount = 0;
+    const ingestResult = await streamIngest(
+      async (pushFile, pushTextFile, _pushUnsupported, signal) => {
+        const res = await scanDiskDirectoryRW(dirHandle, {
+          recompressAvif: recompressAvifRef.current,
+          onFile: pushFile,
+          onTextFile: pushTextFile,
+          signal,
+        });
+        skippedAvifCount = res.skippedAvifCount;
+        return res;
+      }
+    );
+
+    if (ingestResult.addedCount === 0) {
+      if (skippedAvifCount > 0) {
+        setDropNotice({
+          title: `Skipped ${skippedAvifCount} existing .avif file(s) in "${dirHandle.name}"`,
+          message:
+            'No other PNG, JPEG, or WebP images were found. Enable "Recompress AVIF" in the queue panel if you want to re-encode existing AVIF files.',
+        });
+      } else {
+        setDropNotice({
+          title: `No supported images found in "${dirHandle.name}"`,
+          message:
+            'Subfolders named "_converted" are automatically skipped to avoid re-processing backed-up originals.',
+        });
+      }
+    } else if (ingestResult.readErrors.length > 0) {
+      setDropNotice({
+        title: `Linked "${dirHandle.name}" (${ingestResult.addedCount} loaded, ${ingestResult.readErrors.length} failed)`,
+        message: 'Some files could not be read from disk.',
+        details: ingestResult.readErrors.slice(0, 3).join(' | '),
+      });
+    }
+  }, [operation.active, streamIngest]);
+
+  const handleConvertInPlaceDisk = useCallback(async () => {
+    if (operation.active || itemsRef.current.length === 0) return;
+    const rootHandle = linkedDiskRootHandleRef.current;
+    if (!rootHandle) return;
+
+    const rwOk = await ensureDirectoryPermission(rootHandle, 'readwrite');
+    if (!rwOk) {
+      setDropNotice({
+        title: 'Folder Write Permission Denied',
+        message:
+          'Grant read/write permission to the linked folder to move originals into _converted/ and save converted files in place.',
+      });
+      return;
+    }
+
+    const sig = getSettingsSignature(effectiveSettings);
+    const targets = itemsRef.current.filter(
+      (it) =>
+        it.itemKind !== 'passthrough' &&
+        Boolean(it.diskHandles) &&
+        it.diskExportState !== 'moved_and_written' &&
+        !(!recompressAvifRef.current && isAvifFile(it.sourceFile))
+    );
+
+    if (targets.length === 0) {
+      setDropNotice({
+        title: 'No pending disk images to convert',
+        message:
+          'All linked images have already been backed up to _converted/ and converted on disk.',
+      });
+      return;
+    }
+
+    const targetIds = new Set(targets.map((t) => t.id));
+    const diskErrors = new Map<string, string>();
+    cancelBatchRef.current = false;
+
+    setItems((prev) => {
+      const next = prev.map((it) =>
+        targetIds.has(it.id)
+          ? { ...it, status: 'queued' as const, statusMessage: undefined }
+          : it
+      );
+      itemsRef.current = next;
+      return next;
+    });
+
+    let completed = 0;
+    const total = targets.length;
+    const totalPixels = targets.reduce(
+      (sum, it) =>
+        sum +
+        Math.max(
+          1,
+          it.width *
+            it.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
+        ),
+      0
+    );
+    let completedPixels = 0;
+    const startedAt = Date.now();
+    let currentFileName = targets[0]?.name || '';
+
+    const computeTiming = () => {
+      const elapsedMs = Math.max(0, Date.now() - startedAt);
+      const elapsedSeconds = elapsedMs / 1000;
+      let etaSeconds: number | null = null;
+      if (completed > 0 && completedPixels > 0) {
+        const remainingPixels = Math.max(0, totalPixels - completedPixels);
+        const msPerPixel = elapsedMs / completedPixels;
+        etaSeconds = (remainingPixels * msPerPixel) / 1000;
+      }
+      return { elapsedSeconds, etaSeconds };
+    };
+
+    setOperation({
+      active: true,
+      kind: 'converting',
+      label: `Converting & backing up originals to _converted/ (${effectiveSettings.format.toUpperCase()})`,
+      completed: 0,
+      total,
+      currentFileName,
+      startedAt,
+      elapsedSeconds: 0,
+      etaSeconds: null,
+    });
+
+    const etaTimer = window.setInterval(() => {
+      if (cancelBatchRef.current) return;
+      const { elapsedSeconds, etaSeconds } = computeTiming();
+      setOperation((prev) =>
+        prev.active && prev.kind === 'converting'
+          ? {
+              ...prev,
+              completed,
+              currentFileName,
+              elapsedSeconds,
+              etaSeconds,
+            }
+          : prev
+      );
+    }, 500);
+
+    let cursor = 0;
+    const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
+
+    const runWorker = async () => {
+      while (cursor < targets.length && !cancelBatchRef.current) {
+        const idx = cursor++;
+        const rawTarget = targets[idx];
+        if (!rawTarget) break;
+        const target =
+          itemsRef.current.find((x) => x.id === rawTarget.id) ?? rawTarget;
+        currentFileName = target.name;
+
+        let outBlob: Blob | undefined;
+        let outFormat: TargetFormat | undefined;
+
+        if (
+          (target.status === 'converted' || target.status === 'warning') &&
+          target.settingsSignature === sig &&
+          target.convertedBlob &&
+          target.convertedBlob.size > 0 &&
+          target.convertedFormat
+        ) {
+          outBlob = target.convertedBlob;
+          outFormat = target.convertedFormat;
+        } else {
+          const res = await convertItemWithSettings(
+            target,
+            effectiveSettings,
+            sig,
+            'batch'
+          );
+          if (res?.errorMessage) {
+            diskErrors.set(target.id, res.errorMessage);
+          } else if (res && res.blob.size > 0) {
+            outBlob = res.blob;
+            outFormat = res.format;
+          } else if (!cancelBatchRef.current) {
+            diskErrors.set(target.id, 'Conversion returned empty output');
+          }
+        }
+
+        if (
+          outBlob &&
+          outFormat &&
+          target.diskHandles &&
+          !cancelBatchRef.current
+        ) {
+          try {
+            const { backupPath, outputPath } = await writeConvertedItemInPlace({
+              parentDirHandle: target.diskHandles.parentDirHandle,
+              fileHandle: target.diskHandles.fileHandle,
+              sourceFile: target.sourceFile,
+              relativePath: target.relativePath,
+              outputBlob: outBlob,
+              targetFormat: outFormat,
+              collisionPolicy: effectiveSettings.diskCollisionPolicy,
+            });
+            setItems((prev) => {
+              const next = prev.map((it) =>
+                it.id === target.id
+                  ? {
+                      ...it,
+                      diskExportState: 'moved_and_written' as const,
+                      diskConvertedBackupPath: backupPath,
+                      diskOutputPath: outputPath,
+                    }
+                  : it
+              );
+              itemsRef.current = next;
+              return next;
+            });
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : 'Disk write failed';
+            diskErrors.set(target.id, msg);
+            setItems((prev) => {
+              const next = prev.map((it) =>
+                it.id === target.id
+                  ? {
+                      ...it,
+                      status: 'error' as const,
+                      statusMessage: msg,
+                      diskExportState: 'error' as const,
+                    }
+                  : it
+              );
+              itemsRef.current = next;
+              return next;
+            });
+          }
+        }
+
+        completed++;
+        completedPixels += Math.max(
+          1,
+          target.width *
+            target.height *
+            effectiveSettings.resizeScale *
+            effectiveSettings.resizeScale
+        );
+        const { elapsedSeconds, etaSeconds } = computeTiming();
+        setOperation((prev) => ({
+          ...prev,
+          completed,
+          currentFileName: target.name,
+          elapsedSeconds,
+          etaSeconds,
+        }));
+      }
+    };
+
+    setBatchConversionPriority(true);
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      window.clearInterval(etaTimer);
+      setBatchConversionPriority(false);
+    }
+
+    if (cancelBatchRef.current) {
+      setItems((prev) => {
+        const next = prev.map((it) =>
+          it.status === 'queued' || it.status === 'converting'
+            ? {
+                ...it,
+                status: it.convertedUrl
+                  ? it.statusMessage
+                    ? ('warning' as const)
+                    : ('converted' as const)
+                  : ('idle' as const),
+              }
+            : it
+        );
+        itemsRef.current = next;
+        return next;
+      });
+    } else if (diskErrors.size > 0) {
+      const issues: ReportListItem[] = [];
+      for (const [id, detail] of diskErrors.entries()) {
+        const item = itemsRef.current.find((x) => x.id === id);
+        issues.push({
+          path: item?.relativePath || item?.name || id,
+          detail,
+          size: item?.sourceSize,
+        });
+      }
+      setReportModal({
+        variant: 'verification-error',
+        title: `Disk In-Place Export Had ${issues.length} Issue${issues.length === 1 ? '' : 's'}`,
+        subtitle:
+          'Originals for failed items were NOT deleted or overwritten. Review the details below.',
+        items: issues,
+      });
+    }
+
+    setOperation(IDLE_OPERATION);
+  }, [operation.active, effectiveSettings, convertItemWithSettings]);
+
+  const handleSaveToFolder = useCallback(async () => {
+    if (operation.active || itemsRef.current.length === 0) return;
+
+    let destRoot: DiskDirHandleRW;
+    try {
+      destRoot = await pickDirectoryHandle('readwrite');
+    } catch (err) {
+      const errName = (err as { name?: string })?.name;
+      if (errName === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const embedded = isEmbeddedInIframe();
+      setDropNotice({
+        title: 'Direct Folder Export Unavailable',
+        message: embedded
+          ? 'Browser security blocks folder write access inside an embedded preview iframe. Click "Open in New Tab" to save directly to folders, or use Convert & ZIP.'
+          : msg.includes('unavailable')
+            ? 'Direct folder saving requires a Chromium desktop browser (Chrome / Edge). Use Convert & ZIP in this browser.'
+            : msg,
+        showOpenNewTabLink: embedded,
+      });
+      return;
+    }
+
+    const sig = getSettingsSignature(effectiveSettings);
+    const allItems = [...itemsRef.current];
+    const pendingConvert = allItems.filter((it) => {
+      if (it.itemKind === 'passthrough') {
+        return it.status !== 'converted' || !it.convertedBlob;
+      }
+      return (
+        (it.status !== 'converted' && it.status !== 'warning') ||
+        !it.convertedBlob ||
+        it.settingsSignature !== sig
+      );
+    });
+
+    cancelBatchRef.current = false;
+    const writeErrors: ReportListItem[] = [];
+
+    if (pendingConvert.length > 0) {
+      const pendingSet = new Set(pendingConvert.map((p) => p.id));
+      setItems((prev) => {
+        const next = prev.map((it) =>
+          pendingSet.has(it.id)
+            ? { ...it, status: 'queued' as const, statusMessage: undefined }
+            : it
+        );
+        itemsRef.current = next;
+        return next;
+      });
+
+      let doneCount = 0;
+      const startedAt = Date.now();
+      setOperation({
+        active: true,
+        kind: 'converting',
+        label: `Converting before saving to "${destRoot.name}"`,
+        completed: 0,
+        total: pendingConvert.length,
+        currentFileName: pendingConvert[0]?.name || '',
+        startedAt,
+        elapsedSeconds: 0,
+        etaSeconds: null,
+      });
+
+      let cursor = 0;
+      const workerCount = Math.min(
+        effectiveSettings.concurrency,
+        pendingConvert.length
+      );
+      const runConvert = async () => {
+        while (cursor < pendingConvert.length && !cancelBatchRef.current) {
+          const item = pendingConvert[cursor++];
+          const latest =
+            itemsRef.current.find((x) => x.id === item.id) ?? item;
+          await convertItemWithSettings(
+            latest,
+            effectiveSettings,
+            sig,
+            'batch'
+          );
+          doneCount++;
+          setOperation((prev) => ({
+            ...prev,
+            completed: doneCount,
+            currentFileName: latest.name,
+            elapsedSeconds: (Date.now() - startedAt) / 1000,
+          }));
+        }
+      };
+
+      setBatchConversionPriority(true);
+      try {
+        await Promise.all(
+          Array.from({ length: workerCount }, () => runConvert())
+        );
+      } finally {
+        setBatchConversionPriority(false);
+      }
+    }
+
+    if (cancelBatchRef.current) {
+      setItems((prev) => {
+        const next = prev.map((it) =>
+          it.status === 'queued' || it.status === 'converting'
+            ? {
+                ...it,
+                status: it.convertedUrl
+                  ? it.statusMessage
+                    ? ('warning' as const)
+                    : ('converted' as const)
+                  : ('idle' as const),
+              }
+            : it
+        );
+        itemsRef.current = next;
+        return next;
+      });
+      setOperation(IDLE_OPERATION);
+      return;
+    }
+
+    const latestItems = itemsRef.current;
+    setOperation({
+      active: true,
+      kind: 'writing-disk',
+      label: `Saving files to "${destRoot.name}"`,
+      completed: 0,
+      total: latestItems.length,
+      currentFileName: '',
+    });
+
+    try {
+      for (let i = 0; i < latestItems.length; i++) {
+        const it = latestItems[i];
+        const cleanSrcPath =
+          normalizeRelativePath(it.relativePath || it.name) || it.name;
+        const blob =
+          it.itemKind === 'passthrough'
+            ? it.convertedBlob ?? it.sourceFile
+            : it.convertedBlob;
+
+        if (!blob || blob.size === 0 || it.status === 'error') {
+          writeErrors.push({
+            path: cleanSrcPath,
+            detail: it.statusMessage || 'Missing converted output',
+            size: it.sourceSize,
+          });
+          continue;
+        }
+
+        const outPath =
+          it.itemKind === 'passthrough'
+            ? cleanSrcPath
+            : replaceExtension(
+                cleanSrcPath,
+                it.convertedFormat ?? effectiveSettings.format
+              );
+
+        try {
+          await exportBlobToFolderTree(destRoot, outPath, blob);
+        } catch (err) {
+          writeErrors.push({
+            path: outPath,
+            detail: err instanceof Error ? err.message : 'Folder write failed',
+            size: blob.size,
+          });
+        }
+
+        setOperation({
+          active: true,
+          kind: 'writing-disk',
+          label: `Saving files to "${destRoot.name}"`,
+          completed: i + 1,
+          total: latestItems.length,
+          currentFileName: outPath,
+        });
+      }
+    } finally {
+      setOperation(IDLE_OPERATION);
+    }
+
+    if (writeErrors.length > 0) {
+      setReportModal({
+        variant: 'verification-error',
+        title: `Folder Export Incomplete (${writeErrors.length} issue${writeErrors.length === 1 ? '' : 's'})`,
+        subtitle: `Some files could not be written into "${destRoot.name}".`,
+        items: writeErrors,
+      });
+    }
+  }, [operation.active, effectiveSettings, convertItemWithSettings]);
+
   const selectedItem = useMemo(
     () => items.find((it) => it.id === selectedId) ?? null,
     [items, selectedId]
@@ -2821,6 +3511,10 @@ export default function App() {
           }
           thumbnailSize={settings.thumbnailSize}
           copyUnsupportedFiles={settings.copyUnsupportedFiles}
+          recompressAvif={settings.recompressAvif}
+          hasDiskFolderLinked={Boolean(linkedDiskFolderName)}
+          linkedDiskFolderName={linkedDiskFolderName ?? undefined}
+          diskAccessSupported={diskAccessSupported}
           storageSummary={storageSummary}
           isCollapsed={leftPanelCollapsed}
           onToggleCollapse={() =>
@@ -2839,14 +3533,18 @@ export default function App() {
             setSettings((prev) => ({ ...prev, thumbnailSize }))
           }
           onCopyUnsupportedFilesChange={handleToggleCopyUnsupportedFiles}
+          onRecompressAvifChange={(enabled) => void handleToggleRecompressAvif(enabled)}
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}
           onConvertAndDownloadAll={handleConvertAndDownloadAll}
+          onConvertInPlaceDisk={() => void handleConvertInPlaceDisk()}
+          onSaveToFolder={() => void handleSaveToFolder()}
           onCancelBatch={handleCancelOperation}
           onDownloadAllConverted={handleDownloadAllConverted}
           onAddFilesClick={() => fileInputRef.current?.click()}
           onAddFolderClick={() => folderInputRef.current?.click()}
+          onOpenDiskFolderClick={() => void handleOpenDiskFolderClick()}
         />
 
         <SideBySideComparator

@@ -6,6 +6,9 @@ import {
   Download,
   File as FileIcon,
   FolderOpen,
+  FolderOutput,
+  FolderSync,
+  HardDrive,
   Image as ImageIcon,
   Loader2,
   PanelLeftClose,
@@ -31,20 +34,28 @@ interface QueuePanelProps {
   isConvertAndDownloadBusy?: boolean;
   thumbnailSize: ThumbnailSize;
   copyUnsupportedFiles: boolean;
+  recompressAvif: boolean;
+  hasDiskFolderLinked: boolean;
+  linkedDiskFolderName?: string;
+  diskAccessSupported: boolean;
   storageSummary: StorageSummary;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
   onSelect: (id: string) => void;
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onCopyUnsupportedFilesChange: (enabled: boolean) => void;
+  onRecompressAvifChange: (enabled: boolean) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
   onConvertAndDownloadAll: () => void;
+  onConvertInPlaceDisk: () => void;
+  onSaveToFolder: () => void;
   onCancelBatch: () => void;
   onDownloadAllConverted: () => void;
   onAddFilesClick: () => void;
   onAddFolderClick: () => void;
+  onOpenDiskFolderClick: () => void;
 }
 
 const THUMB_CONFIG: Record<
@@ -97,20 +108,28 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isConvertAndDownloadBusy,
   thumbnailSize,
   copyUnsupportedFiles,
+  recompressAvif,
+  hasDiskFolderLinked,
+  linkedDiskFolderName,
+  diskAccessSupported,
   storageSummary,
   isCollapsed,
   onToggleCollapse,
   onSelect,
   onThumbnailSizeChange,
   onCopyUnsupportedFilesChange,
+  onRecompressAvifChange,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
   onConvertAndDownloadAll,
+  onConvertInPlaceDisk,
+  onSaveToFolder,
   onCancelBatch,
   onDownloadAllConverted,
   onAddFilesClick,
   onAddFolderClick,
+  onOpenDiskFolderClick,
 }) => {
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -179,42 +198,74 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       </div>
 
       {/* Dropzone Header */}
-      <div className="p-3 border-b border-[#262C36] shrink-0">
-        <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Upload className="w-4 h-4 text-[#4A9EFF] shrink-0" />
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-[#E6EAF0] truncate">
-                  Drop images or folders anywhere
-                </p>
-                <p className="text-[11px] text-[#8E97A4] truncate">
-                  PNG, JPEG, WebP, AVIF · Multi-level scan
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={onAddFilesClick}
-                className="px-2 py-1 text-[11px] font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2C3340] rounded transition-colors whitespace-nowrap cursor-pointer"
-              >
-                Files
-              </button>
-              <button
-                type="button"
-                onClick={onAddFolderClick}
-                className="px-2 py-1 text-[11px] font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2C3340] rounded transition-colors whitespace-nowrap cursor-pointer flex items-center gap-1"
-              >
-                <FolderOpen className="w-3 h-3" />
-                Folder
-              </button>
+      <div className="p-3 border-b border-[#262C36] shrink-0 space-y-2">
+        <div className="rounded-lg border border-dashed border-[#2E3542] bg-[#0F1217] px-3.5 py-2.5 space-y-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Upload className="w-4 h-4 text-[#4A9EFF] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-[#E6EAF0] truncate">
+                Drop images or folders anywhere
+              </p>
+              <p className="text-[11px] text-[#8E97A4] truncate">
+                PNG, JPEG, WebP, AVIF · PNG → AVIF Focus
+              </p>
             </div>
           </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onAddFilesClick}
+              className="px-2 py-1 text-[11px] font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2C3340] rounded transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              Add Files
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onAddFolderClick}
+              className="px-2 py-1 text-[11px] font-medium text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border border-[#2C3340] rounded transition-colors whitespace-nowrap cursor-pointer inline-flex items-center justify-center gap-1 disabled:opacity-50"
+            >
+              <FolderOpen className="w-3 h-3 shrink-0" />
+              Add Folder
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onOpenDiskFolderClick}
+              className={`px-2 py-1 text-[11px] font-medium border rounded transition-colors whitespace-nowrap cursor-pointer inline-flex items-center justify-center gap-1 disabled:opacity-50 ${
+                hasDiskFolderLinked
+                  ? 'text-[#93C5FD] bg-[#1B283A] hover:bg-[#22344C] border-[#4A9EFF]/50'
+                  : 'text-[#E6EAF0] bg-[#1A1E26] hover:bg-[#242A35] border-[#2C3340]'
+              }`}
+              title={
+                diskAccessSupported
+                  ? 'Open a local disk folder with Read/Write permission for in-place conversion and _converted backup'
+                  : 'Open Disk Folder (requires Chromium in top-level tab)'
+              }
+            >
+              <HardDrive className="w-3 h-3 text-[#4A9EFF] shrink-0" />
+              Disk (RW)
+            </button>
+          </div>
         </div>
+
+        {hasDiskFolderLinked && (
+          <div className="px-2.5 py-1.5 rounded border border-[#4A9EFF]/35 bg-[#121C29] flex items-center justify-between gap-2 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 text-[#93C5FD] min-w-0 truncate">
+              <FolderSync className="w-3.5 h-3.5 shrink-0 text-[#4A9EFF]" />
+              <span className="truncate font-mono">
+                {linkedDiskFolderName || 'Linked Folder'}
+              </span>
+            </span>
+            <span className="text-[10px] font-mono text-[#8E97A4] shrink-0">
+              Originals → _converted/
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Top List Toolbar: Thumbnail Size S / M / L & Copy Unsupported Toggle */}
+      {/* Top List Toolbar: Thumbnail Size S / M / L & Ingest Toggles */}
       <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#11151B] flex items-center justify-between gap-2 shrink-0">
         <span className="text-[11px] font-medium text-[#8E97A4] font-mono">
           {items.length} {items.length === 1 ? 'item' : 'items'}
@@ -241,7 +292,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
         </div>
       </div>
 
-      <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#0F1319] shrink-0">
+      <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#0F1319] shrink-0 space-y-1.5">
         <label
           className={`flex items-center justify-between gap-2 w-full select-none ${
             isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
@@ -256,6 +307,24 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
             checked={copyUnsupportedFiles}
             disabled={isBusy}
             onChange={(e) => onCopyUnsupportedFilesChange(e.target.checked)}
+            className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
+          />
+        </label>
+
+        <label
+          className={`flex items-center justify-between gap-2 w-full select-none ${
+            isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+          }`}
+          title="When disabled (default), existing .avif files are treated as unsupported in ZIP mode and skipped completely in Disk RW mode"
+        >
+          <span className="text-[11px] font-medium text-[#C8D0DC]">
+            Recompress AVIF
+          </span>
+          <input
+            type="checkbox"
+            checked={recompressAvif}
+            disabled={isBusy}
+            onChange={(e) => onRecompressAvifChange(e.target.checked)}
             className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
           />
         </label>
@@ -392,6 +461,14 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                             </span>
                           </>
                         ) : null}
+                        {!isPassthrough && item.qualityMetrics ? (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#93C5FD] tabular-nums">
+                              SSIM {item.qualityMetrics.ssim.toFixed(3)}
+                            </span>
+                          </>
+                        ) : null}
                       </div>
                       {hasFolder && thumbnailSize !== 's' && (
                         <div
@@ -418,9 +495,11 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                       <span
                         className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[#22C55E]/15 text-[#22C55E]"
                         title={
-                          isPassthrough
-                            ? 'Copied byte-for-byte unchanged'
-                            : 'Converted · Metadata & dates verified 1:1'
+                          item.diskExportState === 'moved_and_written'
+                            ? `Original moved to ${item.diskConvertedBackupPath || '_converted'} · Saved ${item.diskOutputPath || 'on disk'}`
+                            : isPassthrough
+                              ? 'Copied byte-for-byte unchanged'
+                              : 'Converted · Metadata & dates verified 1:1'
                         }
                       >
                         <Check className="w-4 h-4 stroke-[2.5]" />
@@ -558,8 +637,32 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
 
       {/* Bottom Sticky Actions */}
       <div className="p-3 border-t border-[#262C36] bg-[#13161C] flex flex-col gap-2 shrink-0">
+        {hasDiskFolderLinked && (
+          isConvertingBatch ? (
+            <button
+              type="button"
+              onClick={onCancelBatch}
+              className="w-full py-2 px-3 rounded-md bg-[#EF4444]/15 hover:bg-[#EF4444]/25 border border-[#EF4444]/50 text-[#FCA5A5] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              Stop Disk Conversion
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={items.length === 0 || isBusy}
+              onClick={onConvertInPlaceDisk}
+              className="w-full py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              title="Move each verified original to <folder>/_converted/ and save converted output directly in its original location"
+            >
+              <FolderSync className="w-3.5 h-3.5 shrink-0" />
+              Convert in Place (_converted)
+            </button>
+          )
+        )}
+
         <div className="flex items-center gap-2">
-          {isConvertingBatch ? (
+          {isConvertingBatch && !hasDiskFolderLinked ? (
             <button
               type="button"
               onClick={onCancelBatch}
@@ -573,7 +676,11 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
               type="button"
               disabled={items.length === 0 || isBusy}
               onClick={onConvertAll}
-              className="flex-1 py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              className={`flex-1 py-2 px-3 rounded-md font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed ${
+                hasDiskFolderLinked
+                  ? 'bg-[#1D232D] hover:bg-[#262E3B] disabled:opacity-45 border border-[#2F3746] text-[#E6EAF0]'
+                  : 'bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14]'
+              }`}
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               Convert All
@@ -586,28 +693,40 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
             className="flex-1 py-2 px-3 rounded-md bg-[#1D232D] hover:bg-[#262E3B] disabled:opacity-45 border border-[#2F3746] text-[#E6EAF0] font-medium text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
           >
             <Archive className="w-3.5 h-3.5 text-[#4A9EFF]" />
-            Download All Converted
+            Download ZIP
           </button>
         </div>
 
-        <button
-          type="button"
-          disabled={
-            items.length === 0 || (isConvertAndDownloadBusy ?? isBusy)
-          }
-          onClick={onConvertAndDownloadAll}
-          className="w-full py-2 px-3 rounded-md bg-[#1B283A] hover:bg-[#22344C] disabled:bg-[#191E27] disabled:opacity-45 border border-[#4A9EFF]/40 disabled:border-[#262C36] text-[#E6EAF0] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
-          title={
-            isScanning
-              ? 'Start converting loaded images now and wait until all remaining incoming files finish loading before finalizing the ZIP'
-              : 'Convert any missing or outdated images and stream all outputs directly into a fast STORE ZIP archive'
-          }
-        >
-          <Archive className="w-3.5 h-3.5 text-[#4A9EFF]" />
-          {isScanning && items.length > 0 && !(isConvertAndDownloadBusy ?? isBusy)
-            ? 'Convert & Download All (Wait for Scan)'
-            : 'Convert & Download All'}
-        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={
+              items.length === 0 || (isConvertAndDownloadBusy ?? isBusy)
+            }
+            onClick={onConvertAndDownloadAll}
+            className="py-2 px-2.5 rounded-md bg-[#1B283A] hover:bg-[#22344C] disabled:bg-[#191E27] disabled:opacity-45 border border-[#4A9EFF]/40 disabled:border-[#262C36] text-[#E6EAF0] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            title={
+              isScanning
+                ? 'Start converting loaded images now and wait until all remaining incoming files finish loading before finalizing the ZIP'
+                : 'Convert any missing or outdated images and stream all outputs directly into a fast STORE ZIP archive'
+            }
+          >
+            <Archive className="w-3.5 h-3.5 text-[#4A9EFF] shrink-0" />
+            {isScanning && items.length > 0 && !(isConvertAndDownloadBusy ?? isBusy)
+              ? 'Convert & ZIP...'
+              : 'Convert & ZIP'}
+          </button>
+          <button
+            type="button"
+            disabled={items.length === 0 || isBusy}
+            onClick={onSaveToFolder}
+            className="py-2 px-2.5 rounded-md bg-[#1A1E26] hover:bg-[#242A35] disabled:bg-[#191E27] disabled:opacity-45 border border-[#2F3746] disabled:border-[#262C36] text-[#E6EAF0] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            title="Convert and write files directly into a chosen output folder (no ZIP)"
+          >
+            <FolderOutput className="w-3.5 h-3.5 text-[#4A9EFF] shrink-0" />
+            Save to Folder
+          </button>
+        </div>
       </div>
     </aside>
   );

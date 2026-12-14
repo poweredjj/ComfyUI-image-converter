@@ -21,17 +21,16 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
     speed: 0, // Effort 10/10 (max compression)
     subsample: '420',
     lossless: false,
-  },
-  jpeg: {
-    quality: 88,
-    progressive: true,
-    subsample: '420',
+    qualityMode: 'manual',
+    targetSsim: 0.985,
   },
   png: {
     mode: 'lossless',
     maxColors: 256,
     stripNonComfyChunks: false,
   },
+  recompressAvif: false,
+  diskCollisionPolicy: 'rename',
   resizeScale: 1,
   concurrency: getInitialCpuDefaultConcurrency(),
   useMaxConcurrency: false,
@@ -58,7 +57,8 @@ export function loadSettings(): CompressionSettings {
                 : DEFAULT_SETTINGS.engine,
             splitDirection:
               legacy.splitDirection === 'vertical' ||
-              legacy.splitDirection === 'horizontal'
+              legacy.splitDirection === 'horizontal' ||
+              legacy.splitDirection === 'wipe'
                 ? legacy.splitDirection
                 : DEFAULT_SETTINGS.splitDirection,
           };
@@ -80,6 +80,12 @@ export function loadSettings(): CompressionSettings {
         ? Math.max(0, Math.min(9, Math.round(rawSpeed)))
         : DEFAULT_SETTINGS.avif.speed;
 
+    const rawTargetSsim = parsed?.avif?.targetSsim;
+    const clampedTargetSsim =
+      typeof rawTargetSsim === 'number' && Number.isFinite(rawTargetSsim)
+        ? Math.max(0.9, Math.min(0.999, Math.round(rawTargetSsim * 1000) / 1000))
+        : DEFAULT_SETTINGS.avif.targetSsim;
+
     const rawConc = parsed?.concurrency;
     const clampedConc =
       typeof rawConc === 'number' && Number.isFinite(rawConc)
@@ -88,23 +94,25 @@ export function loadSettings(): CompressionSettings {
 
     return {
       format:
-        parsed.format === 'avif' || parsed.format === 'jpeg' || parsed.format === 'png'
+        parsed.format === 'avif' || parsed.format === 'png'
           ? parsed.format
-          : DEFAULT_SETTINGS.format,
+          : 'avif', // Migrate removed 'jpeg' target cleanly to 'avif'
       avif: {
         ...DEFAULT_SETTINGS.avif,
         ...(parsed.avif || {}),
         crf: clampedCrf,
         speed: clampedSpeed,
-      },
-      jpeg: {
-        ...DEFAULT_SETTINGS.jpeg,
-        ...(parsed.jpeg || {}),
+        qualityMode:
+          parsed?.avif?.qualityMode === 'targetSsim' ? 'targetSsim' : 'manual',
+        targetSsim: clampedTargetSsim,
       },
       png: {
         ...DEFAULT_SETTINGS.png,
         ...(parsed.png || {}),
       },
+      recompressAvif: Boolean(parsed.recompressAvif),
+      diskCollisionPolicy:
+        parsed.diskCollisionPolicy === 'overwrite' ? 'overwrite' : 'rename',
       resizeScale:
         parsed.resizeScale === 1 ||
         parsed.resizeScale === 0.75 ||
@@ -127,6 +135,7 @@ export function loadSettings(): CompressionSettings {
       splitDirection:
         parsed.splitDirection === 'vertical' ||
         parsed.splitDirection === 'horizontal' ||
+        parsed.splitDirection === 'wipe' ||
         parsed.splitDirection === 'single'
           ? parsed.splitDirection
           : DEFAULT_SETTINGS.splitDirection,
@@ -177,7 +186,6 @@ export function getSettingsSignature(settings: CompressionSettings): string {
     engine: settings.engine,
     gpuId: settings.gpuId,
     avif: settings.avif,
-    jpeg: settings.jpeg,
     png: settings.png,
     resizeScale: settings.resizeScale,
   });

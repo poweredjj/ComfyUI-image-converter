@@ -16,6 +16,7 @@ import type {
   ComfyMetadata,
   CompressionSettings,
   ComputeCapabilities,
+  QualityMetrics,
   SourceFormat,
   TargetFormat,
 } from '../types/converter';
@@ -28,6 +29,7 @@ export interface BackgroundConvertResult {
   height: number;
   format: TargetFormat;
   metadataVerified: boolean;
+  qualityMetrics?: QualityMetrics;
   warningMessage?: string;
   correlationId?: string;
 }
@@ -459,6 +461,7 @@ export async function convertImageInWorker(
       height: number;
       format: TargetFormat;
       metadataVerified: boolean;
+      qualityMetrics?: QualityMetrics;
       warningMessage?: string;
       correlationId?: string;
     };
@@ -509,6 +512,7 @@ export async function convertImageInWorker(
       height: payload.height,
       format: payload.format,
       metadataVerified: payload.metadataVerified,
+      qualityMetrics: payload.qualityMetrics,
       warningMessage: payload.warningMessage,
       correlationId: payload.correlationId,
     };

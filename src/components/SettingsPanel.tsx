@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  AlertTriangle,
   Cpu,
   Database,
   PanelRightClose,
@@ -127,11 +126,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-4 space-y-5 min-h-0">
         {/* Output Format Switcher */}
         <div className="space-y-2">
-          <label className="block text-xs font-medium text-[#8E97A4]">
-            Output Format
-          </label>
-          <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-            {(['avif', 'jpeg', 'png'] as TargetFormat[]).map((fmt) => {
+          <div className="flex items-center justify-between text-xs">
+            <label className="font-medium text-[#8E97A4]">
+              Output Format
+            </label>
+            <span className="text-[10px] font-mono text-[#6B7482]">
+              PNG → AVIF Focus
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+            {(['avif', 'png'] as TargetFormat[]).map((fmt) => {
               const active = settings.format === fmt;
               return (
                 <button
@@ -150,17 +154,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               );
             })}
           </div>
-          {settings.format === 'jpeg' && (
-            <div
-              role="alert"
-              className="mt-2 rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-2.5 py-2 flex items-start gap-2"
-            >
-              <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444] shrink-0 mt-0.5" />
-              <p className="text-[11px] text-[#FCA5A5] leading-relaxed">
-                ComfyUI itself does not read workflows or A1111 tags from dropped JPEG files. EXIF metadata is still preserved (64 KB limit) for external readers — use AVIF or PNG for ComfyUI.
-              </p>
-            </div>
-          )}
         </div>
 
         {/* Compute Engine Switcher (GPU vs CPU) */}
@@ -219,7 +212,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   ? 'bg-[#252C38] text-[#E6EAF0]'
                   : 'text-[#8E97A4] hover:text-[#E6EAF0]'
               }`}
-              title="Use deterministic CPU WebAssembly encoders (libaom, MozJPEG, UPNG)"
+              title="Use deterministic CPU WebAssembly encoders (libaom, UPNG)"
             >
               <Cpu className="w-3.5 h-3.5" />
               CPU (WASM)
@@ -295,35 +288,118 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </label>
 
             {!settings.avif.lossless && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#8E97A4]">CRF (Constant Rate Factor)</span>
-                  <span className="font-mono text-[#E6EAF0]">
-                    {settings.avif.crf}
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <span className="block text-xs text-[#8E97A4]">
+                    Quality Targeting
                   </span>
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() =>
+                        onChange({
+                          ...settings,
+                          avif: { ...settings.avif, qualityMode: 'manual' },
+                        })
+                      }
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                        settings.avif.qualityMode === 'manual'
+                          ? 'bg-[#252C38] text-[#E6EAF0]'
+                          : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                      }`}
+                    >
+                      Manual CRF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() =>
+                        onChange({
+                          ...settings,
+                          avif: { ...settings.avif, qualityMode: 'targetSsim' },
+                        })
+                      }
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                        settings.avif.qualityMode === 'targetSsim'
+                          ? 'bg-[#252C38] text-[#93C5FD]'
+                          : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                      }`}
+                      title="Automatically search for the smallest AVIF file meeting your minimum SSIM visual quality floor"
+                    >
+                      Auto-CRF (SSIM)
+                    </button>
+                  </div>
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={63}
-                  step={1}
-                  value={settings.avif.crf}
-                  onChange={(e) =>
-                    onChange({
-                      ...settings,
-                      avif: {
-                        ...settings.avif,
-                        crf: Number(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-full studio-slider"
-                />
-                <div className="flex justify-between text-[10px] text-[#6B7482]">
-                  <span>0 (Lossless)</span>
-                  <span>18 (Default)</span>
-                  <span>63 (Smallest)</span>
-                </div>
+
+                {settings.avif.qualityMode === 'manual' ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#8E97A4]">
+                        CRF (Constant Rate Factor)
+                      </span>
+                      <span className="font-mono tabular-nums text-[#E6EAF0]">
+                        {settings.avif.crf}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={63}
+                      step={1}
+                      value={settings.avif.crf}
+                      onChange={(e) =>
+                        onChange({
+                          ...settings,
+                          avif: {
+                            ...settings.avif,
+                            crf: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full studio-slider"
+                    />
+                    <div className="flex justify-between text-[10px] text-[#6B7482]">
+                      <span>0 (Lossless)</span>
+                      <span>18 (Default)</span>
+                      <span>63 (Smallest)</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[#8E97A4]">Target SSIM Floor</span>
+                      <span className="font-mono tabular-nums text-[#93C5FD]">
+                        {settings.avif.targetSsim.toFixed(3)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.95}
+                      max={0.996}
+                      step={0.001}
+                      value={settings.avif.targetSsim}
+                      onChange={(e) =>
+                        onChange({
+                          ...settings,
+                          avif: {
+                            ...settings.avif,
+                            targetSsim: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full studio-slider"
+                    />
+                    <div className="flex justify-between text-[10px] text-[#6B7482] font-mono">
+                      <span>0.950 (Compact)</span>
+                      <span>0.985</span>
+                      <span>0.996 (Strict)</span>
+                    </div>
+                    <p className="text-[10px] text-[#6B7482] leading-relaxed">
+                      Finds the highest CRF (6–44) per image that keeps structural similarity at or above {settings.avif.targetSsim.toFixed(3)}.
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
@@ -398,100 +474,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
               </div>
             )}
-          </div>
-        )}
-
-        {/* JPEG Controls */}
-        {settings.format === 'jpeg' && (
-          <div className="space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-[#8E97A4]">Quality</span>
-                <span className="font-mono text-[#E6EAF0]">
-                  {settings.jpeg.quality}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={20}
-                max={100}
-                step={1}
-                value={settings.jpeg.quality}
-                onChange={(e) =>
-                  onChange({
-                    ...settings,
-                    jpeg: {
-                      ...settings.jpeg,
-                      quality: Number(e.target.value),
-                    },
-                  })
-                }
-                className="w-full studio-slider"
-              />
-              <div className="flex justify-between text-[10px] text-[#6B7482]">
-                <span>Compact</span>
-                <span>Balanced (85–92)</span>
-                <span>Max</span>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <span className="block text-xs text-[#8E97A4]">
-                Chroma Subsampling
-              </span>
-              <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChange({
-                      ...settings,
-                      jpeg: { ...settings.jpeg, subsample: '420' },
-                    })
-                  }
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    settings.jpeg.subsample === '420'
-                      ? 'bg-[#252C38] text-[#E6EAF0]'
-                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-                  }`}
-                >
-                  4:2:0 (Standard)
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChange({
-                      ...settings,
-                      jpeg: { ...settings.jpeg, subsample: '444' },
-                    })
-                  }
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
-                    settings.jpeg.subsample === '444'
-                      ? 'bg-[#252C38] text-[#E6EAF0]'
-                      : 'text-[#8E97A4] hover:text-[#E6EAF0]'
-                  }`}
-                >
-                  4:4:4 (Crisp)
-                </button>
-              </div>
-            </div>
-
-            <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
-              <span>Progressive Scan (MozJPEG)</span>
-              <input
-                type="checkbox"
-                checked={settings.jpeg.progressive}
-                onChange={(e) =>
-                  onChange({
-                    ...settings,
-                    jpeg: {
-                      ...settings.jpeg,
-                      progressive: e.target.checked,
-                    },
-                  })
-                }
-                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
-              />
-            </label>
           </div>
         )}
 
@@ -586,8 +568,66 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         )}
 
-        {/* Shared Resize & Concurrency */}
+        {/* Shared Resize, AVIF Policy & Disk Backup Conflict */}
         <div className="pt-4 border-t border-[#222832] space-y-4">
+          <div className="space-y-1.5">
+            <label
+              className={`flex items-center justify-between gap-2 text-xs text-[#E6EAF0] ${
+                isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
+              <span>Recompress AVIF</span>
+              <input
+                type="checkbox"
+                disabled={isBusy}
+                checked={settings.recompressAvif}
+                onChange={(e) =>
+                  onChange({ ...settings, recompressAvif: e.target.checked })
+                }
+                className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer disabled:cursor-not-allowed"
+              />
+            </label>
+            <p className="text-[10px] text-[#6B7482] leading-relaxed">
+              Off by default: skips existing .avif files in Disk RW mode and treats .avif as unsupported in ZIP mode.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <span className="block text-xs text-[#8E97A4]">
+              Disk Backup (_converted) Conflict
+            </span>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() =>
+                  onChange({ ...settings, diskCollisionPolicy: 'rename' })
+                }
+                className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                  settings.diskCollisionPolicy === 'rename'
+                    ? 'bg-[#252C38] text-[#E6EAF0]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+              >
+                Rename Backup
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() =>
+                  onChange({ ...settings, diskCollisionPolicy: 'overwrite' })
+                }
+                className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                  settings.diskCollisionPolicy === 'overwrite'
+                    ? 'bg-[#252C38] text-[#E6EAF0]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+              >
+                Overwrite
+              </button>
+            </div>
+          </div>
+
           <div className="space-y-2">
             <span className="block text-xs text-[#8E97A4]">Output Scale</span>
             <div className="grid grid-cols-3 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
@@ -719,29 +759,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
         {/* ComfyUI Metadata Compatibility Info */}
         <div className="pt-3 border-t border-[#222832] space-y-1.5">
-          <div
-            className={`flex items-center gap-1.5 text-xs font-medium ${
-              settings.format === 'jpeg' ? 'text-[#FCA5A5]' : 'text-[#E6EAF0]'
-            }`}
-          >
-            {settings.format === 'jpeg' ? (
-              <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
-            ) : (
-              <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
-            )}
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[#E6EAF0]">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
             <span>ComfyUI Workflow Preservation</span>
           </div>
-          <p
-            className={`text-[11px] leading-relaxed ${
-              settings.format === 'jpeg' ? 'text-[#FCA5A5]' : 'text-[#8E97A4]'
-            }`}
-          >
+          <p className="text-[11px] leading-relaxed text-[#8E97A4]">
             {settings.format === 'avif' &&
               'Preserves workflow, prompt JSON, and A1111 parameters 1:1 inside an ISOBMFF Exif box (and adds a ComfyUI-compatible workflow bridge for A1111-only sources so dropping AVIF into ComfyUI loads the workflow).'}
             {settings.format === 'png' &&
               'Writes native PNG tEXt/iTXt chunks (workflow, prompt, parameters) matching stock ComfyUI and A1111 exports 1:1.'}
-            {settings.format === 'jpeg' &&
-              'ComfyUI does not parse workflows when dropping JPEG files. Metadata is embedded in JPEG APP1 EXIF tags (64 KB limit) for external tools only — choose AVIF or PNG for ComfyUI.'}
           </p>
         </div>
       </div>

@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Columns2,
   Compass,
+  Contrast,
   Download,
   File as FileIcon,
   FileCode2,
@@ -13,12 +15,17 @@ import {
   Minimize,
   Play,
   Rows2,
+  SplitSquareHorizontal,
   Square,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
-import type { ImageQueueItem, SplitDirection } from '../types/converter';
+import type {
+  DiffAmplification,
+  ImageQueueItem,
+  SplitDirection,
+} from '../types/converter';
 import { ImageNavigator } from './ImageNavigator';
 
 interface SideBySideComparatorProps {
@@ -49,6 +56,15 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const [checkerboard, setCheckerboard] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [holdingBefore, setHoldingBefore] = useState(false);
+  const [wipePercent, setWipePercent] = useState(50);
+  const [diffAmp, setDiffAmp] = useState<DiffAmplification>('off');
+  const [diffCanvasDims, setDiffCanvasDims] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wipeContainerRef = useRef<HTMLDivElement | null>(null);
+  const wipeDraggingRef = useRef(false);
   const [showNavigator, setShowNavigator] = useState<boolean>(() => {
     try {
       return localStorage.getItem('comfy-navigator-open') === '1';
@@ -196,6 +212,108 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       document.removeEventListener('fullscreenchange', handleFsChange);
     };
   }, [isFullscreen]);
+
+  // Keyboard fine adjustment for Wipe Curtain (ArrowLeft / ArrowRight)
+  useEffect(() => {
+    if (splitDirection !== 'wipe' || !item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 2;
+      setWipePercent((prev) =>
+        Math.max(0, Math.min(100, prev + (e.key === 'ArrowRight' ? step : -step)))
+      );
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [splitDirection, item]);
+
+  const activeDisplayUrl = item?.convertedUrl || item?.previewUrl;
+
+  // Render amplified pixel difference canvas when Diff overlay is active
+  useEffect(() => {
+    if (diffAmp === 'off' || !item || item.itemKind === 'passthrough' || !activeDisplayUrl) {
+      setDiffCanvasDims(null);
+      return;
+    }
+
+    let cancelled = false;
+    const loadImg = (src: string) =>
+      new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = src;
+      });
+
+    void Promise.all([loadImg(item.sourceUrl), loadImg(activeDisplayUrl)])
+      .then(([srcImg, outImg]) => {
+        if (cancelled) return;
+        const maxDim = 2048;
+        const scaleDown = Math.min(
+          1,
+          maxDim / Math.max(1, item.width, item.height)
+        );
+        const w = Math.max(1, Math.round(item.width * scaleDown));
+        const h = Math.max(1, Math.round(item.height * scaleDown));
+
+        const c1 = document.createElement('canvas');
+        c1.width = w;
+        c1.height = h;
+        const ctx1 = c1.getContext('2d', { willReadFrequently: true });
+
+        const c2 = document.createElement('canvas');
+        c2.width = w;
+        c2.height = h;
+        const ctx2 = c2.getContext('2d', { willReadFrequently: true });
+
+        const targetCanvas = diffCanvasRef.current;
+        if (!ctx1 || !ctx2 || !targetCanvas) return;
+
+        ctx1.drawImage(srcImg, 0, 0, w, h);
+        ctx2.drawImage(outImg, 0, 0, w, h);
+
+        const d1 = ctx1.getImageData(0, 0, w, h).data;
+        const d2 = ctx2.getImageData(0, 0, w, h).data;
+
+        targetCanvas.width = w;
+        targetCanvas.height = h;
+        const outCtx = targetCanvas.getContext('2d');
+        if (!outCtx) return;
+
+        const outImgData = outCtx.createImageData(w, h);
+        const out = outImgData.data;
+        const amp = diffAmp;
+
+        for (let i = 0; i < out.length; i += 4) {
+          out[i] = Math.min(255, Math.abs(d1[i] - d2[i]) * amp);
+          out[i + 1] = Math.min(255, Math.abs(d1[i + 1] - d2[i + 1]) * amp);
+          out[i + 2] = Math.min(255, Math.abs(d1[i + 2] - d2[i + 2]) * amp);
+          out[i + 3] = 255;
+        }
+        outCtx.putImageData(outImgData, 0, 0);
+        setDiffCanvasDims({ width: w, height: h });
+      })
+      .catch(() => {
+        if (!cancelled) setDiffCanvasDims(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [diffAmp, item?.id, item?.sourceUrl, item?.width, item?.height, item?.itemKind, activeDisplayUrl]);
 
   const handleToggleFullscreen = () => {
     const next = !isFullscreen;
@@ -388,14 +506,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             Side-by-Side Compression Inspector
           </h2>
           <p className="text-sm text-[#8E97A4] leading-relaxed">
-            Add ComfyUI images or output folders on the left to inspect original vs. compressed pixels side-by-side at 1:1 native zoom and verify embedded workflow preservation.
+            Add ComfyUI images or output folders on the left to inspect original vs. compressed pixels side-by-side at 1:1 native zoom, verify SSIM/PSNR fidelity, and confirm workflow preservation.
           </p>
           <div className="pt-2 flex items-center justify-center gap-4 text-xs text-[#6B7482] font-mono">
             <span>PNG tEXt/iTXt</span>
             <span aria-hidden="true">·</span>
-            <span>JPEG APP1 EXIF</span>
-            <span aria-hidden="true">·</span>
             <span>AVIF ISOBMFF Exif</span>
+            <span aria-hidden="true">·</span>
+            <span>SSIM / Wipe / Diff</span>
           </div>
         </div>
       </main>
@@ -484,7 +602,34 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             </span>
           </div>
 
-          <div className="shrink-0 flex items-center justify-end gap-2 min-w-[210px] text-xs font-mono whitespace-nowrap">
+          <div className="shrink-0 flex items-center justify-end gap-2.5 min-w-[210px] text-xs font-mono tabular-nums whitespace-nowrap">
+            {item.qualityMetrics && hasConverted && !(item.previewError || item.status === 'error') && (
+              <span
+                className="inline-flex items-center gap-1.5 text-[#C8D0DC] pr-2 border-r border-[#242A33]"
+                title="Structural Similarity Index (SSIM), Peak Signal-to-Noise Ratio (PSNR), and chosen CRF"
+              >
+                {item.qualityMetrics.ssim >= 0.98 ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                )}
+                <span>SSIM {item.qualityMetrics.ssim.toFixed(3)}</span>
+                <span className="text-[#6B7482]" aria-hidden="true">·</span>
+                <span className="text-[#8E97A4]">
+                  {item.qualityMetrics.psnr >= 99.9
+                    ? 'Lossless'
+                    : `${item.qualityMetrics.psnr.toFixed(1)} dB`}
+                </span>
+                {item.qualityMetrics.chosenCrf !== undefined && (
+                  <>
+                    <span className="text-[#6B7482]" aria-hidden="true">·</span>
+                    <span className="text-[#93C5FD]">
+                      CRF {item.qualityMetrics.chosenCrf}
+                    </span>
+                  </>
+                )}
+              </span>
+            )}
             {item.previewError || item.status === 'error' ? (
               <span
                 className="text-[#EF4444] truncate max-w-[280px]"
@@ -552,6 +697,26 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               />
               Navigator
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDiffAmp((prev) =>
+                  prev === 'off' ? 4 : prev === 4 ? 12 : prev === 12 ? 1 : 'off'
+                );
+              }}
+              aria-pressed={diffAmp !== 'off'}
+              className={`px-2 py-1 text-xs font-medium border rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                diffAmp !== 'off'
+                  ? 'bg-[#4A9EFF]/15 border-[#4A9EFF]/60 text-[#93C5FD]'
+                  : 'bg-[#1A1E26] hover:bg-[#232934] border-[#2A303C] text-[#E6EAF0]'
+              }`}
+              title="Cycle Amplified Pixel Difference Map (Off → 4× → 12× → 1×)"
+            >
+              <Contrast className="w-3.5 h-3.5 text-[#4A9EFF]" />
+              <span className="font-mono tabular-nums">
+                {diffAmp === 'off' ? 'Diff' : `Diff ${diffAmp}×`}
+              </span>
+            </button>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
@@ -598,6 +763,19 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 aria-label="Horizontal split"
               >
                 <Rows2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onSplitDirectionChange('wipe')}
+                className={`p-1 rounded transition-colors cursor-pointer ${
+                  splitDirection === 'wipe'
+                    ? 'bg-[#4A9EFF] text-[#0B0E14]'
+                    : 'text-[#8E97A4] hover:text-[#E6EAF0]'
+                }`}
+                title="Wipe curtain overlay (drag divider or press Left/Right arrows)"
+                aria-label="Wipe curtain overlay"
+              >
+                <SplitSquareHorizontal className="w-3.5 h-3.5" />
               </button>
               <button
                 type="button"
@@ -706,9 +884,163 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
         </div>
       </div>
 
-      {/* Synchronized Split Panes or Single Hold-to-Compare Pane + Optional Floating Navigator */}
+      {/* Synchronized Split Panes, Wipe Curtain, or Single Hold-to-Compare Pane + Optional Floating Navigator */}
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-      {splitDirection === 'single' ? (
+      {splitDirection === 'wipe' ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
+            <span className="font-medium text-[#E6EAF0] flex items-center gap-2 min-w-0 truncate">
+              <span>Before · {item.sourceFormat.toUpperCase()}</span>
+              <span className="text-[#4A5260]" aria-hidden="true">/</span>
+              <span className="text-[#93C5FD]">
+                {diffAmp !== 'off'
+                  ? `Diff ${diffAmp}×`
+                  : `${item.convertedUrl ? 'After' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+              </span>
+              {displayVerified && hasConverted && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
+                  <CheckCircle2 className="w-3 h-3" />
+                  Verified
+                </span>
+              )}
+            </span>
+            <span className="font-mono tabular-nums text-[#8E97A4] shrink-0">
+              Wipe {Math.round(wipePercent)}% ·{' '}
+              {displaySize !== undefined
+                ? `${formatBytes(item.sourceSize)} → ${formatBytes(displaySize)}`
+                : `${formatBytes(item.sourceSize)}`}
+            </span>
+          </div>
+
+          <div
+            ref={(el) => {
+              leftPaneRef.current = el;
+              wipeContainerRef.current = el;
+            }}
+            onWheel={handleWheel}
+            onDoubleClick={handleDoubleClick}
+            onPointerDown={handlePointerDown}
+            onPointerMove={(e) => {
+              if (wipeDraggingRef.current && wipeContainerRef.current) {
+                const rect = wipeContainerRef.current.getBoundingClientRect();
+                if (rect.width > 0) {
+                  const pct = ((e.clientX - rect.left) / rect.width) * 100;
+                  setWipePercent(Math.max(0, Math.min(100, pct)));
+                }
+                return;
+              }
+              handlePointerMove(e);
+            }}
+            onPointerUp={(e) => {
+              wipeDraggingRef.current = false;
+              handlePointerUp(e);
+            }}
+            onPointerCancel={(e) => {
+              wipeDraggingRef.current = false;
+              handlePointerUp(e);
+            }}
+            className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+              checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+            }`}
+          >
+            {/* Right / Bottom Layer: Converted (or Amplified Diff Map when active) */}
+            {hasConverted ? (
+              <>
+                <img
+                  src={displayUrl}
+                  alt={`Converted ${item.name}`}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: pixelated ? 'pixelated' : 'auto',
+                    visibility: diffAmp !== 'off' && diffCanvasDims ? 'hidden' : 'visible',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+                <canvas
+                  ref={diffCanvasRef}
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: 'pixelated',
+                    display: diffAmp !== 'off' ? 'block' : 'none',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+              </>
+            ) : (
+              <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
+                <span className="text-xs text-[#8E97A4]">
+                  {isBusy ? 'Waiting in queue...' : 'Generating preview...'}
+                </span>
+              </div>
+            )}
+
+            {/* Left / Clipped Layer: Original */}
+            <div
+              className="absolute inset-0 pointer-events-none overflow-hidden"
+              style={{ clipPath: `inset(0 ${100 - wipePercent}% 0 0)` }}
+            >
+              <img
+                src={item.sourceUrl}
+                alt={`Original ${item.name}`}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={{
+                  width: `${item.width}px`,
+                  height: `${item.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transformOrigin: '0 0',
+                  imageRendering: pixelated ? 'pixelated' : 'auto',
+                }}
+                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+              />
+            </div>
+
+            {/* Wipe Curtain Divider Handle */}
+            <div
+              role="slider"
+              aria-label="Before and after curtain position"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(wipePercent)}
+              tabIndex={0}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (e.button !== 0) return;
+                wipeDraggingRef.current = true;
+                wipeContainerRef.current?.setPointerCapture(e.pointerId);
+              }}
+              style={{ left: `${wipePercent}%` }}
+              className="absolute inset-y-0 -translate-x-1/2 w-5 flex items-center justify-center cursor-ew-resize z-10 group"
+              title="Drag wipe divider · ArrowLeft / ArrowRight to nudge"
+            >
+              <div className="w-0.5 h-full bg-[#4A9EFF] shadow-[0_0_8px_rgba(74,158,255,0.6)]" />
+              <div className="absolute w-6 h-8 rounded border border-[#4A9EFF] bg-[#13161C]/95 flex items-center justify-center shadow-lg">
+                <div className="flex gap-0.5">
+                  <span className="w-0.5 h-3 bg-[#93C5FD] rounded-full" />
+                  <span className="w-0.5 h-3 bg-[#93C5FD] rounded-full" />
+                </div>
+              </div>
+            </div>
+
+            {/* Subtle Corner Labels */}
+            <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-[#13161C]/85 border border-[#2A303C] text-[10px] font-mono text-[#E6EAF0] pointer-events-none">
+              BEFORE
+            </div>
+            <div className="absolute top-3 right-3 px-2 py-0.5 rounded bg-[#13161C]/85 border border-[#2A303C] text-[10px] font-mono text-[#93C5FD] pointer-events-none">
+              {diffAmp !== 'off' ? `DIFF ${diffAmp}×` : 'AFTER'}
+            </div>
+          </div>
+        </div>
+      ) : splitDirection === 'single' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
             {holdingBefore ? (
@@ -718,8 +1050,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             ) : (
               <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
                 <span className="shrink-0">
-                  After · {item.convertedUrl ? 'Converted' : 'Preview'}
-                  {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
+                  {diffAmp !== 'off'
+                    ? `Diff ${diffAmp}×`
+                    : `After · ${item.convertedUrl ? 'Converted' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -772,21 +1105,38 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             />
 
             {hasConverted ? (
-              <img
-                src={displayUrl}
-                alt={`Converted ${item.name}`}
-                draggable={false}
-                referrerPolicy="no-referrer"
-                style={{
-                  width: `${item.width}px`,
-                  height: `${item.height}px`,
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                  transformOrigin: '0 0',
-                  imageRendering: pixelated ? 'pixelated' : 'auto',
-                  visibility: holdingBefore ? 'hidden' : 'visible',
-                }}
-                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
-              />
+              <>
+                <img
+                  src={displayUrl}
+                  alt={`Converted ${item.name}`}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: pixelated ? 'pixelated' : 'auto',
+                    visibility:
+                      holdingBefore || (diffAmp !== 'off' && diffCanvasDims)
+                        ? 'hidden'
+                        : 'visible',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+                <canvas
+                  ref={diffCanvasRef}
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: 'pixelated',
+                    display: !holdingBefore && diffAmp !== 'off' ? 'block' : 'none',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+              </>
             ) : !holdingBefore ? (
               item.previewError || item.status === 'error' ? (
                 <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
@@ -885,13 +1235,14 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             </div>
           </div>
 
-          {/* Right Pane: Converted / Preview */}
+          {/* Right Pane: Converted / Preview / Diff */}
           <div className="relative flex flex-col min-h-0 overflow-hidden">
             <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
               <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
                 <span className="shrink-0">
-                  {item.convertedUrl ? 'Converted' : 'Preview'}
-                  {displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}
+                  {diffAmp !== 'off'
+                    ? `Diff ${diffAmp}×`
+                    : `${item.convertedUrl ? 'Converted' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -934,6 +1285,19 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                     transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
                     transformOrigin: '0 0',
                     imageRendering: pixelated ? 'pixelated' : 'auto',
+                    visibility: diffAmp !== 'off' && diffCanvasDims ? 'hidden' : 'visible',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+                <canvas
+                  ref={diffCanvasRef}
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: 'pixelated',
+                    display: diffAmp !== 'off' ? 'block' : 'none',
                   }}
                   className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
                 />
@@ -1011,9 +1375,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
       {/* Subtle Bottom Helper Strip */}
       <div className="h-7 shrink-0 border-t border-[#1D222B] bg-[#0F1217] px-4 flex items-center justify-between gap-3 overflow-hidden text-[11px] text-[#6B7482]">
         <span className="truncate">
-          {splitDirection === 'single'
-            ? 'Hold left click for Before · Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'
-            : 'Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'}
+          {splitDirection === 'wipe'
+            ? 'Drag wipe handle or press Left/Right arrows · Drag image to pan · Scroll to zoom · Double-click Fit / 100%'
+            : splitDirection === 'single'
+              ? 'Hold left click for Before · Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'
+              : 'Drag to pan · Scroll to zoom · Double-click to toggle Fit / 100%'}
         </span>
         <span className="font-mono shrink-0">
           {item.metadata.hasWorkflow

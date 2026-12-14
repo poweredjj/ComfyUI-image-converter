@@ -1,4 +1,10 @@
-import type { TargetFormat } from '../types/converter';
+import type {
+  DiskCollisionPolicy,
+  DiskDirHandleRW,
+  DiskHandleRW,
+  DiskItemHandles,
+  TargetFormat,
+} from '../types/converter';
 
 const SUPPORTED_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.avif']);
 
@@ -13,6 +19,16 @@ export function isSupportedImageFile(file: File): boolean {
     file.type === 'image/webp' ||
     file.type === 'image/avif'
   );
+}
+
+export function isAvifFile(file: File): boolean {
+  return file.name.toLowerCase().endsWith('.avif') || file.type === 'image/avif';
+}
+
+export function isUnderConvertedDirectory(relativePath: string): boolean {
+  const norm = normalizeRelativePath(relativePath);
+  if (!norm) return false;
+  return norm.split('/').some((seg) => seg.toLowerCase() === '_converted');
 }
 
 export function isSidecarTextFile(file: File): boolean {
@@ -46,6 +62,7 @@ export function getFileNameFromPath(path: string): string {
 export interface DiscoveredFile {
   file: File;
   relativePath: string;
+  diskHandles?: DiskItemHandles;
 }
 
 export interface SidecarTextRecord {
@@ -356,6 +373,8 @@ function getFileFromEntry(
 }
 
 export interface ScanDataTransferOptions {
+  recompressAvif?: boolean;
+  skipConvertedDirs?: boolean;
   onFound?: (count: number, currentName: string) => void;
   onFile?: (discovered: DiscoveredFile) => void;
   onTextFile?: (discovered: DiscoveredFile) => void;
@@ -393,9 +412,14 @@ function emitDiscoveredFile(
   }
 
   const cleanRel = normalizeRelativePath(relativePath) || normalizeRelativePath(file.name) || file.name;
+  if (ctx.options?.skipConvertedDirs !== false && isUnderConvertedDirectory(cleanRel)) {
+    return;
+  }
   const dedupKey = `${cleanRel.toLowerCase()}|${file.size}|${file.lastModified}`;
+  const treatAvifAsUnsupported =
+    ctx.options?.recompressAvif === false && isAvifFile(file);
 
-  if (isSupportedImageFile(file)) {
+  if (isSupportedImageFile(file) && !treatAvifAsUnsupported) {
     if (ctx.seenImageKeys.has(dedupKey)) return;
     ctx.seenImageKeys.add(dedupKey);
     ctx.diagnostics.discoveredImages++;
@@ -445,6 +469,12 @@ async function walkEntry(
 
   if (entry.isDirectory) {
     const dirEntry = entry as FileSystemDirectoryEntry;
+    if (
+      ctx.options?.skipConvertedDirs !== false &&
+      dirEntry.name.toLowerCase() === '_converted'
+    ) {
+      return;
+    }
     ctx.diagnostics.entryDirectoryCount++;
     if (!parentPath && dirEntry.name) {
       pushUniqueBounded(ctx.diagnostics.directoryNames, dirEntry.name);
@@ -524,6 +554,12 @@ async function walkFileSystemHandle(
   }
 
   if (handle.kind === 'directory') {
+    if (
+      ctx.options?.skipConvertedDirs !== false &&
+      handle.name.toLowerCase() === '_converted'
+    ) {
+      return;
+    }
     ctx.diagnostics.handleDirectoryCount++;
     if (!parentPath && handle.name) {
       pushUniqueBounded(ctx.diagnostics.directoryNames, handle.name);
@@ -722,7 +758,10 @@ export function scanFileList(fileList: FileList): DiscoveredFile[] {
   return discovered;
 }
 
-export function scanFileListWithSidecars(fileList: FileList): {
+export function scanFileListWithSidecars(
+  fileList: FileList,
+  options?: { recompressAvif?: boolean; skipConvertedDirs?: boolean }
+): {
   images: DiscoveredFile[];
   textFiles: DiscoveredFile[];
   unsupportedFiles: DiscoveredFile[];
@@ -730,11 +769,18 @@ export function scanFileListWithSidecars(fileList: FileList): {
   const images: DiscoveredFile[] = [];
   const textFiles: DiscoveredFile[] = [];
   const unsupportedFiles: DiscoveredFile[] = [];
+  const recompressAvif = options?.recompressAvif ?? true;
+  const skipConvertedDirs = options?.skipConvertedDirs ?? true;
+
   for (const file of Array.from(fileList)) {
     const rawRel =
       (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
     const rel = normalizeRelativePath(rawRel) || file.name;
-    if (isSupportedImageFile(file)) {
+    if (skipConvertedDirs && isUnderConvertedDirectory(rel)) {
+      continue;
+    }
+    const treatAvifAsUnsupported = !recompressAvif && isAvifFile(file);
+    if (isSupportedImageFile(file) && !treatAvifAsUnsupported) {
       images.push({ file, relativePath: rel });
     } else if (isSidecarTextFile(file)) {
       textFiles.push({ file, relativePath: rel });
@@ -789,11 +835,340 @@ export function formatBytes(bytes: number): string {
 
 export function replaceExtension(path: string, format: TargetFormat): string {
   const normalized = normalizeRelativePath(path) || path;
-  const ext = format === 'jpeg' ? 'jpg' : format;
+  const ext = format;
   const lastSlash = normalized.lastIndexOf('/');
   const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash + 1) : '';
   const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
   const dot = base.lastIndexOf('.');
   const stem = dot > 0 ? base.slice(0, dot) : base;
   return `${dir}${stem}.${ext}`;
+}
+
+// ============================================================================
+// File System Access API (Direct Folder Export & In-Place _converted Backup)
+// ============================================================================
+
+export function isFileSystemAccessAvailable(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { showDirectoryPicker?: unknown })
+      .showDirectoryPicker === 'function'
+  );
+}
+
+export async function ensureDirectoryPermission(
+  handle: DiskDirHandleRW,
+  mode: 'read' | 'readwrite'
+): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({ mode });
+      if (current === 'granted') return true;
+      if (typeof handle.requestPermission === 'function') {
+        const next = await handle.requestPermission({ mode });
+        return next === 'granted';
+      }
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function pickDirectoryHandle(
+  mode: 'read' | 'readwrite'
+): Promise<DiskDirHandleRW> {
+  const picker = (
+    window as unknown as {
+      showDirectoryPicker?: (opts?: {
+        mode?: 'read' | 'readwrite';
+      }) => Promise<DiskDirHandleRW>;
+    }
+  ).showDirectoryPicker;
+  if (typeof picker !== 'function') {
+    throw new Error('File System Access API (showDirectoryPicker) is unavailable in this browser');
+  }
+  const dir = await picker({ mode });
+  const granted = await ensureDirectoryPermission(dir, mode);
+  if (!granted) {
+    throw new Error(
+      `Permission "${mode}" was not granted for folder "${dir.name}".`
+    );
+  }
+  return dir;
+}
+
+export interface DiskScanOptions {
+  recompressAvif: boolean;
+  onFile: (discovered: DiscoveredFile) => void;
+  onTextFile: (discovered: DiscoveredFile) => void;
+  onSkippedAvif?: (relativePath: string) => void;
+  signal?: AbortSignal;
+}
+
+export async function scanDiskDirectoryRW(
+  rootDirHandle: DiskDirHandleRW,
+  options: DiskScanOptions
+): Promise<{ skippedAvifCount: number }> {
+  let skippedAvifCount = 0;
+
+  const walk = async (
+    dirHandle: DiskDirHandleRW,
+    parentRel: string
+  ): Promise<void> => {
+    if (options.signal?.aborted) return;
+
+    const iterable =
+      typeof dirHandle.values === 'function'
+        ? dirHandle.values()
+        : typeof dirHandle.entries === 'function'
+          ? (async function* () {
+              for await (const [, child] of dirHandle.entries!()) {
+                yield child;
+              }
+            })()
+          : null;
+    if (!iterable) return;
+
+    const children: FileSystemHandle[] = [];
+    for await (const child of iterable) {
+      if (options.signal?.aborted) return;
+      children.push(child);
+    }
+
+    // Read .txt sidecars before images, and directories after files
+    children.sort((a, b) => {
+      const wa =
+        a.kind === 'file' && a.name.toLowerCase().endsWith('.txt')
+          ? 0
+          : a.kind === 'file'
+            ? 1
+            : 2;
+      const wb =
+        b.kind === 'file' && b.name.toLowerCase().endsWith('.txt')
+          ? 0
+          : b.kind === 'file'
+            ? 1
+            : 2;
+      return wa - wb;
+    });
+
+    for (const child of children) {
+      if (options.signal?.aborted) return;
+      if (child.kind === 'directory') {
+        if (child.name.toLowerCase() === '_converted') {
+          continue;
+        }
+        const nextRel = parentRel ? `${parentRel}/${child.name}` : child.name;
+        await walk(child as DiskDirHandleRW, nextRel);
+        continue;
+      }
+
+      if (child.kind === 'file') {
+        const fileHandle = child as DiskHandleRW;
+        let file: File;
+        try {
+          file = await fileHandle.getFile();
+        } catch {
+          continue;
+        }
+        if (options.signal?.aborted) return;
+        const rel = parentRel ? `${parentRel}/${file.name}` : file.name;
+
+        if (isSidecarTextFile(file)) {
+          options.onTextFile({ file, relativePath: rel });
+        } else if (isSupportedImageFile(file)) {
+          if (isAvifFile(file) && !options.recompressAvif) {
+            skippedAvifCount++;
+            options.onSkippedAvif?.(rel);
+            continue;
+          }
+          options.onFile({
+            file,
+            relativePath: rel,
+            diskHandles: {
+              rootDirHandle,
+              parentDirHandle: dirHandle,
+              fileHandle,
+            },
+          });
+        }
+      }
+    }
+  };
+
+  await walk(rootDirHandle, '');
+  return { skippedAvifCount };
+}
+
+async function entryExistsInDir(
+  dir: DiskDirHandleRW,
+  name: string
+): Promise<boolean> {
+  try {
+    await dir.getFileHandle(name);
+    return true;
+  } catch {
+    // check if a directory with same name exists
+    try {
+      await dir.getDirectoryHandle(name);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function resolveUniqueNameInDir(
+  dir: DiskDirHandleRW,
+  fileName: string
+): Promise<string> {
+  if (!(await entryExistsInDir(dir, fileName))) {
+    return fileName;
+  }
+  const dot = fileName.lastIndexOf('.');
+  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+  const ext = dot > 0 ? fileName.slice(dot) : '';
+  let counter = 2;
+  while (await entryExistsInDir(dir, `${stem} (${counter})${ext}`)) {
+    counter++;
+  }
+  return `${stem} (${counter})${ext}`;
+}
+
+async function writeBlobToFileHandle(
+  handle: DiskHandleRW,
+  blob: Blob
+): Promise<void> {
+  const writable = await handle.createWritable();
+  try {
+    await writable.write(blob);
+    await writable.close();
+  } catch (err) {
+    try {
+      await writable.abort();
+    } catch {
+      // ignore abort error
+    }
+    throw err;
+  }
+  const verified = await handle.getFile();
+  if (verified.size !== blob.size) {
+    throw new Error(
+      `Disk write verification failed for "${handle.name}": expected ${blob.size} B, wrote ${verified.size} B`
+    );
+  }
+}
+
+export async function writeConvertedItemInPlace(params: {
+  parentDirHandle: DiskDirHandleRW;
+  fileHandle: DiskHandleRW;
+  sourceFile: File;
+  relativePath: string;
+  outputBlob: Blob;
+  targetFormat: TargetFormat;
+  collisionPolicy: DiskCollisionPolicy;
+}): Promise<{ backupPath: string; outputPath: string }> {
+  const {
+    parentDirHandle,
+    fileHandle,
+    sourceFile,
+    relativePath,
+    outputBlob,
+    targetFormat,
+    collisionPolicy,
+  } = params;
+
+  if (outputBlob.size === 0) {
+    throw new Error(`Refusing to write empty output for "${relativePath}"`);
+  }
+
+  const rwGranted = await ensureDirectoryPermission(
+    parentDirHandle,
+    'readwrite'
+  );
+  if (!rwGranted) {
+    throw new Error(
+      `Read/write permission denied for directory containing "${relativePath}"`
+    );
+  }
+
+  // 1. Create or open <dir>/_converted/
+  const convertedDir = (await parentDirHandle.getDirectoryHandle('_converted', {
+    create: true,
+  })) as DiskDirHandleRW;
+
+  // 2. Determine backup filename in _converted/
+  const backupFileName =
+    collisionPolicy === 'rename'
+      ? await resolveUniqueNameInDir(convertedDir, sourceFile.name)
+      : sourceFile.name;
+
+  // 3. Move original into _converted/ (prefer native FileSystemFileHandle.move(), fallback to verified copy + delete)
+  let moved = false;
+  if (typeof fileHandle.move === 'function') {
+    try {
+      await fileHandle.move(convertedDir, backupFileName);
+      const checkHandle = (await convertedDir.getFileHandle(
+        backupFileName
+      )) as DiskHandleRW;
+      const checkFile = await checkHandle.getFile();
+      if (checkFile.size !== sourceFile.size) {
+        throw new Error(
+          `Moved backup size mismatch for "${sourceFile.name}": expected ${sourceFile.size} B, got ${checkFile.size} B`
+        );
+      }
+      moved = true;
+    } catch {
+      moved = false;
+    }
+  }
+
+  if (!moved) {
+    const freshSrc = await fileHandle.getFile().catch(() => sourceFile);
+    const backupHandle = (await convertedDir.getFileHandle(backupFileName, {
+      create: true,
+    })) as DiskHandleRW;
+    await writeBlobToFileHandle(backupHandle, freshSrc);
+    // Only delete original entry after verified backup copy succeeded
+    await parentDirHandle.removeEntry(fileHandle.name);
+  }
+
+  // 4. Write converted output directly into parentDirHandle
+  const outFileName = replaceExtension(sourceFile.name, targetFormat);
+  const outHandle = (await parentDirHandle.getFileHandle(outFileName, {
+    create: true,
+  })) as DiskHandleRW;
+  await writeBlobToFileHandle(outHandle, outputBlob);
+
+  const parentRel = getParentDirectory(relativePath);
+  const backupPath = parentRel
+    ? `${parentRel}/_converted/${backupFileName}`
+    : `_converted/${backupFileName}`;
+  const outputPath = parentRel ? `${parentRel}/${outFileName}` : outFileName;
+  return { backupPath, outputPath };
+}
+
+export async function exportBlobToFolderTree(
+  rootDirHandle: DiskDirHandleRW,
+  relativePath: string,
+  blob: Blob
+): Promise<string> {
+  const clean = normalizeRelativePath(relativePath) || 'image.avif';
+  const parts = clean.split('/').filter(Boolean);
+  const fileName = parts.pop() || 'image.avif';
+
+  let currentDir = rootDirHandle;
+  for (const seg of parts) {
+    currentDir = (await currentDir.getDirectoryHandle(seg, {
+      create: true,
+    })) as DiskDirHandleRW;
+  }
+
+  const outHandle = (await currentDir.getFileHandle(fileName, {
+    create: true,
+  })) as DiskHandleRW;
+  await writeBlobToFileHandle(outHandle, blob);
+  return clean;
 }

@@ -1,11 +1,9 @@
 import encodeAvif from '@jsquash/avif/encode';
-import encodeJpeg from '@jsquash/jpeg/encode';
 import UPNG from 'upng-js';
 import {
   extractComfyMetadata,
   extractImageDimensionsFromBytes,
   injectAvifMetadata,
-  injectJpegMetadata,
   injectPngMetadata,
   verifyConvertedMetadata1To1,
 } from './comfyMetadata';
@@ -15,6 +13,7 @@ import type {
   CompressionSettings,
   ComputeCapabilities,
   GpuAdapterInfo,
+  QualityMetrics,
   TargetFormat,
 } from '../types/converter';
 
@@ -33,6 +32,7 @@ export interface WorkerEncodedPayload {
   height: number;
   format: TargetFormat;
   metadataVerified: boolean;
+  qualityMetrics?: QualityMetrics;
   warningMessage?: string;
   correlationId?: string;
 }
@@ -94,10 +94,173 @@ export function getTargetMimeType(format: TargetFormat): string {
   switch (format) {
     case 'avif':
       return 'image/avif';
-    case 'jpeg':
-      return 'image/jpeg';
     case 'png':
       return 'image/png';
+  }
+}
+
+export function computeSsimAndPsnr(
+  refRgba: Uint8ClampedArray | Uint8Array,
+  testRgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): { ssim: number; psnr: number } {
+  const pixelCount = Math.max(1, width * height);
+  const len = Math.min(refRgba.length, testRgba.length, pixelCount * 4);
+  if (len < 4) {
+    return { ssim: 1, psnr: 99.9 };
+  }
+
+  let sse = 0;
+  for (let i = 0; i < len; i += 4) {
+    const dr = refRgba[i] - testRgba[i];
+    const dg = refRgba[i + 1] - testRgba[i + 1];
+    const db = refRgba[i + 2] - testRgba[i + 2];
+    sse += dr * dr + dg * dg + db * db;
+  }
+
+  if (sse === 0) {
+    return { ssim: 1, psnr: 99.9 };
+  }
+
+  const mse = sse / (pixelCount * 3);
+  const psnr = Math.min(
+    99.9,
+    Math.max(0, 10 * Math.log10((255 * 255) / mse))
+  );
+
+  // Compute BT.601 luma for fast perceptual block SSIM
+  const lumaRef = new Float32Array(pixelCount);
+  const lumaTest = new Float32Array(pixelCount);
+  for (let p = 0, i = 0; p < pixelCount && i < len; p++, i += 4) {
+    lumaRef[p] =
+      0.299 * refRgba[i] + 0.587 * refRgba[i + 1] + 0.114 * refRgba[i + 2];
+    lumaTest[p] =
+      0.299 * testRgba[i] + 0.587 * testRgba[i + 1] + 0.114 * testRgba[i + 2];
+  }
+
+  const c1 = 6.5025; // (0.01 * 255)^2
+  const c2 = 58.5225; // (0.03 * 255)^2
+
+  if (width < 8 || height < 8) {
+    let sumX = 0;
+    let sumY = 0;
+    for (let p = 0; p < pixelCount; p++) {
+      sumX += lumaRef[p];
+      sumY += lumaTest[p];
+    }
+    const muX = sumX / pixelCount;
+    const muY = sumY / pixelCount;
+    let varX = 0;
+    let varY = 0;
+    let covXY = 0;
+    for (let p = 0; p < pixelCount; p++) {
+      const dx = lumaRef[p] - muX;
+      const dy = lumaTest[p] - muY;
+      varX += dx * dx;
+      varY += dy * dy;
+      covXY += dx * dy;
+    }
+    varX /= pixelCount;
+    varY /= pixelCount;
+    covXY /= pixelCount;
+    const ssimSingle =
+      ((2 * muX * muY + c1) * (2 * covXY + c2)) /
+      ((muX * muX + muY * muY + c1) * (varX + varY + c2));
+    return {
+      ssim: Math.max(0, Math.min(1, ssimSingle)),
+      psnr: Number(psnr.toFixed(2)),
+    };
+  }
+
+  const blockSize = 8;
+  const step = pixelCount > 1_500_000 ? 8 : 4;
+  let ssimSum = 0;
+  let blockCount = 0;
+
+  for (let y = 0; y <= height - blockSize; y += step) {
+    for (let x = 0; x <= width - blockSize; x += step) {
+      let sumX = 0;
+      let sumY = 0;
+      let sumX2 = 0;
+      let sumY2 = 0;
+      let sumXY = 0;
+
+      for (let by = 0; by < blockSize; by++) {
+        const rowOffset = (y + by) * width + x;
+        for (let bx = 0; bx < blockSize; bx++) {
+          const lx = lumaRef[rowOffset + bx];
+          const ly = lumaTest[rowOffset + bx];
+          sumX += lx;
+          sumY += ly;
+          sumX2 += lx * lx;
+          sumY2 += ly * ly;
+          sumXY += lx * ly;
+        }
+      }
+
+      const n = 64;
+      const muX = sumX / n;
+      const muY = sumY / n;
+      const varX = Math.max(0, sumX2 / n - muX * muX);
+      const varY = Math.max(0, sumY2 / n - muY * muY);
+      const covXY = sumXY / n - muX * muY;
+
+      const ssimBlock =
+        ((2 * muX * muY + c1) * (2 * covXY + c2)) /
+        ((muX * muX + muY * muY + c1) * (varX + varY + c2));
+      ssimSum += ssimBlock;
+      blockCount++;
+    }
+  }
+
+  const ssim = blockCount > 0 ? ssimSum / blockCount : 1;
+  return {
+    ssim: Number(Math.max(0, Math.min(1, ssim)).toFixed(5)),
+    psnr: Number(psnr.toFixed(2)),
+  };
+}
+
+async function decodeEncodedBytesToRgba(
+  bytes: Uint8Array,
+  mimeType: string,
+  expectedWidth: number,
+  expectedHeight: number
+): Promise<Uint8ClampedArray | null> {
+  if (typeof createImageBitmap !== 'function') return null;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(new Blob([copy.buffer], { type: mimeType }));
+    if (bitmap.width !== expectedWidth || bitmap.height !== expectedHeight) {
+      return null;
+    }
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(expectedWidth, expectedHeight);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0, expectedWidth, expectedHeight);
+      return ctx.getImageData(0, 0, expectedWidth, expectedHeight).data;
+    }
+    if (typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      canvas.width = expectedWidth;
+      canvas.height = expectedHeight;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0, expectedWidth, expectedHeight);
+      return ctx.getImageData(0, 0, expectedWidth, expectedHeight).data;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      bitmap?.close();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -1039,24 +1202,6 @@ export async function encodeRawImageDataCore(
     }
   }
 
-  if (settings.format === 'jpeg') {
-    try {
-      const buffer = await encodeJpeg(imageData, {
-        quality: settings.jpeg.quality,
-        progressive: settings.jpeg.progressive,
-        auto_subsample: settings.jpeg.subsample === '420',
-        chroma_subsample: settings.jpeg.subsample === '420' ? 2 : 1,
-      });
-      return new Uint8Array(buffer);
-    } catch {
-      return encodeViaCanvasFallback(
-        imageData,
-        'image/jpeg',
-        settings.jpeg.quality / 100
-      );
-    }
-  }
-
   const cnum = settings.png.mode === 'quantized' ? settings.png.maxColors : 0;
   const rgbaCopy = new Uint8Array(imageData.data.length);
   rgbaCopy.set(imageData.data);
@@ -1069,11 +1214,11 @@ export async function encodeRawImageDataCore(
   return new Uint8Array(pngArrayBuffer);
 }
 
-async function encodeFastGpuPath(
+async function prepareFastGpuIsolatedCanvas(
   sourceFile: File,
   settings: CompressionSettings,
   expected?: ConvertExpectedIdentity
-): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+): Promise<{ canvas: OffscreenCanvas; width: number; height: number } | null> {
   if (typeof OffscreenCanvas === 'undefined') {
     return null;
   }
@@ -1104,8 +1249,6 @@ async function encodeFastGpuPath(
     settings.gpuId === 'low-power' ? 'low-power' : 'high-performance';
 
   try {
-    // Render on GPU WebGL2 canvas (serialized by per-worker GPU mutex & immediately copied
-    // to a dedicated task-owned OffscreenCanvas) or a fresh 2D OffscreenCanvas.
     const isolatedCanvas = await withGpuLock(() => {
       const gpuCopied = renderBitmapOnGpuCanvas(bitmap, width, height, powerPref);
       return gpuCopied ?? renderBitmapOn2DOffscreenCanvas(bitmap, width, height);
@@ -1117,47 +1260,44 @@ async function encodeFastGpuPath(
       );
     }
 
-    if (settings.format === 'png') {
-      const pngBytes = await encodeViaOffscreenBlobStrict(isolatedCanvas, 'image/png');
-      if (pngBytes) return { bytes: pngBytes, width, height };
-      return null;
-    }
-
-    if (settings.format === 'jpeg') {
-      const jpegBytes = await encodeViaOffscreenBlobStrict(
-        isolatedCanvas,
-        'image/jpeg',
-        settings.jpeg.quality / 100
-      );
-      if (jpegBytes) return { bytes: jpegBytes, width, height };
-      return null;
-    }
-
-    if (settings.format === 'avif') {
-      const mappedQuality = avifCrfToQuality(settings.avif.crf);
-      const nativeAvif = await encodeViaOffscreenBlobStrict(
-        isolatedCanvas,
-        'image/avif',
-        mappedQuality / 100
-      );
-      if (nativeAvif) return { bytes: nativeAvif, width, height };
-
-      const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
-        isolatedCanvas,
-        width,
-        height,
-        settings.avif.crf,
-        settings.avif.subsample,
-        settings.avif.speed
-      );
-      if (webCodecsAvif) return { bytes: webCodecsAvif, width, height };
-      return null;
-    }
-
-    return null;
+    return { canvas: isolatedCanvas, width, height };
   } finally {
     bitmap.close();
   }
+}
+
+async function encodeIsolatedCanvas(
+  isolatedCanvas: OffscreenCanvas,
+  width: number,
+  height: number,
+  settings: CompressionSettings
+): Promise<Uint8Array | null> {
+  if (settings.format === 'png') {
+    return encodeViaOffscreenBlobStrict(isolatedCanvas, 'image/png');
+  }
+
+  if (settings.format === 'avif') {
+    const mappedQuality = avifCrfToQuality(settings.avif.crf);
+    const nativeAvif = await encodeViaOffscreenBlobStrict(
+      isolatedCanvas,
+      'image/avif',
+      mappedQuality / 100
+    );
+    if (nativeAvif) return nativeAvif;
+
+    const webCodecsAvif = await encodeCanvasWithWebCodecsAv1(
+      isolatedCanvas,
+      width,
+      height,
+      settings.avif.crf,
+      settings.avif.subsample,
+      settings.avif.speed
+    );
+    if (webCodecsAvif) return webCodecsAvif;
+    return null;
+  }
+
+  return null;
 }
 
 export async function convertComfyImageCore(
@@ -1195,17 +1335,25 @@ export async function convertComfyImageCore(
   let rawEncoded: Uint8Array | null = null;
   let width = 0;
   let height = 0;
+  let refImageData: ImageData | null = null;
+  let chosenCrf: number | undefined;
+  let precomputedMetrics: { ssim: number; psnr: number } | null = null;
 
+  let gpuPrep: { canvas: OffscreenCanvas; width: number; height: number } | null = null;
   if (settings.engine === 'gpu') {
-    const gpuResult = await encodeFastGpuPath(sourceFile, settings, expected);
-    if (gpuResult) {
-      rawEncoded = gpuResult.bytes;
-      width = gpuResult.width;
-      height = gpuResult.height;
+    gpuPrep = await prepareFastGpuIsolatedCanvas(sourceFile, settings, expected);
+    if (gpuPrep) {
+      width = gpuPrep.width;
+      height = gpuPrep.height;
+      const ctx = gpuPrep.canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        refImageData = ctx.getImageData(0, 0, width, height);
+      }
     }
   }
 
-  if (!rawEncoded) {
+  const ensureRefImageData = async (): Promise<ImageData> => {
+    if (refImageData) return refImageData;
     const decoded = await decodeFileToImageDataWorkerSafe(
       sourceFile,
       settings.resizeScale,
@@ -1213,7 +1361,94 @@ export async function convertComfyImageCore(
     );
     width = decoded.width;
     height = decoded.height;
-    rawEncoded = await encodeRawImageDataCore(decoded.imageData, settings);
+    refImageData = decoded.imageData;
+    return refImageData;
+  };
+
+  const isAutoCrf =
+    settings.format === 'avif' &&
+    !settings.avif.lossless &&
+    settings.avif.qualityMode === 'targetSsim';
+
+  if (isAutoCrf) {
+    const refData = await ensureRefImageData();
+    const targetSsim = Math.max(0.9, Math.min(0.999, settings.avif.targetSsim));
+    const probeSpeed = Math.max(settings.avif.speed, 6);
+    const probeCache = new Map<
+      number,
+      { bytes: Uint8Array; ssim: number; psnr: number; usedExactSpeed: boolean }
+    >();
+
+    const runProbe = async (crf: number, useExactSpeed: boolean) => {
+      const probeSettings: CompressionSettings = {
+        ...settings,
+        avif: {
+          ...settings.avif,
+          crf,
+          speed: useExactSpeed ? settings.avif.speed : probeSpeed,
+        },
+      };
+      let bytes: Uint8Array | null = null;
+      if (gpuPrep) {
+        bytes = await encodeIsolatedCanvas(gpuPrep.canvas, width, height, probeSettings);
+      }
+      if (!bytes) {
+        bytes = await encodeRawImageDataCore(refData, probeSettings);
+      }
+      const decodedProbe = await decodeEncodedBytesToRgba(
+        bytes,
+        'image/avif',
+        width,
+        height
+      );
+      const metrics = decodedProbe
+        ? computeSsimAndPsnr(refData.data, decodedProbe, width, height)
+        : { ssim: 1, psnr: 99.9 };
+      return {
+        bytes,
+        ssim: metrics.ssim,
+        psnr: metrics.psnr,
+        usedExactSpeed: useExactSpeed || settings.avif.speed >= 6,
+      };
+    };
+
+    // Bounded binary search over CRF [6..44] (max 6 probes) to find largest CRF meeting targetSsim
+    let low = 6;
+    let high = 44;
+    let bestPassingCrf: number | null = null;
+    let probes = 0;
+
+    while (low <= high && probes < 6) {
+      const mid = Math.floor((low + high) / 2);
+      const res = await runProbe(mid, false);
+      probeCache.set(mid, res);
+      probes++;
+      if (res.ssim >= targetSsim) {
+        bestPassingCrf = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+
+    chosenCrf = bestPassingCrf ?? 6;
+    const cached = probeCache.get(chosenCrf);
+    if (cached && cached.usedExactSpeed) {
+      rawEncoded = cached.bytes;
+      precomputedMetrics = { ssim: cached.ssim, psnr: cached.psnr };
+    } else {
+      const finalRes = await runProbe(chosenCrf, true);
+      rawEncoded = finalRes.bytes;
+      precomputedMetrics = { ssim: finalRes.ssim, psnr: finalRes.psnr };
+    }
+  } else {
+    if (gpuPrep) {
+      rawEncoded = await encodeIsolatedCanvas(gpuPrep.canvas, width, height, settings);
+    }
+    if (!rawEncoded) {
+      const refData = await ensureRefImageData();
+      rawEncoded = await encodeRawImageDataCore(refData, settings);
+    }
   }
 
   let finalBytes: Uint8Array = rawEncoded;
@@ -1225,12 +1460,6 @@ export async function convertComfyImageCore(
       effectiveMetadata,
       settings.png.stripNonComfyChunks
     );
-  } else if (settings.format === 'jpeg') {
-    const jpegRes = injectJpegMetadata(rawEncoded, effectiveMetadata);
-    finalBytes = jpegRes.bytes;
-    if (jpegRes.exifLimitExceeded) {
-      warningMessage = jpegRes.warningMessage;
-    }
   } else if (settings.format === 'avif') {
     finalBytes = injectAvifMetadata(rawEncoded, effectiveMetadata);
   }
@@ -1249,10 +1478,7 @@ export async function convertComfyImageCore(
   }
 
   // Verify 1:1 ComfyUI metadata & creation/modification timestamps in the generated output file
-  const verify = extractComfyMetadata(
-    finalBytes,
-    `out.${settings.format === 'jpeg' ? 'jpg' : settings.format}`
-  );
+  const verify = extractComfyMetadata(finalBytes, `out.${settings.format}`);
   const check = verifyConvertedMetadata1To1(
     effectiveMetadata,
     verify.metadata,
@@ -1261,6 +1487,41 @@ export async function convertComfyImageCore(
   const metadataVerified = check.verified;
   if (!check.verified && !warningMessage) {
     warningMessage = check.warningMessage;
+  }
+
+  // Compute final perceptual quality metrics (SSIM & PSNR)
+  let qualityMetrics: QualityMetrics | undefined;
+  if (precomputedMetrics) {
+    qualityMetrics = {
+      ssim: precomputedMetrics.ssim,
+      psnr: precomputedMetrics.psnr,
+      ...(chosenCrf !== undefined ? { chosenCrf } : {}),
+    };
+  } else {
+    try {
+      const refData = await ensureRefImageData();
+      const decodedOut = await decodeEncodedBytesToRgba(
+        finalBytes,
+        getTargetMimeType(settings.format),
+        width,
+        height
+      );
+      if (decodedOut) {
+        const computed = computeSsimAndPsnr(
+          refData.data,
+          decodedOut,
+          width,
+          height
+        );
+        qualityMetrics = {
+          ssim: computed.ssim,
+          psnr: computed.psnr,
+          ...(chosenCrf !== undefined ? { chosenCrf } : {}),
+        };
+      }
+    } catch {
+      // Leave qualityMetrics undefined if decoder unavailable
+    }
   }
 
   const copied = new Uint8Array(finalBytes.length);
@@ -1273,6 +1534,7 @@ export async function convertComfyImageCore(
     height,
     format: settings.format,
     metadataVerified,
+    qualityMetrics,
     warningMessage,
     correlationId: expected?.correlationId,
   };
@@ -1340,12 +1602,6 @@ export async function measureSampleBytesPerPixelCore(
       ctx.putImageData(sample, 0, 0);
       if (settings.format === 'png') {
         sampleBytes = await encodeViaOffscreenBlobStrict(canvas, 'image/png');
-      } else if (settings.format === 'jpeg') {
-        sampleBytes = await encodeViaOffscreenBlobStrict(
-          canvas,
-          'image/jpeg',
-          settings.jpeg.quality / 100
-        );
       } else if (settings.format === 'avif') {
         const mappedQuality = avifCrfToQuality(settings.avif.crf);
         sampleBytes =
@@ -1408,10 +1664,9 @@ export async function generateThumbnailFromBitmapCore(
       return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/webp' };
     } catch {
       const blob = await canvas.convertToBlob({
-        type: 'image/jpeg',
-        quality: 0.8,
+        type: 'image/png',
       });
-      return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/jpeg' };
+      return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/png' };
     }
   }
 
@@ -1427,11 +1682,10 @@ export async function generateThumbnailFromBitmapCore(
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (b) => (b ? resolve(b) : reject(new Error('Thumbnail encode failed'))),
-      'image/jpeg',
-      0.8
+      'image/png'
     );
   });
-  return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/jpeg' };
+  return { buffer: await blob.arrayBuffer(), mimeType: blob.type || 'image/png' };
 }
 
 export async function generateThumbnailCore(

@@ -1,8 +1,45 @@
-export type TargetFormat = 'avif' | 'jpeg' | 'png';
+export type TargetFormat = 'avif' | 'png';
 export type SourceFormat = 'png' | 'jpeg' | 'webp' | 'avif' | 'unknown';
 export type ThumbnailSize = 's' | 'm' | 'l';
-export type SplitDirection = 'vertical' | 'horizontal' | 'single';
+export type SplitDirection = 'vertical' | 'horizontal' | 'wipe' | 'single';
 export type ComputeEngine = 'gpu' | 'cpu';
+export type QualityMode = 'manual' | 'targetSsim';
+export type DiskCollisionPolicy = 'rename' | 'overwrite';
+export type DiffAmplification = 'off' | 1 | 4 | 12;
+
+export interface QualityMetrics {
+  ssim: number; // 0..1 perceptual structural similarity
+  psnr: number; // dB (Infinity capped at 99.9 in UI when lossless)
+  chosenCrf?: number; // present when Auto-CRF picked a CRF
+}
+
+export interface DiskHandleRW extends FileSystemFileHandle {
+  move?: (
+    destinationDirectory: FileSystemDirectoryHandle,
+    newName?: string
+  ) => Promise<void>;
+  queryPermission?: (descriptor?: {
+    mode?: 'read' | 'readwrite';
+  }) => Promise<PermissionState>;
+  requestPermission?: (descriptor?: {
+    mode?: 'read' | 'readwrite';
+  }) => Promise<PermissionState>;
+}
+
+export interface DiskDirHandleRW extends FileSystemDirectoryHandle {
+  queryPermission?: (descriptor?: {
+    mode?: 'read' | 'readwrite';
+  }) => Promise<PermissionState>;
+  requestPermission?: (descriptor?: {
+    mode?: 'read' | 'readwrite';
+  }) => Promise<PermissionState>;
+}
+
+export interface DiskItemHandles {
+  rootDirHandle: DiskDirHandleRW;
+  parentDirHandle: DiskDirHandleRW;
+  fileHandle: DiskHandleRW;
+}
 
 export interface GpuAdapterInfo {
   id: string;
@@ -62,12 +99,8 @@ export interface AvifSettings {
   speed: number; // 0..9 internal libaom speed (0 = effort 10 max compression, 9 = effort 1 fastest)
   subsample: '420' | '444';
   lossless: boolean;
-}
-
-export interface JpegSettings {
-  quality: number; // 1..100
-  progressive: boolean;
-  subsample: '420' | '444';
+  qualityMode: QualityMode;
+  targetSsim: number; // e.g. 0.985
 }
 
 export interface PngSettings {
@@ -79,8 +112,9 @@ export interface PngSettings {
 export interface CompressionSettings {
   format: TargetFormat;
   avif: AvifSettings;
-  jpeg: JpegSettings;
   png: PngSettings;
+  recompressAvif: boolean;
+  diskCollisionPolicy: DiskCollisionPolicy;
   resizeScale: 1 | 0.75 | 0.5;
   concurrency: number;
   useMaxConcurrency: boolean;
@@ -130,7 +164,12 @@ export interface ImageQueueItem {
   convertedWidth?: number;
   convertedHeight?: number;
   metadataVerified: boolean;
+  qualityMetrics?: QualityMetrics;
   settingsSignature?: string;
+  diskHandles?: DiskItemHandles;
+  diskExportState?: 'pending' | 'moved_and_written' | 'error';
+  diskConvertedBackupPath?: string;
+  diskOutputPath?: string;
   isPreviewing?: boolean;
   previewUrl?: string;
   previewFormat?: TargetFormat;
@@ -144,7 +183,7 @@ export interface ImageQueueItem {
 
 export interface OperationState {
   active: boolean;
-  kind: 'idle' | 'scanning' | 'converting' | 'zipping';
+  kind: 'idle' | 'scanning' | 'converting' | 'zipping' | 'writing-disk';
   label: string;
   completed: number;
   total: number;
