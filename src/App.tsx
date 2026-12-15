@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ExternalLink, FolderPlus, Upload, X } from 'lucide-react';
+import { AlertTriangle, ExternalLink, FolderPlus, ShieldCheck, Upload, X } from 'lucide-react';
 import { CacheModal } from './components/CacheModal';
 import { CreditsModal } from './components/CreditsModal';
 import { MetadataModal } from './components/MetadataModal';
 import { QueuePanel } from './components/QueuePanel';
-import { ReportModal, type NoticeReportState } from './components/ReportModal';
+import {
+  ReportModal,
+  type ConversionSummaryStats,
+  type NoticeReportState,
+} from './components/ReportModal';
 import { SettingsPanel } from './components/SettingsPanel';
 import { SideBySideComparator } from './components/SideBySideComparator';
 import { TopBar } from './components/TopBar';
@@ -26,6 +30,7 @@ import {
   type DiskScanError,
   ensureDirectoryPermission,
   exportBlobToFolderTree,
+  extractDropDirectoryHandles,
   findSidecarsWithPathsForImage,
   formatDiskAccessError,
   getParentDirectory,
@@ -34,6 +39,7 @@ import {
   normalizeRelativePath,
   parseSidecarRecord,
   pickDirectoryHandle,
+  queryDirectoryPermissionState,
   replaceExtension,
   scanCapturedDataTransfer,
   type ScanDiagnostics,
@@ -112,6 +118,7 @@ interface DropNotice {
   details?: string;
   showAddFolderButton?: boolean;
   showOpenNewTabLink?: boolean;
+  showGrantDiskAccessButton?: boolean;
 }
 
 function buildEmptyDropNotice(
@@ -304,6 +311,10 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const linkedDiskRootHandleRef = useRef<DiskDirHandleRW | null>(null);
+  const linkedDiskRootHandlesRef = useRef<
+    Array<{ handle: DiskDirHandleRW; initialRelativePath: string }>
+  >([]);
+  const pendingDiskHandlesRef = useRef<DiskDirHandleRW[]>([]);
   const diskScanIssuesRef = useRef<ReportListItem[]>([]);
   const cancelBatchRef = useRef<boolean>(false);
   const scanAbortRef = useRef<AbortController | null>(null);
@@ -316,6 +327,8 @@ export default function App() {
   copyUnsupportedRef.current = settings.copyUnsupportedFiles;
   const recompressAvifRef = useRef<boolean>(settings.recompressAvif);
   recompressAvifRef.current = settings.recompressAvif;
+  const diskAccessOnDropRef = useRef<boolean>(settings.diskAccessOnDrop);
+  diskAccessOnDropRef.current = settings.diskAccessOnDrop;
   const itemsRef = useRef<ImageQueueItem[]>(items);
   itemsRef.current = items;
   const latestSigRef = useRef<string>(getSettingsSignature(settings));
@@ -981,9 +994,362 @@ export default function App() {
     [effectiveConcurrency, notifyScanOrBatchWaiters]
   );
 
+  const registerDiskScanIssues = useCallback((issues: ReportListItem[]) => {
+    if (issues.length === 0) return;
+    const seen = new Set(
+      diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
+    );
+    for (const err of issues) {
+      const k = `${err.path}::${err.detail}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        diskScanIssuesRef.current.push(err);
+      }
+    }
+  }, []);
+
+  const mergeLinkedDiskHandles = useCallback(
+    async (
+      entries: Array<{ handle: DiskDirHandleRW; initialRelativePath: string }>
+    ) => {
+      const current = [...linkedDiskRootHandlesRef.current];
+      for (const entry of entries) {
+        let alreadyLinked = false;
+        for (const existing of current) {
+          if (existing.handle === entry.handle) {
+            alreadyLinked = true;
+            break;
+          }
+          if (typeof existing.handle.isSameEntry === 'function') {
+            try {
+              if (await existing.handle.isSameEntry(entry.handle)) {
+                alreadyLinked = true;
+                break;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (!alreadyLinked) {
+          current.push(entry);
+        }
+      }
+      linkedDiskRootHandlesRef.current = current;
+      linkedDiskRootHandleRef.current = current[0]?.handle ?? null;
+      if (current.length === 0) {
+        setLinkedDiskFolderName(null);
+      } else if (current.length === 1) {
+        setLinkedDiskFolderName(current[0].handle.name);
+      } else {
+        setLinkedDiskFolderName(
+          `${current[0].handle.name} (+${current.length - 1})`
+        );
+      }
+    },
+    []
+  );
+
+  const handleGrantPendingDiskAccessClick = useCallback(async () => {
+    if (
+      operation.active ||
+      isScanningRef.current ||
+      pendingDiskHandlesRef.current.length === 0
+    ) {
+      return;
+    }
+
+    const pending = [...pendingDiskHandlesRef.current];
+    const granted: DiskDirHandleRW[] = [];
+    const remaining: DiskDirHandleRW[] = [];
+
+    for (const dirHandle of pending) {
+      const ok = await ensureDirectoryPermission(dirHandle, 'readwrite');
+      if (ok) {
+        granted.push(dirHandle);
+      } else {
+        remaining.push(dirHandle);
+      }
+    }
+
+    pendingDiskHandlesRef.current = remaining;
+
+    if (granted.length === 0) {
+      const firstPerm = await queryDirectoryPermissionState(pending[0], 'readwrite');
+      const embedded = isEmbeddedInIframe();
+      setDropNotice({
+        title: `Disk Access Permission Not Granted for "${pending[0].name}"`,
+        message: embedded
+          ? 'Browser security blocks folder read/write permission inside an embedded preview iframe. Open in New Tab to link dropped folders.'
+          : firstPerm === 'denied'
+            ? 'Read/write permission was denied in the browser prompt. Click the address bar site-settings icon to allow file editing, or re-drop the folder.'
+            : 'Read/write permission was not granted. Your files remain loaded in read-only mode for ZIP or Save to Folder.',
+        showOpenNewTabLink: embedded,
+        showGrantDiskAccessButton: !embedded && firstPerm !== 'denied',
+      });
+      return;
+    }
+
+    await mergeLinkedDiskHandles(
+      granted.map((handle) => ({ handle, initialRelativePath: handle.name }))
+    );
+
+    const existingKeys = new Set(
+      itemsRef.current.map((it) => getQueueItemKey(it))
+    );
+    const scannedHandleMap = new Map<string, DiscoveredFile['diskHandles']>();
+    const newDiscoveries: DiscoveredFile[] = [];
+    const scanErrors: DiskScanError[] = [];
+
+    for (const dirHandle of granted) {
+      await scanDiskDirectoryRW(dirHandle, {
+        initialRelativePath: dirHandle.name,
+        recompressAvif: recompressAvifRef.current,
+        onFile: (discovered) => {
+          const key = getDiscoveredKey(discovered);
+          if (discovered.diskHandles) {
+            scannedHandleMap.set(key, discovered.diskHandles);
+          }
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            newDiscoveries.push(discovered);
+          }
+        },
+        onTextFile: () => {
+          // sidecars were already scanned on drop
+        },
+        onError: (err) => scanErrors.push(err),
+      });
+    }
+
+    if (scannedHandleMap.size > 0) {
+      setItems((prev) => {
+        const next = prev.map((it) => {
+          const matchedHandles = scannedHandleMap.get(getQueueItemKey(it));
+          if (!matchedHandles) return it;
+          return { ...it, diskHandles: matchedHandles };
+        });
+        itemsRef.current = next;
+        return next;
+      });
+    }
+
+    let readErrorItems: ReportListItem[] = [];
+    if (newDiscoveries.length > 0) {
+      const extraIngest = await streamIngest(
+        async (pushFile, _pushText, _pushUnsupported, signal) => {
+          for (const d of newDiscoveries) {
+            if (signal.aborted) break;
+            pushFile(d);
+          }
+        }
+      );
+      readErrorItems = extraIngest.readErrorItems;
+    }
+
+    const combinedIssues = [...scanErrors, ...readErrorItems];
+    registerDiskScanIssues(combinedIssues);
+
+    if (combinedIssues.length > 0) {
+      setDropNotice({
+        title: `Linked "${granted[0].name}" with ${combinedIssues.length} unreadable path/lock issue${combinedIssues.length === 1 ? '' : 's'}`,
+        message:
+          'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will appear in the end-of-conversion report.',
+        details: combinedIssues
+          .slice(0, 3)
+          .map((e) => `${e.path}: ${e.detail}`)
+          .join(' | '),
+      });
+    } else if (remaining.length > 0) {
+      setDropNotice({
+        title: `Linked "${granted[0].name}", ${remaining.length} folder(s) still need permission`,
+        message:
+          'Click "Grant Disk Access" to authorize the remaining dropped folder(s).',
+        showGrantDiskAccessButton: true,
+      });
+    } else {
+      setDropNotice(null);
+    }
+  }, [operation.active, mergeLinkedDiskHandles, registerDiskScanIssues, streamIngest]);
+
   const handleDropSnapshot = useCallback(
     async (snapshot: CapturedDataTransferSnapshot) => {
       if (operation.active) return;
+
+      let nonDirSnapshotForIngest: CapturedDataTransferSnapshot | null = null;
+      let grantedDiskFolders: DiskDirHandleRW[] = [];
+      let ungrantedDiskFolders: DiskDirHandleRW[] = [];
+
+      if (diskAccessOnDropRef.current && isFileSystemAccessAvailable()) {
+        const { dirHandles, nonDirectorySnapshot } =
+          await extractDropDirectoryHandles(snapshot);
+        if (dirHandles.length > 0) {
+          for (const dirHandle of dirHandles) {
+            const ok = await ensureDirectoryPermission(dirHandle, 'readwrite');
+            if (ok) {
+              grantedDiskFolders.push(dirHandle);
+            } else {
+              ungrantedDiskFolders.push(dirHandle);
+            }
+          }
+          if (grantedDiskFolders.length > 0) {
+            nonDirSnapshotForIngest = nonDirectorySnapshot;
+          }
+        }
+      }
+
+      if (grantedDiskFolders.length > 0) {
+        pendingDiskHandlesRef.current = ungrantedDiskFolders;
+        await mergeLinkedDiskHandles(
+          grantedDiskFolders.map((handle) => ({
+            handle,
+            initialRelativePath: handle.name,
+          }))
+        );
+
+        const existingKeys = new Set(
+          itemsRef.current.map((it) => getQueueItemKey(it))
+        );
+        const scanErrors: DiskScanError[] = [];
+        let skippedAvifCount = 0;
+        let nonDirDiagnostics: ScanDiagnostics | null = null;
+
+        const ingestResult = await streamIngest(
+          async (pushFile, pushTextFile, pushUnsupportedFile, signal) => {
+            for (const dirHandle of grantedDiskFolders) {
+              if (signal.aborted) break;
+              const res = await scanDiskDirectoryRW(dirHandle, {
+                initialRelativePath: dirHandle.name,
+                recompressAvif: recompressAvifRef.current,
+                onFile: (discovered) => {
+                  const key = getDiscoveredKey(discovered);
+                  if (!existingKeys.has(key)) {
+                    existingKeys.add(key);
+                    pushFile(discovered);
+                  }
+                },
+                onTextFile: pushTextFile,
+                onSkippedAvif: () => {
+                  skippedAvifCount++;
+                },
+                onError: (err) => scanErrors.push(err),
+                signal,
+              });
+              void res;
+            }
+
+            if (
+              !signal.aborted &&
+              nonDirSnapshotForIngest &&
+              (nonDirSnapshotForIngest.items.length > 0 ||
+                nonDirSnapshotForIngest.files.length > 0)
+            ) {
+              await scanCapturedDataTransfer(nonDirSnapshotForIngest, {
+                recompressAvif: recompressAvifRef.current,
+                skipConvertedDirs: true,
+                onFile: (discovered) => {
+                  const key = getDiscoveredKey(discovered);
+                  if (!existingKeys.has(key)) {
+                    existingKeys.add(key);
+                    pushFile(discovered);
+                  }
+                },
+                onTextFile: pushTextFile,
+                onUnsupportedFile: pushUnsupportedFile,
+                onDiagnostics: (d) => {
+                  nonDirDiagnostics = d;
+                },
+                signal,
+              });
+            }
+          }
+        );
+
+        const combinedDiskIssues: ReportListItem[] = [
+          ...scanErrors,
+          ...ingestResult.readErrorItems,
+        ];
+        registerDiskScanIssues(combinedDiskIssues);
+
+        if (ingestResult.skippedUnsupported.length > 0) {
+          const count = ingestResult.skippedUnsupported.length;
+          setReportModal({
+            variant: 'skipped',
+            title: `Skipped ${count} Unsupported ${count === 1 ? 'File' : 'Files'}`,
+            subtitle:
+              'Non-image files (excluding .txt files used for metadata enrichment) were skipped. Enable "Copy unsupported files" to include them unchanged.',
+            items: ingestResult.skippedUnsupported.map(({ discovered, detail }) => ({
+              path: discovered.relativePath,
+              detail,
+              size: discovered.file.size,
+            })),
+          });
+        }
+
+        const totalLoaded =
+          ingestResult.addedCount + ingestResult.passthroughAddedCount;
+        if (totalLoaded === 0) {
+          if (combinedDiskIssues.length > 0) {
+            setDropNotice({
+              title: `Failed to read files in "${grantedDiskFolders[0].name}" (${combinedDiskIssues.length} error${combinedDiskIssues.length === 1 ? '' : 's'})`,
+              message:
+                'Windows path length (>260 chars), file locks, or permissions prevented reading the folder contents. See the error report for details.',
+              details: combinedDiskIssues
+                .slice(0, 3)
+                .map((e) => `${e.path}: ${e.detail}`)
+                .join(' | '),
+            });
+            setReportModal({
+              variant: 'verification-error',
+              title: `Disk Folder Scan Errors (${combinedDiskIssues.length})`,
+              subtitle:
+                'These folders or files could not be accessed (e.g. Windows MAX_PATH, locked files, or permissions).',
+              items: combinedDiskIssues,
+            });
+          } else if (skippedAvifCount > 0) {
+            setDropNotice({
+              title: `Skipped ${skippedAvifCount} existing .avif file(s) in "${grantedDiskFolders[0].name}"`,
+              message:
+                'No other PNG, JPEG, or WebP images were found. Enable "Recompress AVIF" in the queue panel if you want to re-encode existing AVIF files.',
+            });
+          } else if (nonDirDiagnostics) {
+            setDropNotice(
+              buildEmptyDropNotice(nonDirDiagnostics, ingestResult.readErrors)
+            );
+          } else {
+            setDropNotice({
+              title: `No supported images found in "${grantedDiskFolders[0].name}"`,
+              message:
+                'Subfolders named "_converted" are automatically skipped to avoid re-processing backed-up originals.',
+            });
+          }
+        } else if (combinedDiskIssues.length > 0) {
+          setDropNotice({
+            title: `Linked "${grantedDiskFolders[0].name}" (${totalLoaded} loaded, ${combinedDiskIssues.length} unreadable)`,
+            message:
+              'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will be included in the end-of-conversion error report.',
+            details: combinedDiskIssues
+              .slice(0, 3)
+              .map((e) => `${e.path}: ${e.detail}`)
+              .join(' | '),
+          });
+        } else if (ungrantedDiskFolders.length > 0) {
+          setDropNotice({
+            title: `Linked "${grantedDiskFolders[0].name}", ${ungrantedDiskFolders.length} folder(s) need permission`,
+            message:
+              'Click "Grant Disk Access" to authorize write access for the remaining dropped folder(s).',
+            showGrantDiskAccessButton: true,
+          });
+        } else {
+          setDropNotice(null);
+        }
+        return;
+      }
+
+      if (ungrantedDiskFolders.length > 0) {
+        pendingDiskHandlesRef.current = ungrantedDiskFolders;
+      }
+
       let diagnostics: ScanDiagnostics | null = null;
       const ingestResult = await streamIngest(
         (pushFile, pushTextFile, pushUnsupportedFile, signal) =>
@@ -1001,16 +1367,7 @@ export default function App() {
       );
 
       if (ingestResult.readErrorItems.length > 0) {
-        const seen = new Set(
-          diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
-        );
-        for (const err of ingestResult.readErrorItems) {
-          const k = `${err.path}::${err.detail}`;
-          if (!seen.has(k)) {
-            seen.add(k);
-            diskScanIssuesRef.current.push(err);
-          }
-        }
+        registerDiskScanIssues(ingestResult.readErrorItems);
       }
 
       if (ingestResult.skippedUnsupported.length > 0) {
@@ -1032,7 +1389,21 @@ export default function App() {
         ingestResult.addedCount + ingestResult.passthroughAddedCount;
       const finalDiag = diagnostics as ScanDiagnostics | null;
       if (totalLoaded > 0) {
-        if (ingestResult.readErrors.length > 0) {
+        if (ungrantedDiskFolders.length > 0) {
+          const embedded = isEmbeddedInIframe();
+          const firstName = ungrantedDiskFolders[0].name;
+          setDropNotice({
+            title:
+              ungrantedDiskFolders.length === 1
+                ? `Grant Disk Access for "${firstName}"`
+                : `Grant Disk Access for ${ungrantedDiskFolders.length} Dropped Folders`,
+            message: embedded
+              ? 'Files were loaded in read-only mode because embedded preview iframes block folder write permission. Open in New Tab to enable Convert in Place (_converted).'
+              : 'Files were loaded in read-only mode. Click "Grant Disk Access" to let the browser prompt for write access on the dropped folder.',
+            showOpenNewTabLink: embedded,
+            showGrantDiskAccessButton: !embedded,
+          });
+        } else if (ingestResult.readErrors.length > 0) {
           setDropNotice({
             title: `Loaded ${totalLoaded} file(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
             message:
@@ -1048,7 +1419,12 @@ export default function App() {
         setDropNotice(buildEmptyDropNotice(finalDiag, ingestResult.readErrors));
       }
     },
-    [streamIngest, operation.active]
+    [
+      streamIngest,
+      operation.active,
+      mergeLinkedDiskHandles,
+      registerDiskScanIssues,
+    ]
   );
 
   const handleFileInputChange = async (
@@ -1216,6 +1592,8 @@ export default function App() {
     sidecarMapRef.current.clear();
     unsupportedRegistryRef.current.clear();
     linkedDiskRootHandleRef.current = null;
+    linkedDiskRootHandlesRef.current = [];
+    pendingDiskHandlesRef.current = [];
     diskScanIssuesRef.current = [];
     setLinkedDiskFolderName(null);
     setDropNotice(null);
@@ -1459,40 +1837,52 @@ export default function App() {
           );
         }
 
-        if (linkedDiskRootHandleRef.current) {
+        const linkedEntries =
+          linkedDiskRootHandlesRef.current.length > 0
+            ? linkedDiskRootHandlesRef.current
+            : linkedDiskRootHandleRef.current
+              ? [
+                  {
+                    handle: linkedDiskRootHandleRef.current,
+                    initialRelativePath: '',
+                  },
+                ]
+              : [];
+
+        if (linkedEntries.length > 0) {
           const existingKeys = new Set(
             itemsRef.current.map((it) => getQueueItemKey(it))
           );
-          const rootHandle = linkedDiskRootHandleRef.current;
           const extraScanErrors: DiskScanError[] = [];
           const resIngest = await streamIngest(
-            (pushFile, pushTextFile, _pushUnsupported, signal) =>
-              scanDiskDirectoryRW(rootHandle, {
-                recompressAvif: true,
-                onFile: (discovered) => {
-                  if (
-                    isAvifFile(discovered.file) &&
-                    !existingKeys.has(getDiscoveredKey(discovered))
-                  ) {
-                    pushFile(discovered);
-                  }
-                },
-                onTextFile: pushTextFile,
-                onError: (err) => extraScanErrors.push(err),
-                signal,
-              })
-          );
-          if (extraScanErrors.length > 0 || resIngest.readErrorItems.length > 0) {
-            const seen = new Set(
-              diskScanIssuesRef.current.map((it) => `${it.path}::${it.detail}`)
-            );
-            for (const err of [...extraScanErrors, ...resIngest.readErrorItems]) {
-              const key = `${err.path}::${err.detail}`;
-              if (!seen.has(key)) {
-                seen.add(key);
-                diskScanIssuesRef.current.push(err);
+            async (pushFile, pushTextFile, _pushUnsupported, signal) => {
+              for (const entry of linkedEntries) {
+                if (signal.aborted) break;
+                await scanDiskDirectoryRW(entry.handle, {
+                  initialRelativePath: entry.initialRelativePath,
+                  recompressAvif: true,
+                  onFile: (discovered) => {
+                    const key = getDiscoveredKey(discovered);
+                    if (
+                      isAvifFile(discovered.file) &&
+                      !existingKeys.has(key)
+                    ) {
+                      existingKeys.add(key);
+                      pushFile(discovered);
+                    }
+                  },
+                  onTextFile: pushTextFile,
+                  onError: (err) => extraScanErrors.push(err),
+                  signal,
+                });
               }
             }
+          );
+          if (extraScanErrors.length > 0 || resIngest.readErrorItems.length > 0) {
+            registerDiskScanIssues([
+              ...extraScanErrors,
+              ...resIngest.readErrorItems,
+            ]);
           }
         }
       } else {
@@ -1563,6 +1953,7 @@ export default function App() {
       thumbnailSize: settings.thumbnailSize,
       splitDirection: settings.splitDirection,
       copyUnsupportedFiles: settings.copyUnsupportedFiles,
+      diskAccessOnDrop: settings.diskAccessOnDrop,
     };
     setSettings(nextSettings);
     if (nextSettings.recompressAvif !== settings.recompressAvif) {
@@ -1572,6 +1963,7 @@ export default function App() {
     settings.thumbnailSize,
     settings.splitDirection,
     settings.copyUnsupportedFiles,
+    settings.diskAccessOnDrop,
     settings.recompressAvif,
     handleToggleRecompressAvif,
   ]);
@@ -2779,6 +3171,10 @@ export default function App() {
     setSelectedId(null);
 
     linkedDiskRootHandleRef.current = dirHandle;
+    linkedDiskRootHandlesRef.current = [
+      { handle: dirHandle, initialRelativePath: '' },
+    ];
+    pendingDiskHandlesRef.current = [];
     diskScanIssuesRef.current = [];
     setLinkedDiskFolderName(dirHandle.name);
 
@@ -2855,18 +3251,6 @@ export default function App() {
 
   const handleConvertInPlaceDisk = useCallback(async () => {
     if (operation.active || itemsRef.current.length === 0) return;
-    const rootHandle = linkedDiskRootHandleRef.current;
-    if (!rootHandle) return;
-
-    const rwOk = await ensureDirectoryPermission(rootHandle, 'readwrite');
-    if (!rwOk) {
-      setDropNotice({
-        title: 'Folder Write Permission Denied',
-        message:
-          'Grant read/write permission to the linked folder to move originals into _converted/ and save converted files in place.',
-      });
-      return;
-    }
 
     const sig = getSettingsSignature(effectiveSettings);
     const targets = itemsRef.current.filter(
@@ -2876,6 +3260,30 @@ export default function App() {
         it.diskExportState !== 'moved_and_written' &&
         !(!recompressAvifRef.current && isAvifFile(it.sourceFile))
     );
+
+    const uniqueRoots: DiskDirHandleRW[] = [];
+    for (const target of targets) {
+      const rh = target.diskHandles?.rootDirHandle;
+      if (rh && !uniqueRoots.includes(rh)) {
+        uniqueRoots.push(rh);
+      }
+    }
+    if (uniqueRoots.length === 0 && linkedDiskRootHandleRef.current) {
+      uniqueRoots.push(linkedDiskRootHandleRef.current);
+    }
+    if (uniqueRoots.length === 0) return;
+
+    for (const rootHandle of uniqueRoots) {
+      const rwOk = await ensureDirectoryPermission(rootHandle, 'readwrite');
+      if (!rwOk) {
+        setDropNotice({
+          title: 'Folder Write Permission Denied',
+          message:
+            'Grant read/write permission to the linked folder to move originals into _converted/ and save converted files in place.',
+        });
+        return;
+      }
+    }
 
     if (targets.length === 0) {
       setDropNotice({
@@ -2888,6 +3296,15 @@ export default function App() {
 
     const targetIds = new Set(targets.map((t) => t.id));
     const diskErrors = new Map<string, string>();
+    const verifiedDiskResults = new Map<
+      string,
+      {
+        backupPath: string;
+        outputPath: string;
+        sourceSize: number;
+        outputSize: number;
+      }
+    >();
     cancelBatchRef.current = false;
 
     setItems((prev) => {
@@ -3007,6 +3424,12 @@ export default function App() {
               targetFormat: outFormat,
               collisionPolicy: effectiveSettings.diskCollisionPolicy,
             });
+            verifiedDiskResults.set(target.id, {
+              backupPath,
+              outputPath,
+              sourceSize: target.sourceSize,
+              outputSize: outBlob.size,
+            });
             setItems((prev) => {
               const next = prev.map((it) =>
                 it.id === target.id
@@ -3081,6 +3504,10 @@ export default function App() {
         return next;
       });
     } else {
+      const totalDurationSeconds = Math.max(
+        0.001,
+        (Date.now() - startedAt) / 1000
+      );
       const issues: ReportListItem[] = [...diskScanIssuesRef.current];
       for (const target of targets) {
         const latest =
@@ -3089,13 +3516,14 @@ export default function App() {
           normalizeRelativePath(latest.relativePath || latest.name) ||
           latest.name;
         const recordedErr = diskErrors.get(target.id);
+        const verified = verifiedDiskResults.get(target.id);
         if (recordedErr) {
           issues.push({
             path: cleanPath,
             detail: recordedErr,
             size: latest.sourceSize,
           });
-        } else if (latest.diskExportState !== 'moved_and_written') {
+        } else if (!verified) {
           issues.push({
             path: cleanPath,
             detail:
@@ -3106,13 +3534,47 @@ export default function App() {
         }
       }
 
+      let totalSourceBytes = 0;
+      let totalOutputBytes = 0;
+      for (const entry of verifiedDiskResults.values()) {
+        totalSourceBytes += entry.sourceSize;
+        totalOutputBytes += entry.outputSize;
+      }
+      const convertedCount = verifiedDiskResults.size;
+      const avgSecondsPerFile =
+        convertedCount > 0 ? totalDurationSeconds / convertedCount : 0;
+      const savedBytes = totalSourceBytes - totalOutputBytes;
+      const savedPercent =
+        totalSourceBytes > 0 ? (savedBytes / totalSourceBytes) * 100 : 0;
+
+      const summary: ConversionSummaryStats = {
+        convertedCount,
+        failedCount: issues.length,
+        totalDurationSeconds,
+        avgSecondsPerFile,
+        totalSourceBytes,
+        totalOutputBytes,
+        savedPercent,
+        savedBytes,
+      };
+
       if (issues.length > 0) {
         setReportModal({
           variant: 'verification-error',
           title: `Disk In-Place Export Had ${issues.length} Issue${issues.length === 1 ? '' : 's'}`,
           subtitle:
             'Originals for failed or unreadable items were NOT deleted or overwritten. Review all path, lock, permission, and write issues below.',
+          summary,
           items: issues,
+        });
+      } else {
+        setReportModal({
+          variant: 'success',
+          title: 'In-Place Disk Conversion Complete',
+          subtitle:
+            'All queued images were converted to AVIF and original files were moved into _converted/ on disk.',
+          summary,
+          items: [],
         });
       }
     }
@@ -3158,6 +3620,10 @@ export default function App() {
 
     cancelBatchRef.current = false;
     const writeErrors: ReportListItem[] = [];
+    const freshConverted = new Map<
+      string,
+      { blob: Blob; format: TargetFormat; errorMessage?: string }
+    >();
 
     if (pendingConvert.length > 0) {
       const pendingSet = new Set(pendingConvert.map((p) => p.id));
@@ -3195,12 +3661,19 @@ export default function App() {
           const item = pendingConvert[cursor++];
           const latest =
             itemsRef.current.find((x) => x.id === item.id) ?? item;
-          await convertItemWithSettings(
+          const res = await convertItemWithSettings(
             latest,
             effectiveSettings,
             sig,
             'batch'
           );
+          if (res) {
+            freshConverted.set(latest.id, {
+              blob: res.blob,
+              format: res.format,
+              errorMessage: res.errorMessage,
+            });
+          }
           doneCount++;
           setOperation((prev) => ({
             ...prev,
@@ -3257,15 +3730,23 @@ export default function App() {
         const it = latestItems[i];
         const cleanSrcPath =
           normalizeRelativePath(it.relativePath || it.name) || it.name;
+        const fresh = freshConverted.get(it.id);
         const blob =
           it.itemKind === 'passthrough'
-            ? it.convertedBlob ?? it.sourceFile
-            : it.convertedBlob;
+            ? fresh?.blob ?? it.convertedBlob ?? it.sourceFile
+            : fresh?.blob ?? it.convertedBlob;
+        const outFormat = fresh?.format ?? it.convertedFormat ?? 'avif';
+        const errDetail = fresh?.errorMessage ?? it.statusMessage;
 
-        if (!blob || blob.size === 0 || it.status === 'error') {
+        if (
+          !blob ||
+          blob.size === 0 ||
+          Boolean(fresh?.errorMessage) ||
+          (!fresh && it.status === 'error')
+        ) {
           writeErrors.push({
             path: cleanSrcPath,
-            detail: it.statusMessage || 'Missing converted output',
+            detail: errDetail || 'Missing converted output',
             size: it.sourceSize,
           });
           continue;
@@ -3274,7 +3755,7 @@ export default function App() {
         const outPath =
           it.itemKind === 'passthrough'
             ? cleanSrcPath
-            : replaceExtension(cleanSrcPath, it.convertedFormat ?? 'avif');
+            : replaceExtension(cleanSrcPath, outFormat);
 
         try {
           await exportBlobToFolderTree(destRoot, outPath, blob);
@@ -3486,6 +3967,17 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0 mt-0.5">
+            {dropNotice.showGrantDiskAccessButton && (
+              <button
+                type="button"
+                disabled={operation.active || isScanning}
+                onClick={() => void handleGrantPendingDiskAccessClick()}
+                className="px-2.5 py-1 text-xs font-medium text-[#0C0E12] bg-[#10B981] hover:bg-[#34D399] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Grant Disk Access
+              </button>
+            )}
             {dropNotice.showAddFolderButton && (
               <button
                 type="button"
@@ -3535,6 +4027,7 @@ export default function App() {
           thumbnailSize={settings.thumbnailSize}
           copyUnsupportedFiles={settings.copyUnsupportedFiles}
           recompressAvif={settings.recompressAvif}
+          diskAccessOnDrop={settings.diskAccessOnDrop}
           hasDiskFolderLinked={Boolean(linkedDiskFolderName)}
           linkedDiskFolderName={linkedDiskFolderName ?? undefined}
           diskAccessSupported={diskAccessSupported}
@@ -3557,6 +4050,9 @@ export default function App() {
           }
           onCopyUnsupportedFilesChange={handleToggleCopyUnsupportedFiles}
           onRecompressAvifChange={(enabled) => void handleToggleRecompressAvif(enabled)}
+          onDiskAccessOnDropChange={(diskAccessOnDrop) =>
+            setSettings((prev) => ({ ...prev, diskAccessOnDrop }))
+          }
           onDownloadOne={handleDownloadOne}
           onRemoveOne={handleRemoveOne}
           onConvertAll={handleConvertAll}

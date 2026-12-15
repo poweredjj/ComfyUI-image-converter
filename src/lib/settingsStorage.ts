@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
     targetSsim: 0.985,
   },
   recompressAvif: false,
+  diskAccessOnDrop: false,
   diskCollisionPolicy: 'rename',
   concurrency: getInitialCpuDefaultConcurrency(),
   useMaxConcurrency: false,
@@ -87,6 +88,7 @@ export function loadSettings(): CompressionSettings {
         targetSsim: clampedTargetSsim,
       },
       recompressAvif: Boolean(parsed.recompressAvif),
+      diskAccessOnDrop: Boolean(parsed.diskAccessOnDrop),
       diskCollisionPolicy:
         parsed.diskCollisionPolicy === 'overwrite' ? 'overwrite' : 'rename',
       concurrency: clampedConc,

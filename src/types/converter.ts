@@ -104,6 +104,7 @@ export interface AvifSettings {
 export interface CompressionSettings {
   avif: AvifSettings;
   recompressAvif: boolean;
+  diskAccessOnDrop: boolean;
   diskCollisionPolicy: DiskCollisionPolicy;
   concurrency: number;
   useMaxConcurrency: boolean;

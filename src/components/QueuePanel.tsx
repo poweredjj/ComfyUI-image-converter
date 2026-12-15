@@ -35,6 +35,7 @@ interface QueuePanelProps {
   thumbnailSize: ThumbnailSize;
   copyUnsupportedFiles: boolean;
   recompressAvif: boolean;
+  diskAccessOnDrop: boolean;
   hasDiskFolderLinked: boolean;
   linkedDiskFolderName?: string;
   diskAccessSupported: boolean;
@@ -45,6 +46,7 @@ interface QueuePanelProps {
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onCopyUnsupportedFilesChange: (enabled: boolean) => void;
   onRecompressAvifChange: (enabled: boolean) => void;
+  onDiskAccessOnDropChange: (enabled: boolean) => void;
   onDownloadOne: (item: ImageQueueItem) => void;
   onRemoveOne: (id: string) => void;
   onConvertAll: () => void;
@@ -109,6 +111,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   thumbnailSize,
   copyUnsupportedFiles,
   recompressAvif,
+  diskAccessOnDrop,
   hasDiskFolderLinked,
   linkedDiskFolderName,
   diskAccessSupported,
@@ -119,6 +122,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onThumbnailSizeChange,
   onCopyUnsupportedFilesChange,
   onRecompressAvifChange,
+  onDiskAccessOnDropChange,
   onDownloadOne,
   onRemoveOne,
   onConvertAll,
@@ -325,6 +329,30 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
             checked={recompressAvif}
             disabled={isBusy}
             onChange={(e) => onRecompressAvifChange(e.target.checked)}
+            className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
+          />
+        </label>
+
+        <label
+          className={`flex items-center justify-between gap-2 w-full select-none ${
+            isBusy || !diskAccessSupported
+              ? 'opacity-50 cursor-not-allowed'
+              : 'cursor-pointer'
+          }`}
+          title={
+            diskAccessSupported
+              ? 'When enabled, dragging and dropping a folder asks the browser for Read/Write access to that dropped folder so Convert in Place (_converted) works directly'
+              : 'Requires a Chromium desktop browser (Chrome / Edge) with File System Access API'
+          }
+        >
+          <span className="text-[11px] font-medium text-[#C8D0DC]">
+            Disk access
+          </span>
+          <input
+            type="checkbox"
+            checked={diskAccessOnDrop && diskAccessSupported}
+            disabled={isBusy || !diskAccessSupported}
+            onChange={(e) => onDiskAccessOnDropChange(e.target.checked)}
             className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
           />
         </label>

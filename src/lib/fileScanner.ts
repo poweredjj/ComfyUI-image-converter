@@ -856,6 +856,20 @@ export function isFileSystemAccessAvailable(): boolean {
   );
 }
 
+export async function queryDirectoryPermissionState(
+  handle: DiskDirHandleRW,
+  mode: 'read' | 'readwrite'
+): Promise<PermissionState> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      return await handle.queryPermission({ mode });
+    }
+    return 'granted';
+  } catch {
+    return 'prompt';
+  }
+}
+
 export async function ensureDirectoryPermission(
   handle: DiskDirHandleRW,
   mode: 'read' | 'readwrite'
@@ -874,6 +888,45 @@ export async function ensureDirectoryPermission(
   } catch {
     return false;
   }
+}
+
+export async function extractDropDirectoryHandles(
+  snapshot: CapturedDataTransferSnapshot
+): Promise<{
+  dirHandles: DiskDirHandleRW[];
+  nonDirectorySnapshot: CapturedDataTransferSnapshot;
+}> {
+  const handleResults = await Promise.all(
+    snapshot.items.map(async (item) => {
+      if (!item.handlePromise) return { item, handle: null as FileSystemHandleLike | null };
+      try {
+        const res = await item.handlePromise;
+        return { item, handle: res.handle };
+      } catch {
+        return { item, handle: null as FileSystemHandleLike | null };
+      }
+    })
+  );
+
+  const dirHandles: DiskDirHandleRW[] = [];
+  const remainingItems: CapturedDataTransferItem[] = [];
+
+  for (const { item, handle } of handleResults) {
+    if (handle && handle.kind === 'directory') {
+      dirHandles.push(handle as unknown as DiskDirHandleRW);
+    } else {
+      remainingItems.push(item);
+    }
+  }
+
+  return {
+    dirHandles,
+    nonDirectorySnapshot: {
+      types: snapshot.types,
+      items: remainingItems,
+      files: dirHandles.length === 0 ? snapshot.files : [],
+    },
+  };
 }
 
 export async function pickDirectoryHandle(
@@ -964,6 +1017,7 @@ export function formatDiskAccessError(
 
 export interface DiskScanOptions {
   recompressAvif: boolean;
+  initialRelativePath?: string;
   onFile: (discovered: DiscoveredFile) => void;
   onTextFile: (discovered: DiscoveredFile) => void;
   onSkippedAvif?: (relativePath: string) => void;
@@ -1086,7 +1140,7 @@ export async function scanDiskDirectoryRW(
     }
   };
 
-  await walk(rootDirHandle, '');
+  await walk(rootDirHandle, options.initialRelativePath ?? '');
   return { skippedAvifCount, scanErrors };
 }
 
