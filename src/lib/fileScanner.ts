@@ -849,11 +849,18 @@ export function replaceExtension(path: string, format: TargetFormat): string {
 // ============================================================================
 
 export function isFileSystemAccessAvailable(): boolean {
-  return (
-    typeof window !== 'undefined' &&
+  if (typeof window === 'undefined') return false;
+  const hasPicker =
     typeof (window as unknown as { showDirectoryPicker?: unknown })
-      .showDirectoryPicker === 'function'
-  );
+      .showDirectoryPicker === 'function';
+  const hasDropHandle =
+    typeof DataTransferItem !== 'undefined' &&
+    typeof (
+      DataTransferItem.prototype as unknown as {
+        getAsFileSystemHandle?: unknown;
+      }
+    ).getAsFileSystemHandle === 'function';
+  return hasPicker || hasDropHandle;
 }
 
 export async function queryDirectoryPermissionState(

@@ -214,7 +214,7 @@ export const CreditsModal: React.FC<CreditsModalProps> = ({ open, onClose }) => 
                 <span>Usage &amp; Local Privacy</span>
               </div>
               <p className="text-[11px] text-[#8E97A4] leading-relaxed">
-                Drop images or folders (or link a local folder with Disk RW), tune AVIF CRF or Auto-CRF SSIM targeting, inspect Wipe &amp; Diff quality, and export to disk or ZIP. All processing executes locally in your browser with zero uploads; temporary cache auto-clears every 24 hours.
+                Drop images or folders (enable Disk access to convert and save directly inside dropped folders), tune AVIF CRF or Auto-CRF SSIM targeting, inspect Wipe &amp; Diff quality, and export to disk or ZIP. All processing executes locally in your browser with zero uploads; temporary cache auto-clears every 24 hours.
               </p>
             </div>
 

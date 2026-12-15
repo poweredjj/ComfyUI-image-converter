@@ -421,7 +421,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               />
             </label>
             <p className="text-[10px] text-[#6B7482] leading-relaxed">
-              Off by default: skips existing .avif files in Disk RW mode and treats .avif as unsupported in ZIP mode.
+              Off by default: skips existing .avif files when writing directly to dropped folders and treats .avif as unsupported in ZIP mode.
             </p>
           </div>
 
