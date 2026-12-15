@@ -4,6 +4,7 @@ import {
   Archive,
   Check,
   Download,
+  ExternalLink,
   File as FileIcon,
   FolderOpen,
   FolderOutput,
@@ -40,6 +41,7 @@ interface QueuePanelProps {
   hasPendingDiskFolder?: boolean;
   pendingDiskFolderName?: string;
   diskAccessSupported: boolean;
+  isEmbeddedIframe?: boolean;
   storageSummary: StorageSummary;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
@@ -118,6 +120,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   hasPendingDiskFolder = false,
   pendingDiskFolderName,
   diskAccessSupported,
+  isEmbeddedIframe = false,
   storageSummary,
   isCollapsed,
   onToggleCollapse,
@@ -300,16 +303,49 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                 {pendingDiskFolderName || 'Dropped Folder'}
               </span>
             </span>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={onGrantPendingDiskAccessClick}
-              className="px-2 py-0.5 text-[10px] font-semibold text-[#0C0E12] bg-[#10B981] hover:bg-[#34D399] rounded transition-colors shrink-0 cursor-pointer disabled:opacity-50"
-            >
-              Grant Access
-            </button>
+            {isEmbeddedIframe ? (
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2 py-0.5 text-[10px] font-semibold text-[#E6EAF0] bg-[#262B35] hover:bg-[#313846] border border-[#3B4354] rounded transition-colors shrink-0 inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <ExternalLink className="w-3 h-3 text-[#4A9EFF]" />
+                Open in New Tab
+              </a>
+            ) : (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={onGrantPendingDiskAccessClick}
+                className="px-2 py-0.5 text-[10px] font-semibold text-[#0C0E12] bg-[#10B981] hover:bg-[#34D399] rounded transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                Grant Access
+              </button>
+            )}
           </div>
         )}
+
+        {!hasDiskFolderLinked &&
+          !hasPendingDiskFolder &&
+          diskAccessOnDrop &&
+          diskAccessSupported &&
+          isEmbeddedIframe && (
+            <div className="px-2.5 py-1.5 rounded border border-[#F59E0B]/35 bg-[#1B1812] flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-[#FDE68A] truncate">
+                Preview iframe blocks folder write access
+              </span>
+              <a
+                href={typeof window !== 'undefined' ? window.location.href : '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2 py-0.5 text-[10px] font-semibold text-[#E6EAF0] bg-[#262B35] hover:bg-[#313846] border border-[#3B4354] rounded transition-colors shrink-0 inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <ExternalLink className="w-3 h-3 text-[#4A9EFF]" />
+                Open in New Tab
+              </a>
+            </div>
+          )}
       </div>
 
       {/* Top List Toolbar: Thumbnail Size S / M / L & Ingest Toggles */}

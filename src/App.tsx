@@ -320,6 +320,7 @@ export default function App() {
     string | null
   >(null);
   const diskAccessSupported = useMemo(() => isFileSystemAccessAvailable(), []);
+  const embeddedInIframe = useMemo(() => isEmbeddedInIframe(), []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -4043,6 +4044,7 @@ export default function App() {
           hasPendingDiskFolder={Boolean(pendingDiskFolderName)}
           pendingDiskFolderName={pendingDiskFolderName ?? undefined}
           diskAccessSupported={diskAccessSupported}
+          isEmbeddedIframe={embeddedInIframe}
           storageSummary={storageSummary}
           isCollapsed={leftPanelCollapsed}
           onToggleCollapse={() =>
