@@ -181,15 +181,30 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
     return () => observer.disconnect();
   }, [isCollapsed, items.length === 0]);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const layoutRef = useRef({
+    padY: sizeCfg.padY,
+    rowHeight: sizeCfg.rowHeight,
+    stride,
+  });
+  layoutRef.current = {
+    padY: sizeCfg.padY,
+    rowHeight: sizeCfg.rowHeight,
+    stride,
+  };
+
   useEffect(() => {
     if (!selectedId || isCollapsed) return;
     const container = listContainerRef.current;
     if (!container) return;
-    const idx = items.findIndex((it) => it.id === selectedId);
+    const currentItems = itemsRef.current;
+    const idx = currentItems.findIndex((it) => it.id === selectedId);
     if (idx < 0) return;
 
-    const itemTop = sizeCfg.padY + idx * stride;
-    const itemBottom = itemTop + sizeCfg.rowHeight;
+    const { padY, rowHeight, stride: currentStride } = layoutRef.current;
+    const itemTop = padY + idx * currentStride;
+    const itemBottom = itemTop + rowHeight;
     const viewTop = container.scrollTop;
     const viewBottom = viewTop + container.clientHeight;
 
@@ -198,7 +213,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
     } else if (itemBottom > viewBottom) {
       container.scrollTop = Math.max(0, itemBottom - container.clientHeight);
     }
-  }, [selectedId, isCollapsed, items, sizeCfg.padY, sizeCfg.rowHeight, stride]);
+  }, [selectedId, isCollapsed]);
 
   const { visibleStart, visibleEnd, renderStart, renderEnd, totalListHeight } =
     useMemo(() => {

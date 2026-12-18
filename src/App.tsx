@@ -374,6 +374,8 @@ export default function App() {
   diskAccessOnDropRef.current = settings.diskAccessOnDrop;
   const itemsRef = useRef<ImageQueueItem[]>(items);
   const itemsByIdRef = useRef<Map<string, ImageQueueItem>>(new Map());
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
   const requestedThumbnailIdsRef = useRef<Set<string>>(new Set());
   const pendingItemPatchesRef = useRef<Map<string, Partial<ImageQueueItem>>>(
     new Map()
@@ -448,21 +450,21 @@ export default function App() {
       changed = true;
       patchedCount++;
       if (
-        patch.thumbnailUrl !== undefined &&
+        'thumbnailUrl' in patch &&
         current.thumbnailUrl &&
         patch.thumbnailUrl !== current.thumbnailUrl
       ) {
         URL.revokeObjectURL(current.thumbnailUrl);
       }
       if (
-        patch.convertedUrl !== undefined &&
+        'convertedUrl' in patch &&
         current.convertedUrl &&
         patch.convertedUrl !== current.convertedUrl
       ) {
         URL.revokeObjectURL(current.convertedUrl);
       }
       if (
-        patch.previewUrl !== undefined &&
+        'previewUrl' in patch &&
         current.previewUrl &&
         patch.previewUrl !== current.previewUrl
       ) {
@@ -486,21 +488,21 @@ export default function App() {
       const existingPatch = pending.get(id);
       if (existingPatch) {
         if (
-          patch.thumbnailUrl !== undefined &&
+          'thumbnailUrl' in patch &&
           existingPatch.thumbnailUrl &&
           patch.thumbnailUrl !== existingPatch.thumbnailUrl
         ) {
           URL.revokeObjectURL(existingPatch.thumbnailUrl);
         }
         if (
-          patch.convertedUrl !== undefined &&
+          'convertedUrl' in patch &&
           existingPatch.convertedUrl &&
           patch.convertedUrl !== existingPatch.convertedUrl
         ) {
           URL.revokeObjectURL(existingPatch.convertedUrl);
         }
         if (
-          patch.previewUrl !== undefined &&
+          'previewUrl' in patch &&
           existingPatch.previewUrl &&
           patch.previewUrl !== existingPatch.previewUrl
         ) {
@@ -2672,7 +2674,27 @@ export default function App() {
     }, 500);
 
     let cursor = 0;
+    let lastOpUiUpdateTs = 0;
     const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
+
+    const pushBatchProgressUi = (force = false) => {
+      if (cancelBatchRef.current) return;
+      const now = performance.now();
+      if (!force && now - lastOpUiUpdateTs < 120) return;
+      lastOpUiUpdateTs = now;
+      const { elapsedSeconds, etaSeconds } = computeTiming();
+      setOperation((prev) =>
+        prev.active && prev.kind === 'converting'
+          ? {
+              ...prev,
+              completed,
+              currentFileName,
+              elapsedSeconds,
+              etaSeconds,
+            }
+          : prev
+      );
+    };
 
     const runWorker = async () => {
       while (cursor < targets.length && !cancelBatchRef.current) {
@@ -2682,10 +2704,7 @@ export default function App() {
         const target = itemsByIdRef.current.get(rawTarget.id) ?? rawTarget;
 
         currentFileName = target.name;
-        setOperation((prev) => ({
-          ...prev,
-          currentFileName,
-        }));
+        pushBatchProgressUi(false);
 
         const res = await convertItemWithSettings(target, effectiveSettings, sig, 'batch');
         if (res && !res.errorMessage && (res.passthrough || res.blob.size > 0)) {
@@ -2697,15 +2716,8 @@ export default function App() {
         }
         completed++;
         completedPixels += Math.max(1, target.width * target.height);
-
-        const { elapsedSeconds, etaSeconds } = computeTiming();
-        setOperation((prev) => ({
-          ...prev,
-          completed,
-          currentFileName: target.name,
-          elapsedSeconds,
-          etaSeconds,
-        }));
+        currentFileName = target.name;
+        pushBatchProgressUi(completed === total);
       }
     };
 
@@ -2899,6 +2911,17 @@ export default function App() {
           .then((writtenPath) => {
             record.writtenPath = writtenPath;
             auditRecordFirstBatchOutput();
+            if (
+              !isPassthrough &&
+              itemsRef.current.length > 250 &&
+              item.id !== selectedIdRef.current
+            ) {
+              queueItemPatch(item.id, {
+                convertedBlob: undefined,
+                convertedUrl: undefined,
+                previewUrl: undefined,
+              });
+            }
           })
           .catch((err) => {
             if (!cancelBatchRef.current) {
@@ -2995,8 +3018,14 @@ export default function App() {
       return { elapsedSeconds, etaSeconds };
     };
 
-    const updateConvertingOperation = (waitingForScan = false) => {
+    let lastZipOpUiUpdateTs = 0;
+    const updateConvertingOperation = (waitingForScan = false, force = false) => {
       if (cancelBatchRef.current) return;
+      const now = performance.now();
+      if (!force && !waitingForScan && now - lastZipOpUiUpdateTs < 120) {
+        return;
+      }
+      lastZipOpUiUpdateTs = now;
       const { elapsedSeconds, etaSeconds } = computeTiming();
       const totalForBar = Math.max(1, discoveredTargetCount);
       setOperation({
@@ -3173,7 +3202,7 @@ export default function App() {
       return;
     }
 
-    updateConvertingOperation(false);
+    updateConvertingOperation(false, true);
 
     const etaTimer = window.setInterval(() => {
       if (cancelBatchRef.current) return;
@@ -3181,7 +3210,7 @@ export default function App() {
         activeConvertWorkers === 0 &&
         pendingConvertCursor >= pendingConvertQueue.length &&
         (isScanningRef.current || activeScanPromiseRef.current !== null);
-      updateConvertingOperation(waiting);
+      updateConvertingOperation(waiting, true);
     }, 500);
 
     const waitForScanOrCancel = () =>
@@ -3616,8 +3645,14 @@ export default function App() {
       return { elapsedSeconds, etaSeconds };
     };
 
-    const updateDiskOperation = (waitingForScan = false) => {
+    let lastDiskOpUiUpdateTs = 0;
+    const updateDiskOperation = (waitingForScan = false, force = false) => {
       if (cancelBatchRef.current) return;
+      const now = performance.now();
+      if (!force && !waitingForScan && now - lastDiskOpUiUpdateTs < 120) {
+        return;
+      }
+      lastDiskOpUiUpdateTs = now;
       const { elapsedSeconds, etaSeconds } = computeTiming();
       const totalForBar = Math.max(1, discoveredTargetCount);
       setOperation({
@@ -3637,7 +3672,7 @@ export default function App() {
       });
     };
 
-    updateDiskOperation(false);
+    updateDiskOperation(false, true);
 
     const etaTimer = window.setInterval(() => {
       if (cancelBatchRef.current) return;
@@ -3645,7 +3680,7 @@ export default function App() {
         activeDiskWorkers === 0 &&
         pendingDiskCursor >= pendingDiskQueue.length &&
         (isScanningRef.current || activeScanPromiseRef.current !== null);
-      updateDiskOperation(waiting);
+      updateDiskOperation(waiting, true);
     }, 500);
 
     const waitForScanOrCancel = () =>
@@ -4153,7 +4188,9 @@ export default function App() {
         if (it.status === 'converted' && Boolean(it.convertedBlob)) count++;
       } else if (
         (it.status === 'converted' || it.status === 'warning') &&
-        (Boolean(it.convertedBlob) || it.diskExportState === 'moved_and_written')
+        (Boolean(it.convertedBlob) ||
+          it.convertedSize !== undefined ||
+          it.diskExportState === 'moved_and_written')
       ) {
         count++;
       }
