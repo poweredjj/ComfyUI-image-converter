@@ -56,8 +56,17 @@ export const TopBar: React.FC<TopBarProps> = ({
       ? formatDurationCompact(operation.elapsedSeconds)
       : null;
 
+  const processedSourceBytes = operation.processedSourceBytes ?? 0;
+  const processedOutputBytes = operation.processedOutputBytes ?? 0;
+  const hasSpaceDelta =
+    operation.kind === 'converting' && processedSourceBytes > 0;
+  const savedBytes = processedSourceBytes - processedOutputBytes;
+  const spaceDeltaLabel = hasSpaceDelta
+    ? `${savedBytes >= 0 ? '-' : '+'}${formatBytes(Math.abs(savedBytes))}`
+    : null;
+
   return (
-    <header className="h-14 shrink-0 border-b border-[#262C36] bg-[#13161C] px-5 flex items-center justify-between gap-8">
+    <header className="h-14 shrink-0 border-b border-[#262C36] bg-[#13161C] px-5 flex items-center justify-between gap-6">
       {/* Zone 1: Brand Title */}
       <div className="flex items-center gap-3 shrink-0">
         <span className="font-display text-base font-semibold tracking-tight text-[#E6EAF0] whitespace-nowrap">
@@ -66,20 +75,36 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       {/* Zone 2: Live Operation Name & Progress Bar */}
-      <div className="flex-1 max-w-xl min-w-0 flex items-center justify-center">
+      <div className="flex-1 max-w-3xl min-w-0 flex items-center justify-center">
         {operation.active ? (
           <div className="w-full min-w-0 flex items-center gap-3">
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
-                <span className="text-[#E6EAF0] font-medium truncate">
-                  {operation.label}
-                  {operation.currentFileName ? (
-                    <span className="text-[#8E97A4] font-normal">
-                      {' '}
-                      · {operation.currentFileName}
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span className="text-[#E6EAF0] font-medium truncate min-w-0">
+                    {operation.label}
+                    {operation.currentFileName ? (
+                      <span className="text-[#8E97A4] font-normal">
+                        {' '}
+                        · {operation.currentFileName}
+                      </span>
+                    ) : null}
+                  </span>
+                  {spaceDeltaLabel ? (
+                    <span
+                      className={`font-mono font-semibold tabular-nums shrink-0 ${
+                        savedBytes >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                      }`}
+                      title={
+                        savedBytes >= 0
+                          ? `Space saved: ${formatBytes(savedBytes)} (${formatBytes(processedSourceBytes)} → ${formatBytes(processedOutputBytes)})`
+                          : `Disk usage increased: ${formatBytes(Math.abs(savedBytes))} (${formatBytes(processedSourceBytes)} → ${formatBytes(processedOutputBytes)})`
+                      }
+                    >
+                      {spaceDeltaLabel}
                     </span>
                   ) : null}
-                </span>
+                </div>
                 <span className="font-mono text-[#4A9EFF] shrink-0">
                   {operation.total > 0
                     ? `${operation.completed}/${operation.total} · ${pct}%`

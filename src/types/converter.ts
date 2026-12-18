@@ -187,6 +187,8 @@ export interface OperationState {
   startedAt?: number;
   elapsedSeconds?: number;
   etaSeconds?: number | null;
+  processedSourceBytes?: number;
+  processedOutputBytes?: number;
 }
 
 export interface StorageSummary {

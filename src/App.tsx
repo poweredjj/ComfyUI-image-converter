@@ -3172,6 +3172,8 @@ export default function App() {
       0
     );
     let completedPixels = 0;
+    let processedSourceBytes = 0;
+    let processedOutputBytes = 0;
     const startedAt = Date.now();
     let currentFileName = targets[0]?.name || '';
 
@@ -3210,6 +3212,8 @@ export default function App() {
               currentFileName,
               elapsedSeconds,
               etaSeconds,
+              processedSourceBytes,
+              processedOutputBytes,
             }
           : prev
       );
@@ -3256,6 +3260,8 @@ export default function App() {
               currentFileName,
               elapsedSeconds,
               etaSeconds,
+              processedSourceBytes,
+              processedOutputBytes,
             }
           : prev
       );
@@ -3278,6 +3284,10 @@ export default function App() {
         );
         if (res && !res.errorMessage && (res.passthrough || res.blob.size > 0)) {
           verifiedSuccessIds.add(target.id);
+          if (!res.passthrough && res.blob.size > 0) {
+            processedSourceBytes += target.sourceSize;
+            processedOutputBytes += res.blob.size;
+          }
         } else if (res?.errorMessage) {
           batchErrors.set(target.id, res.errorMessage);
         } else if (!cancelBatchRef.current) {
@@ -3520,6 +3530,8 @@ export default function App() {
     let totalPixels = 0;
     let completed = 0;
     let completedPixels = 0;
+    let processedSourceBytes = 0;
+    let processedOutputBytes = 0;
     let activeConvertWorkers = 0;
     const startedAt = Date.now();
     let currentFileName = '';
@@ -3640,6 +3652,8 @@ export default function App() {
         startedAt,
         elapsedSeconds,
         etaSeconds,
+        processedSourceBytes,
+        processedOutputBytes,
       });
     };
 
@@ -3847,6 +3861,10 @@ export default function App() {
               !cancelBatchRef.current
             ) {
               verifiedConvertedIds.add(target.id);
+              if (!res.passthrough && res.blob.size > 0) {
+                processedSourceBytes += target.sourceSize;
+                processedOutputBytes += res.blob.size;
+              }
               queueZipEntry(
                 target,
                 res.blob,
@@ -4179,6 +4197,8 @@ export default function App() {
     let totalPixels = 0;
     let completed = 0;
     let completedPixels = 0;
+    let processedSourceBytes = 0;
+    let processedOutputBytes = 0;
     let activeDiskWorkers = 0;
     const startedAt = Date.now();
     let currentFileName = '';
@@ -4291,6 +4311,8 @@ export default function App() {
         startedAt,
         elapsedSeconds,
         etaSeconds,
+        processedSourceBytes,
+        processedOutputBytes,
       });
     };
 
@@ -4377,6 +4399,8 @@ export default function App() {
                   });
                 auditAddDiskWriteDuration(performance.now() - wStart);
                 auditRecordFirstBatchOutput();
+                processedSourceBytes += target.sourceSize;
+                processedOutputBytes += outBlob.size;
                 verifiedDiskResults.set(target.id, {
                   backupPath,
                   outputPath,
