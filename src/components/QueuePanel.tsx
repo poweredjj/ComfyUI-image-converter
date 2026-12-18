@@ -518,6 +518,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       {/* Queue List (Virtualized) */}
       <div
         ref={listContainerRef}
+        data-audit-queue-list="true"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         className="flex-1 overflow-y-auto min-h-0"
       >
@@ -562,6 +563,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
               return (
                 <div
                   key={item.id}
+                  data-audit-queue-row={item.id}
                   onClick={() => onSelect(item.id)}
                   style={{
                     position: 'absolute',

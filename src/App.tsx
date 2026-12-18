@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, FolderPlus, ShieldCheck, Upload, X } from 'lucide-react';
+import { AuditOverlay } from './components/AuditOverlay';
 import { CacheModal } from './components/CacheModal';
 import { CreditsModal } from './components/CreditsModal';
 import { MetadataModal } from './components/MetadataModal';
@@ -78,6 +79,19 @@ import {
   computeStorageSummary,
   measureSampleBytesPerPixel,
 } from './lib/storageEstimator';
+import {
+  auditAddDiskWriteDuration,
+  auditBeginBatch,
+  auditFinishBatch,
+  auditRecordFirstBatchOutput,
+  auditRecordScanDuration,
+  auditRecordSidecarReconcileDuration,
+  auditRecordStateFlush,
+  auditRecordThumbnailQueued,
+  auditRecordThumbnailReady,
+  auditSetQueueCount,
+  isPerfAuditEnabled,
+} from './lib/perfAudit';
 import type {
   CompressionSettings,
   ComputeCapabilities,
@@ -398,6 +412,15 @@ export default function App() {
         itemsByIdRef.current = nextMap;
       }
       setItems(next);
+      if (isPerfAuditEnabled()) {
+        let trapCount = 0;
+        for (let i = 0; i < next.length; i++) {
+          if (isUnderConvertedDirectory(next[i].relativePath)) {
+            trapCount++;
+          }
+        }
+        auditSetQueueCount(next.length, trapCount);
+      }
     },
     []
   );
@@ -415,6 +438,7 @@ export default function App() {
 
     const prev = itemsRef.current;
     let changed = false;
+    let patchedCount = 0;
     const next = prev.slice();
 
     for (let i = 0; i < next.length; i++) {
@@ -422,6 +446,7 @@ export default function App() {
       const patch = batch.get(current.id);
       if (!patch) continue;
       changed = true;
+      patchedCount++;
       if (
         patch.thumbnailUrl !== undefined &&
         current.thumbnailUrl &&
@@ -451,6 +476,7 @@ export default function App() {
     if (changed) {
       itemsRef.current = next;
       setItems(next);
+      auditRecordStateFlush(patchedCount);
     }
   }, []);
 
@@ -512,6 +538,7 @@ export default function App() {
         return;
       }
       requestedThumbnailIdsRef.current.add(item.id);
+      auditRecordThumbnailQueued(prioritize ? 'on-demand' : 'eager');
       enqueueThumbnailInWorker(
         item.id,
         item.sourceFile,
@@ -521,6 +548,7 @@ export default function App() {
             URL.revokeObjectURL(thumbUrl);
             return;
           }
+          auditRecordThumbnailReady();
           queueItemPatch(item.id, {
             thumbnailUrl: thumbUrl,
             thumbnailSize: thumbSize,
@@ -722,6 +750,7 @@ export default function App() {
         signal: AbortSignal
       ) => Promise<unknown>
     ) => {
+      const ingestStartTs = performance.now();
       const abortController = new AbortController();
       scanAbortRef.current = abortController;
       isScanningRef.current = true;
@@ -787,6 +816,15 @@ export default function App() {
           itemsRef.current = next;
           setItems(next);
           setSelectedId((prev) => prev ?? batch[0].id);
+          if (isPerfAuditEnabled()) {
+            let trapCount = 0;
+            for (let i = 0; i < batch.length; i++) {
+              if (isUnderConvertedDirectory(batch[i].relativePath)) {
+                trapCount++;
+              }
+            }
+            auditSetQueueCount(next.length, trapCount);
+          }
 
           // Only eagerly enqueue thumbnails for the first 100 items on the list;
           // further items load thumbnails on demand as they scroll into view.
@@ -1026,6 +1064,7 @@ export default function App() {
             !abortController.signal.aborted &&
             sidecarIndexRef.current.byDirAndStem.size > 0
           ) {
+            const reconcileStart = performance.now();
             const prev = itemsRef.current;
             let reconciledAny = false;
             const next = prev.slice();
@@ -1080,6 +1119,9 @@ export default function App() {
               itemsRef.current = next;
               setItems(next);
             }
+            auditRecordSidecarReconcileDuration(
+              performance.now() - reconcileStart
+            );
           }
 
           // Classify unsupported files vs .txt files actually used for metadata enrichment (O(1) lookup)
@@ -1194,6 +1236,8 @@ export default function App() {
           if (!isAnyBatchStreaming()) {
             setOperation(IDLE_OPERATION);
           }
+          auditRecordScanDuration(performance.now() - ingestStartTs);
+          auditSetQueueCount(itemsRef.current.length);
           notifyScanOrBatchWaiters();
         }
 
@@ -2786,6 +2830,7 @@ export default function App() {
     try {
       zipSession = await createZipStreamSession();
       zipSessionRef.current = zipSession;
+      auditBeginBatch('zip');
     } catch (err) {
       isBatchZipActiveRef.current = false;
       setIsBatchZipActive(false);
@@ -2853,6 +2898,7 @@ export default function App() {
           .addFile(outPath, blob, item.sourceFile.lastModified)
           .then((writtenPath) => {
             record.writtenPath = writtenPath;
+            auditRecordFirstBatchOutput();
           })
           .catch((err) => {
             if (!cancelBatchRef.current) {
@@ -3099,14 +3145,19 @@ export default function App() {
       try {
         await Promise.all(zipAddPromises);
         if (!cancelBatchRef.current) {
+          const zStart = performance.now();
           const zipRes = await zipSession.finalize();
+          auditFinishBatch(performance.now() - zStart);
           if (zipRes.entriesCount > 0) {
             const stamp = new Date().toISOString().slice(0, 10);
             triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
           }
           verifyAndReportPostZip(zipRes);
+        } else {
+          auditFinishBatch();
         }
       } catch (err) {
+        auditFinishBatch();
         if (!cancelBatchRef.current) {
           verifyAndReportPostZip(
             null,
@@ -3243,6 +3294,7 @@ export default function App() {
     flushPendingItemPatches();
 
     if (cancelBatchRef.current) {
+      auditFinishBatch();
       zipSession.abort();
       zipSessionRef.current = null;
       isBatchZipActiveRef.current = false;
@@ -3274,13 +3326,16 @@ export default function App() {
         currentFileName: '',
       });
       await Promise.all(zipAddPromises);
+      const zStart = performance.now();
       const zipRes = await zipSession.finalize();
+      auditFinishBatch(performance.now() - zStart);
       if (zipRes.entriesCount > 0) {
         const stamp = new Date().toISOString().slice(0, 10);
         triggerBlobDownload(zipRes.blob, `comfyui-converted-${stamp}.zip`);
       }
       verifyAndReportPostZip(zipRes);
     } catch (err) {
+      auditFinishBatch();
       if (!cancelBatchRef.current) {
         verifyAndReportPostZip(
           null,
@@ -3470,6 +3525,7 @@ export default function App() {
     isBatchDiskActiveRef.current = true;
     setIsBatchDiskActive(true);
     cancelBatchRef.current = false;
+    auditBeginBatch('disk');
 
     const sig = getSettingsSignature(effectiveSettings);
     const diskErrors = new Map<string, string>();
@@ -3537,6 +3593,7 @@ export default function App() {
       !isScanningRef.current &&
       activeScanPromiseRef.current === null
     ) {
+      auditFinishBatch();
       isBatchDiskActiveRef.current = false;
       setIsBatchDiskActive(false);
       setDropNotice({
@@ -3654,6 +3711,7 @@ export default function App() {
               !cancelBatchRef.current
             ) {
               try {
+                const wStart = performance.now();
                 const { backupPath, outputPath } =
                   await writeConvertedItemInPlace({
                     parentDirHandle: target.diskHandles.parentDirHandle,
@@ -3664,6 +3722,8 @@ export default function App() {
                     targetFormat: outFormat,
                     collisionPolicy: effectiveSettings.diskCollisionPolicy,
                   });
+                auditAddDiskWriteDuration(performance.now() - wStart);
+                auditRecordFirstBatchOutput();
                 verifiedDiskResults.set(target.id, {
                   backupPath,
                   outputPath,
@@ -3851,6 +3911,7 @@ export default function App() {
       }
     }
 
+    auditFinishBatch();
     isBatchDiskActiveRef.current = false;
     setIsBatchDiskActive(false);
     setOperation(IDLE_OPERATION);
@@ -4449,6 +4510,9 @@ export default function App() {
         report={reportModal}
         onClose={() => setReportModal(null)}
       />
+
+      {/* Opt-in Performance Audit HUD (?audit=1 only) */}
+      {isPerfAuditEnabled() && <AuditOverlay />}
     </div>
   );
 }
