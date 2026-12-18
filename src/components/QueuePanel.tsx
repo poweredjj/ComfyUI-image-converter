@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -32,6 +32,7 @@ interface QueuePanelProps {
   isScanning?: boolean;
   isConvertingBatch: boolean;
   isConvertAndDownloadBusy?: boolean;
+  isConvertInPlaceBusy?: boolean;
   thumbnailSize: ThumbnailSize;
   copyUnsupportedFiles: boolean;
   recompressAvif: boolean;
@@ -46,6 +47,7 @@ interface QueuePanelProps {
   isCollapsed: boolean;
   onToggleCollapse: () => void;
   onSelect: (id: string) => void;
+  onVisibleRangeChange?: (startIndex: number, endIndex: number) => void;
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onCopyUnsupportedFilesChange: (enabled: boolean) => void;
   onRecompressAvifChange: (enabled: boolean) => void;
@@ -66,40 +68,56 @@ interface QueuePanelProps {
 const THUMB_CONFIG: Record<
   ThumbnailSize,
   {
+    rowHeight: number;
+    gap: number;
+    padY: number;
+    padX: number;
     rowHeightClass: string;
     thumbSizeClass: string;
     iconSizeClass: string;
     titleClass: string;
     metaClass: string;
-    listWrapClass: string;
+    containerBgClass: string;
     rowBorderClass: string;
   }
 > = {
   s: {
+    rowHeight: 52,
+    gap: 1,
+    padY: 0,
+    padX: 0,
     rowHeightClass: 'h-[52px]',
     thumbSizeClass: 'w-[52px] h-[52px]',
     iconSizeClass: 'w-4 h-4',
     titleClass: 'text-xs',
     metaClass: 'text-[11px]',
-    listWrapClass: 'flex flex-col gap-px bg-[#1D222B]',
+    containerBgClass: 'bg-[#1D222B]',
     rowBorderClass: 'overflow-hidden',
   },
   m: {
+    rowHeight: 76,
+    gap: 8,
+    padY: 8,
+    padX: 8,
     rowHeightClass: 'h-[76px]',
     thumbSizeClass: 'w-[76px] h-[76px]',
     iconSizeClass: 'w-5 h-5',
     titleClass: 'text-[13px]',
     metaClass: 'text-[11px]',
-    listWrapClass: 'p-2 space-y-2',
+    containerBgClass: '',
     rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
   },
   l: {
+    rowHeight: 108,
+    gap: 12,
+    padY: 10,
+    padX: 10,
     rowHeightClass: 'h-[108px]',
     thumbSizeClass: 'w-[108px] h-[108px]',
     iconSizeClass: 'w-6 h-6',
     titleClass: 'text-[13px]',
     metaClass: 'text-xs',
-    listWrapClass: 'p-2.5 space-y-3',
+    containerBgClass: '',
     rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
   },
 };
@@ -111,6 +129,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isScanning = false,
   isConvertingBatch,
   isConvertAndDownloadBusy,
+  isConvertInPlaceBusy,
   thumbnailSize,
   copyUnsupportedFiles,
   recompressAvif,
@@ -125,6 +144,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isCollapsed,
   onToggleCollapse,
   onSelect,
+  onVisibleRangeChange,
   onThumbnailSizeChange,
   onCopyUnsupportedFilesChange,
   onRecompressAvifChange,
@@ -141,22 +161,97 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onAddFilesClick,
   onAddFolderClick,
 }) => {
-  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const listContainerRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
+
+  const sizeCfg = THUMB_CONFIG[thumbnailSize];
+  const stride = sizeCfg.rowHeight + sizeCfg.gap;
+
+  useEffect(() => {
+    const el = listContainerRef.current;
+    if (!el || isCollapsed) return;
+    const updateSize = () => {
+      setViewportHeight(el.clientHeight || 640);
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isCollapsed, items.length === 0]);
 
   useEffect(() => {
     if (!selectedId || isCollapsed) return;
-    const el = rowRefs.current.get(selectedId);
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [selectedId, isCollapsed]);
+    const container = listContainerRef.current;
+    if (!container) return;
+    const idx = items.findIndex((it) => it.id === selectedId);
+    if (idx < 0) return;
 
-  const convertedItemsCount = items.filter(
-    (it) =>
-      (it.status === 'converted' || it.status === 'warning') && it.convertedBlob
-  ).length;
+    const itemTop = sizeCfg.padY + idx * stride;
+    const itemBottom = itemTop + sizeCfg.rowHeight;
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + container.clientHeight;
+
+    if (itemTop < viewTop) {
+      container.scrollTop = itemTop;
+    } else if (itemBottom > viewBottom) {
+      container.scrollTop = Math.max(0, itemBottom - container.clientHeight);
+    }
+  }, [selectedId, isCollapsed, items, sizeCfg.padY, sizeCfg.rowHeight, stride]);
+
+  const { visibleStart, visibleEnd, renderStart, renderEnd, totalListHeight } =
+    useMemo(() => {
+      const count = items.length;
+      if (count === 0) {
+        return {
+          visibleStart: 0,
+          visibleEnd: -1,
+          renderStart: 0,
+          renderEnd: -1,
+          totalListHeight: 0,
+        };
+      }
+      const totalH =
+        sizeCfg.padY * 2 + Math.max(0, count * stride - sizeCfg.gap);
+      const maxScroll = Math.max(0, totalH - viewportHeight);
+      const clampedScroll = Math.min(Math.max(0, scrollTop), maxScroll);
+      const vStart = Math.max(
+        0,
+        Math.floor((clampedScroll - sizeCfg.padY) / stride)
+      );
+      const vEnd = Math.min(
+        count - 1,
+        Math.ceil((clampedScroll + viewportHeight - sizeCfg.padY) / stride)
+      );
+      const overscan = 6;
+      return {
+        visibleStart: vStart,
+        visibleEnd: vEnd,
+        renderStart: Math.max(0, vStart - overscan),
+        renderEnd: Math.min(count - 1, vEnd + overscan),
+        totalListHeight: totalH,
+      };
+    }, [items.length, scrollTop, viewportHeight, sizeCfg.padY, sizeCfg.gap, stride]);
+
+  useEffect(() => {
+    if (isCollapsed || items.length === 0 || visibleEnd < visibleStart) return;
+    onVisibleRangeChange?.(visibleStart, visibleEnd);
+  }, [isCollapsed, items.length, visibleStart, visibleEnd, onVisibleRangeChange]);
+
+  const convertedItemsCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if ((it.status === 'converted' || it.status === 'warning') && it.convertedBlob) {
+        count++;
+      }
+    }
+    return count;
+  }, [items]);
 
   const actualSaved = storageSummary.actualNetDeltaBytes >= 0;
   const estSaved = storageSummary.estimatedNetDeltaBytes >= 0;
-  const sizeCfg = THUMB_CONFIG[thumbnailSize];
 
   if (isCollapsed) {
     return (
@@ -420,8 +515,12 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
         <span className="text-right">Download</span>
       </div>
 
-      {/* Queue List */}
-      <div className="flex-1 overflow-y-auto min-h-0">
+      {/* Queue List (Virtualized) */}
+      <div
+        ref={listContainerRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="flex-1 overflow-y-auto min-h-0"
+      >
         {items.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center px-6 py-10 text-center">
             <Upload className="w-8 h-8 text-[#363E4D] mb-3" />
@@ -433,8 +532,13 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
             </p>
           </div>
         ) : (
-          <div className={sizeCfg.listWrapClass}>
-            {items.map((item) => {
+          <div
+            className={`relative w-full ${sizeCfg.containerBgClass}`}
+            style={{ height: `${totalListHeight}px` }}
+          >
+            {items.slice(renderStart, renderEnd + 1).map((item, offset) => {
+              const index = renderStart + offset;
+              const topPx = sizeCfg.padY + index * stride;
               const isSelected = item.id === selectedId;
               const isPassthrough = item.itemKind === 'passthrough';
               const isDone =
@@ -458,11 +562,13 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
               return (
                 <div
                   key={item.id}
-                  ref={(el) => {
-                    if (el) rowRefs.current.set(item.id, el);
-                    else rowRefs.current.delete(item.id);
-                  }}
                   onClick={() => onSelect(item.id)}
+                  style={{
+                    position: 'absolute',
+                    top: `${topPx}px`,
+                    left: `${sizeCfg.padX}px`,
+                    right: `${sizeCfg.padX}px`,
+                  }}
                   className={`group grid grid-cols-[minmax(0,1fr)_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
                       ? 'bg-[#1B2432] border-[#4A9EFF]/50'
@@ -733,13 +839,19 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
           ) : (
             <button
               type="button"
-              disabled={items.length === 0 || isBusy}
+              disabled={items.length === 0 || (isConvertInPlaceBusy ?? isBusy)}
               onClick={onConvertInPlaceDisk}
               className="w-full py-2 px-3 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:bg-[#232A36] disabled:text-[#6B7482] text-[#0B0E14] font-semibold text-xs transition-colors whitespace-nowrap flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
-              title="Move each verified original to <folder>/_converted/ and save converted output directly in its original location"
+              title={
+                isScanning
+                  ? 'Start converting loaded images on disk now and process remaining incoming files as they finish loading'
+                  : 'Move each verified original to <folder>/_converted/ and save converted output directly in its original location'
+              }
             >
               <FolderSync className="w-3.5 h-3.5 shrink-0" />
-              Convert in Place (_converted)
+              {isScanning && items.length > 0 && !(isConvertInPlaceBusy ?? isBusy)
+                ? 'Convert in Place...'
+                : 'Convert in Place (_converted)'}
             </button>
           )
         )}

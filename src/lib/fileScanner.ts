@@ -28,7 +28,9 @@ export function isAvifFile(file: File): boolean {
 export function isUnderConvertedDirectory(relativePath: string): boolean {
   const norm = normalizeRelativePath(relativePath);
   if (!norm) return false;
-  return norm.split('/').some((seg) => seg.toLowerCase() === '_converted');
+  return norm
+    .split('/')
+    .some((seg) => seg.trim().toLowerCase() === '_converted');
 }
 
 export function isSidecarTextFile(file: File): boolean {
@@ -115,6 +117,92 @@ export function parseSidecarRecord(
     targetStem,
     kind: 'txt',
     content,
+  };
+}
+
+export interface SidecarBucket {
+  txt?: SidecarTextRecord;
+  info?: SidecarTextRecord;
+}
+
+export interface SidecarIndex {
+  byDirAndStem: Map<string, SidecarBucket>;
+  rootByStem: Map<string, SidecarBucket>;
+}
+
+export function createSidecarIndex(): SidecarIndex {
+  return {
+    byDirAndStem: new Map(),
+    rootByStem: new Map(),
+  };
+}
+
+export function addSidecarRecordToIndex(
+  index: SidecarIndex,
+  record: SidecarTextRecord
+): void {
+  const key = `${record.dir}\0${record.targetStem}`;
+  let bucket = index.byDirAndStem.get(key);
+  if (!bucket) {
+    bucket = {};
+    index.byDirAndStem.set(key, bucket);
+  }
+  if (record.kind === 'info') {
+    bucket.info = record;
+  } else {
+    bucket.txt = record;
+  }
+
+  if (record.dir === '') {
+    let rootBucket = index.rootByStem.get(record.targetStem);
+    if (!rootBucket) {
+      rootBucket = {};
+      index.rootByStem.set(record.targetStem, rootBucket);
+    }
+    if (record.kind === 'info') {
+      rootBucket.info = record;
+    } else {
+      rootBucket.txt = record;
+    }
+  }
+}
+
+export function findSidecarsFromIndex(
+  imageRelativePath: string,
+  index: SidecarIndex
+): { txt?: string; info?: string; matchedPaths: string[] } {
+  if (index.byDirAndStem.size === 0) {
+    return { matchedPaths: [] };
+  }
+  const { dir: imgDir, baseLower: imgBase, stemLower: imgStem } =
+    normalizeSidecarPathInfo(imageRelativePath);
+
+  const sameDirStem = index.byDirAndStem.get(`${imgDir}\0${imgStem}`);
+  const sameDirBase = index.byDirAndStem.get(`${imgDir}\0${imgBase}`);
+  const rootFallbackStem =
+    imgDir !== '' ? index.rootByStem.get(imgStem) : undefined;
+  const rootFallbackBase =
+    imgDir !== '' ? index.rootByStem.get(imgBase) : undefined;
+
+  const chosenTxt =
+    sameDirStem?.txt ??
+    sameDirBase?.txt ??
+    rootFallbackStem?.txt ??
+    rootFallbackBase?.txt;
+  const chosenInfo =
+    sameDirStem?.info ??
+    sameDirBase?.info ??
+    rootFallbackStem?.info ??
+    rootFallbackBase?.info;
+
+  const matchedPaths: string[] = [];
+  if (chosenTxt) matchedPaths.push(chosenTxt.relativePath);
+  if (chosenInfo) matchedPaths.push(chosenInfo.relativePath);
+
+  return {
+    txt: chosenTxt?.content,
+    info: chosenInfo?.content,
+    matchedPaths,
   };
 }
 
@@ -471,7 +559,7 @@ async function walkEntry(
     const dirEntry = entry as FileSystemDirectoryEntry;
     if (
       ctx.options?.skipConvertedDirs !== false &&
-      dirEntry.name.toLowerCase() === '_converted'
+      dirEntry.name.trim().toLowerCase() === '_converted'
     ) {
       return;
     }
@@ -556,7 +644,7 @@ async function walkFileSystemHandle(
   if (handle.kind === 'directory') {
     if (
       ctx.options?.skipConvertedDirs !== false &&
-      handle.name.toLowerCase() === '_converted'
+      handle.name.trim().toLowerCase() === '_converted'
     ) {
       return;
     }
@@ -1050,6 +1138,12 @@ export async function scanDiskDirectoryRW(
     parentRel: string
   ): Promise<void> => {
     if (options.signal?.aborted) return;
+    if (
+      dirHandle.name.trim().toLowerCase() === '_converted' ||
+      isUnderConvertedDirectory(parentRel)
+    ) {
+      return;
+    }
 
     const dirLabel = parentRel || dirHandle.name || '(root)';
     const children: FileSystemHandle[] = [];
@@ -1099,10 +1193,13 @@ export async function scanDiskDirectoryRW(
     for (const child of children) {
       if (options.signal?.aborted) return;
       if (child.kind === 'directory') {
-        if (child.name.toLowerCase() === '_converted') {
+        if (child.name.trim().toLowerCase() === '_converted') {
           continue;
         }
         const nextRel = parentRel ? `${parentRel}/${child.name}` : child.name;
+        if (isUnderConvertedDirectory(nextRel)) {
+          continue;
+        }
         await walk(child as DiskDirHandleRW, nextRel);
         continue;
       }
@@ -1112,6 +1209,9 @@ export async function scanDiskDirectoryRW(
         const fallbackRel = parentRel
           ? `${parentRel}/${child.name}`
           : child.name;
+        if (isUnderConvertedDirectory(fallbackRel)) {
+          continue;
+        }
         let file: File;
         try {
           file = await fileHandle.getFile();
@@ -1124,6 +1224,9 @@ export async function scanDiskDirectoryRW(
         }
         if (options.signal?.aborted) return;
         const rel = parentRel ? `${parentRel}/${file.name}` : file.name;
+        if (isUnderConvertedDirectory(rel)) {
+          continue;
+        }
 
         if (isSidecarTextFile(file)) {
           options.onTextFile({ file, relativePath: rel });

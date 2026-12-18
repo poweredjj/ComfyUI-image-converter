@@ -43,10 +43,12 @@ export function computeStorageSummary(
   let estimatedTotalOutputBytes = 0;
 
   const containerOverhead = 650;
+  let imageItemCount = 0;
 
-  const imageItems = items.filter((it) => it.itemKind !== 'passthrough');
-
-  for (const item of imageItems) {
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.itemKind === 'passthrough') continue;
+    imageItemCount++;
     estimatedTotalSourceBytes += item.sourceSize;
 
     if (
@@ -72,7 +74,7 @@ export function computeStorageSummary(
     estimatedTotalOutputBytes += predictedBytes;
   }
 
-  if (imageItems.length === 0) {
+  if (imageItemCount === 0) {
     const genericSourceBytes = 1_850_000;
     const genericMetaBytes = 18_000;
     const scaledPixels = 1024 * 1024;

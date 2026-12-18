@@ -206,9 +206,50 @@ interface ThumbnailJob {
   onReady: (blobUrl: string, byteSize: number) => void;
 }
 
-const thumbnailQueue: ThumbnailJob[] = [];
+const priorityThumbnailStack: ThumbnailJob[] = [];
+const backgroundThumbnailQueue: ThumbnailJob[] = [];
+let backgroundThumbnailHead = 0;
+const queuedThumbnailIds = new Set<string>();
+const cancelledThumbnailIds = new Set<string>();
 let activeThumbnailWorkers = 0;
 const MAX_THUMBNAIL_CONCURRENCY = 2;
+
+function getQueuedThumbnailCount(): number {
+  return (
+    priorityThumbnailStack.length +
+    Math.max(0, backgroundThumbnailQueue.length - backgroundThumbnailHead)
+  );
+}
+
+function dequeueThumbnailJob(): ThumbnailJob | undefined {
+  while (priorityThumbnailStack.length > 0) {
+    const job = priorityThumbnailStack.pop()!;
+    queuedThumbnailIds.delete(job.itemId);
+    if (cancelledThumbnailIds.has(job.itemId)) {
+      cancelledThumbnailIds.delete(job.itemId);
+      continue;
+    }
+    return job;
+  }
+  while (backgroundThumbnailHead < backgroundThumbnailQueue.length) {
+    const job = backgroundThumbnailQueue[backgroundThumbnailHead++];
+    if (backgroundThumbnailHead >= 256 && backgroundThumbnailHead * 2 >= backgroundThumbnailQueue.length) {
+      backgroundThumbnailQueue.splice(0, backgroundThumbnailHead);
+      backgroundThumbnailHead = 0;
+    }
+    queuedThumbnailIds.delete(job.itemId);
+    if (cancelledThumbnailIds.has(job.itemId)) {
+      cancelledThumbnailIds.delete(job.itemId);
+      continue;
+    }
+    return job;
+  }
+  if (backgroundThumbnailQueue.length > 0) {
+    backgroundThumbnailQueue.length = 0;
+    backgroundThumbnailHead = 0;
+  }
+  return undefined;
+}
 
 function supportsWorkers(): boolean {
   return typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
@@ -272,10 +313,10 @@ function pumpThumbnailQueue(): void {
 
   while (
     activeThumbnailWorkers < MAX_THUMBNAIL_CONCURRENCY &&
-    thumbnailQueue.length > 0 &&
+    getQueuedThumbnailCount() > 0 &&
     !hasConversionPriorityBlock()
   ) {
-    const job = thumbnailQueue.shift();
+    const job = dequeueThumbnailJob();
     if (!job) break;
     activeThumbnailWorkers++;
 
@@ -301,7 +342,7 @@ function pumpThumbnailQueue(): void {
         // Fallback silently if thumbnail generation fails for an image
       } finally {
         activeThumbnailWorkers--;
-        if (!hasConversionPriorityBlock() && thumbnailQueue.length > 0) {
+        if (!hasConversionPriorityBlock() && getQueuedThumbnailCount() > 0) {
           // Yield a micro-tick so any queued conversion takes precedence
           setTimeout(pumpThumbnailQueue, 0);
         }
@@ -331,20 +372,38 @@ export function abortBatchConversions(): void {
 export function enqueueThumbnailInWorker(
   itemId: string,
   file: File,
-  onReady: (blobUrl: string, byteSize: number) => void
+  onReady: (blobUrl: string, byteSize: number) => void,
+  options?: { prioritize?: boolean }
 ): void {
-  thumbnailQueue.push({ itemId, file, onReady });
+  cancelledThumbnailIds.delete(itemId);
+  if (queuedThumbnailIds.has(itemId)) {
+    if (options?.prioritize) {
+      priorityThumbnailStack.push({ itemId, file, onReady });
+      pumpThumbnailQueue();
+    }
+    return;
+  }
+  queuedThumbnailIds.add(itemId);
+  if (options?.prioritize) {
+    priorityThumbnailStack.push({ itemId, file, onReady });
+  } else {
+    backgroundThumbnailQueue.push({ itemId, file, onReady });
+  }
   pumpThumbnailQueue();
 }
 
 export function cancelThumbnailsForIds(ids?: Set<string>): void {
   if (!ids) {
-    thumbnailQueue.length = 0;
+    priorityThumbnailStack.length = 0;
+    backgroundThumbnailQueue.length = 0;
+    backgroundThumbnailHead = 0;
+    queuedThumbnailIds.clear();
+    cancelledThumbnailIds.clear();
     return;
   }
-  for (let i = thumbnailQueue.length - 1; i >= 0; i--) {
-    if (ids.has(thumbnailQueue[i].itemId)) {
-      thumbnailQueue.splice(i, 1);
+  for (const id of ids) {
+    if (queuedThumbnailIds.has(id)) {
+      cancelledThumbnailIds.add(id);
     }
   }
 }
@@ -385,7 +444,7 @@ export function getWorkerPoolStats(): WorkerPoolStats {
     inspectWorkers: liveInspect,
     totalWorkers: previewCount + liveBatch + liveInspect,
     activeTasks,
-    queuedThumbnails: thumbnailQueue.length,
+    queuedThumbnails: getQueuedThumbnailCount(),
   };
 }
 
@@ -393,7 +452,11 @@ export function clearIdleWorkerCaches(): {
   terminatedWorkers: number;
   keptBusyWorkers: number;
 } {
-  thumbnailQueue.length = 0;
+  priorityThumbnailStack.length = 0;
+  backgroundThumbnailQueue.length = 0;
+  backgroundThumbnailHead = 0;
+  queuedThumbnailIds.clear();
+  cancelledThumbnailIds.clear();
   clearEncodeCoreCaches();
 
   let terminatedWorkers = 0;
