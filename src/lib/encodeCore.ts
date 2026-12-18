@@ -5,7 +5,10 @@ import {
   injectAvifMetadata,
   verifyConvertedMetadata1To1,
 } from './comfyMetadata';
-import { getSettingsSignature } from './settingsStorage';
+import {
+  getCpuMaxConcurrency,
+  getSettingsSignature,
+} from './settingsStorage';
 import type {
   ComfyMetadata,
   CompressionSettings,
@@ -524,8 +527,9 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
 
   const cpuThreads =
     typeof navigator !== 'undefined' && navigator.hardwareConcurrency
-      ? Math.max(1, navigator.hardwareConcurrency)
+      ? Math.max(1, Math.floor(navigator.hardwareConcurrency))
       : 4;
+  const cpuMax = getCpuMaxConcurrency(cpuThreads);
 
   let hasWebGL2 = false;
   let hasNativeAvifBlob = false;
@@ -663,6 +667,9 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
 
         const maxTex = adapter.limits?.maxTextureDimension2D ?? 8192;
         const glCount = probeMaxWebGL2Contexts(pref, 8);
+        const adapterHasHwAv1 =
+          pref === 'high-performance' ? hasHardwareAv1 : false;
+        const adapterHwSessions = adapterHasHwAv1 ? hwAv1Sessions : 0;
         const tierCap =
           pref === 'low-power'
             ? Math.min(4, glCount)
@@ -670,9 +677,9 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
               ? glCount
               : Math.min(6, glCount);
         const estMax =
-          hasHardwareAv1 && hwAv1Sessions > 0
-            ? Math.max(1, Math.min(tierCap, hwAv1Sessions))
-            : Math.max(2, tierCap);
+          !hasNativeAvifBlob && adapterHasHwAv1 && adapterHwSessions > 0
+            ? Math.max(1, Math.min(tierCap, adapterHwSessions, cpuMax))
+            : Math.max(1, Math.min(tierCap, cpuMax));
 
         gpuAdapters.push({
           id: pref,
@@ -681,7 +688,7 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
           powerPreference: pref,
           maxTextureSize: maxTex,
           estimatedMaxConcurrency: estMax,
-          hasHardwareAv1: pref === 'high-performance' ? hasHardwareAv1 : false,
+          hasHardwareAv1: adapterHasHwAv1,
         });
       } catch {
         // ignore WebGPU probe error
@@ -714,10 +721,14 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
         seenAdapterKeys.add(dedupKey);
 
         const glCount = probeMaxWebGL2Contexts(pref, 8);
+        const adapterHasHwAv1 =
+          pref === 'high-performance' ? hasHardwareAv1 : false;
+        const adapterHwSessions = adapterHasHwAv1 ? hwAv1Sessions : 0;
+        const tierCap = pref === 'low-power' ? Math.min(4, glCount) : glCount;
         const estMax =
-          hasHardwareAv1 && hwAv1Sessions > 0
-            ? Math.max(1, Math.min(glCount, hwAv1Sessions))
-            : Math.max(2, pref === 'low-power' ? Math.min(4, glCount) : glCount);
+          !hasNativeAvifBlob && adapterHasHwAv1 && adapterHwSessions > 0
+            ? Math.max(1, Math.min(tierCap, adapterHwSessions, cpuMax))
+            : Math.max(1, Math.min(tierCap, cpuMax));
 
         gpuAdapters.push({
           id: pref,
@@ -725,7 +736,7 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
           powerPreference: pref,
           maxTextureSize: maxTex,
           estimatedMaxConcurrency: estMax,
-          hasHardwareAv1: pref === 'high-performance' ? hasHardwareAv1 : false,
+          hasHardwareAv1: adapterHasHwAv1,
         });
       } catch {
         // ignore
@@ -737,8 +748,8 @@ export async function detectComputeCapabilitiesCore(): Promise<ComputeCapabiliti
     gpuAdapters.length > 0
       ? gpuAdapters[0].estimatedMaxConcurrency
       : hasWebGL2
-        ? Math.max(2, probeMaxWebGL2Contexts('high-performance', 6))
-        : 2;
+        ? Math.max(1, Math.min(probeMaxWebGL2Contexts('high-performance', 6), cpuMax))
+        : 1;
 
   cachedCapabilities = {
     hasWebGL2,

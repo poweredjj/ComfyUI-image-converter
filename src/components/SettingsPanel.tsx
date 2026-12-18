@@ -10,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
+import { resolveConcurrencyLimits } from '../lib/settingsStorage';
 import type {
   CompressionSettings,
   ComputeCapabilities,
@@ -43,23 +44,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 }) => {
 
   const gpuAdapters = capabilities?.gpuAdapters ?? [];
-  const selectedGpu =
-    gpuAdapters.find((g) => g.id === settings.gpuId) ?? gpuAdapters[0];
-  const cpuMax = Math.max(
-    1,
-    capabilities?.cpuThreads ??
-      (typeof navigator !== 'undefined' && navigator.hardwareConcurrency
-        ? navigator.hardwareConcurrency
-        : 4)
+  const {
+    cpuThreads,
+    cpuMax,
+    gpuMax,
+    maxForEngine: maxConcurrency,
+    effectiveConcurrency,
+    gpuLimitReason,
+    gpuAdapter: selectedGpu,
+  } = resolveConcurrencyLimits(
+    capabilities,
+    settings.engine,
+    settings.gpuId,
+    settings.concurrency,
+    settings.useMaxConcurrency
   );
-  const gpuMax = Math.max(
-    1,
-    selectedGpu?.estimatedMaxConcurrency ?? capabilities?.gpuMaxConcurrency ?? 4
-  );
-  const maxConcurrency = settings.engine === 'cpu' ? cpuMax : gpuMax;
-  const effectiveConcurrency = settings.useMaxConcurrency
-    ? maxConcurrency
-    : Math.max(1, Math.min(maxConcurrency, settings.concurrency));
 
   if (isCollapsed) {
     return (
@@ -207,11 +206,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 value={selectedGpu?.id || gpuAdapters[0].id}
                 onChange={(e) => {
                   const nextId = e.target.value;
-                  const nextGpu = gpuAdapters.find((g) => g.id === nextId);
-                  const nextGpuMax = Math.max(
-                    1,
-                    nextGpu?.estimatedMaxConcurrency ?? gpuMax
-                  );
+                  const nextGpuMax = resolveConcurrencyLimits(
+                    capabilities,
+                    'gpu',
+                    nextId
+                  ).gpuMax;
                   onChange({
                     ...settings,
                     gpuId: nextId,
@@ -222,11 +221,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 }}
                 className="w-full px-2.5 py-1.5 text-xs bg-[#0C0E12] border border-[#242A33] rounded-md text-[#E6EAF0] focus:outline-none focus:border-[#4A9EFF] disabled:opacity-60 cursor-pointer"
               >
-                {gpuAdapters.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name} (max {g.estimatedMaxConcurrency}×)
-                  </option>
-                ))}
+                {gpuAdapters.map((g) => {
+                  const adapterMax = resolveConcurrencyLimits(
+                    capabilities,
+                    'gpu',
+                    g.id
+                  ).gpuMax;
+                  return (
+                    <option key={g.id} value={g.id}>
+                      {g.name} (max {adapterMax}×)
+                    </option>
+                  );
+                })}
               </select>
             </div>
           )}
@@ -237,7 +243,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 !capabilities?.hasNativeAvifBlob
                 ? `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2'} active. Browser lacks WebCodecs AV1; AVIF uses WASM fallback.`
                 : `${selectedGpu?.name || capabilities?.gpuRendererName || 'WebGL2 GPU'} scaling & hardware/native codecs active.`
-              : `Uses software WASM codecs across up to ${cpuMax} system CPU threads.`}
+              : `Uses software WASM codecs across up to ${cpuMax} of ${cpuThreads} CPU threads${cpuMax < cpuThreads ? ' (1 reserved for UI)' : ''}.`}
           </p>
         </div>
 
@@ -615,12 +621,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               }}
               className="w-full studio-slider disabled:opacity-50"
             />
-            <div className="flex justify-between text-[10px] text-[#6B7482] font-mono">
+            <div className="flex justify-between gap-2 text-[10px] text-[#6B7482] font-mono">
               <span>1×</span>
-              <span>
+              <span className="text-right">
                 {settings.engine === 'cpu'
-                  ? `System CPU: ${cpuMax} threads`
-                  : `GPU capacity: ${gpuMax} slots`}
+                  ? cpuMax < cpuThreads
+                    ? `CPU: ${cpuMax}/${cpuThreads} threads (1 reserved for UI)`
+                    : `CPU: ${cpuThreads} thread${cpuThreads === 1 ? '' : 's'}`
+                  : gpuLimitReason === 'hw-av1'
+                    ? `HW AV1: ${gpuMax} session${gpuMax === 1 ? '' : 's'} (CPU: ${cpuThreads}T)`
+                    : gpuLimitReason === 'cpu-native'
+                      ? `Native AVIF capped by CPU: ${gpuMax}/${cpuThreads}T`
+                      : gpuLimitReason === 'cpu-wasm'
+                        ? `WASM fallback capped by CPU: ${gpuMax}/${cpuThreads}T`
+                        : gpuLimitReason === 'cpu-threads'
+                          ? `Capped by CPU headroom: ${gpuMax}/${cpuThreads}T`
+                          : gpuLimitReason === 'webgl-slots'
+                            ? `GPU slots: ${gpuMax} (CPU: ${cpuThreads}T)`
+                            : `Detecting GPU (cap ${gpuMax}/${cpuThreads}T)`}
               </span>
             </div>
           </div>

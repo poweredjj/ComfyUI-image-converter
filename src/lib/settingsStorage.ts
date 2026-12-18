@@ -1,4 +1,9 @@
-import type { CompressionSettings } from '../types/converter';
+import type {
+  CompressionSettings,
+  ComputeCapabilities,
+  ComputeEngine,
+  GpuAdapterInfo,
+} from '../types/converter';
 
 export const SETTINGS_STORAGE_KEY = 'comfyui_image_converter_settings_v4';
 export const LEGACY_SETTINGS_KEYS = [
@@ -7,11 +12,116 @@ export const LEGACY_SETTINGS_KEYS = [
   'comfyui_image_converter_settings_v1',
 ];
 
-function getInitialCpuDefaultConcurrency(): number {
+export type GpuConcurrencyLimitReason =
+  | 'hw-av1'
+  | 'cpu-native'
+  | 'cpu-wasm'
+  | 'cpu-threads'
+  | 'webgl-slots'
+  | 'probing';
+
+export interface ConcurrencyLimits {
+  cpuThreads: number;
+  cpuMax: number;
+  gpuMax: number;
+  maxForEngine: number;
+  effectiveConcurrency: number;
+  gpuLimitReason: GpuConcurrencyLimitReason;
+  gpuAdapter?: GpuAdapterInfo;
+}
+
+export function getHardwareCpuThreads(
+  capabilities?: ComputeCapabilities | null
+): number {
+  const probed = capabilities?.cpuThreads;
+  if (typeof probed === 'number' && Number.isFinite(probed) && probed >= 1) {
+    return Math.max(1, Math.floor(probed));
+  }
   if (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) {
-    return Math.max(1, Math.min(8, navigator.hardwareConcurrency));
+    return Math.max(1, Math.floor(navigator.hardwareConcurrency));
   }
   return 4;
+}
+
+/**
+ * Maximum safe batch workers without starving the main UI thread, preview worker,
+ * or OS/disk I/O. Reserves 1 logical thread when >= 4 threads are available.
+ */
+export function getCpuMaxConcurrency(cpuThreads: number): number {
+  const threads = Math.max(1, Math.floor(cpuThreads));
+  return threads >= 4 ? threads - 1 : threads;
+}
+
+export function resolveConcurrencyLimits(
+  capabilities: ComputeCapabilities | null | undefined,
+  engine: ComputeEngine,
+  gpuId?: string,
+  requestedConcurrency?: number,
+  useMaxConcurrency?: boolean
+): ConcurrencyLimits {
+  const cpuThreads = getHardwareCpuThreads(capabilities);
+  const cpuMax = getCpuMaxConcurrency(cpuThreads);
+  const gpuAdapters = capabilities?.gpuAdapters ?? [];
+  const selectedGpu =
+    gpuAdapters.find((g) => g.id === gpuId) ?? gpuAdapters[0];
+
+  let gpuMax: number;
+  let gpuLimitReason: GpuConcurrencyLimitReason;
+
+  if (!capabilities) {
+    gpuMax = Math.max(1, Math.min(4, cpuMax));
+    gpuLimitReason = 'probing';
+  } else {
+    const adapterEst = Math.max(
+      1,
+      Math.floor(
+        selectedGpu?.estimatedMaxConcurrency ??
+          capabilities.gpuMaxConcurrency ??
+          cpuMax
+      )
+    );
+    const adapterHasHwAv1 = Boolean(
+      selectedGpu ? selectedGpu.hasHardwareAv1 : capabilities.hasHardwareAv1
+    );
+
+    if (capabilities.hasNativeAvifBlob) {
+      // encodeIsolatedCanvas prefers convertToBlob('image/avif'), which typically runs on CPU threads
+      gpuMax = Math.max(1, Math.min(adapterEst, cpuMax));
+      gpuLimitReason = adapterEst < cpuMax ? 'webgl-slots' : 'cpu-native';
+    } else if (adapterHasHwAv1) {
+      // Hardware WebCodecs AV1 sessions still rely on CPU threads for decode, mux, and verification
+      gpuMax = Math.max(1, Math.min(adapterEst, cpuMax));
+      gpuLimitReason = adapterEst <= cpuMax ? 'hw-av1' : 'cpu-threads';
+    } else {
+      // Software WebCodecs or WASM libaom fallback runs on CPU threads
+      gpuMax = Math.max(1, Math.min(adapterEst, cpuMax));
+      gpuLimitReason = adapterEst < cpuMax ? 'webgl-slots' : 'cpu-wasm';
+    }
+  }
+
+  const maxForEngine = engine === 'cpu' ? cpuMax : gpuMax;
+  const clampedRequested =
+    typeof requestedConcurrency === 'number' &&
+    Number.isFinite(requestedConcurrency)
+      ? Math.max(1, Math.round(requestedConcurrency))
+      : 1;
+  const effectiveConcurrency = useMaxConcurrency
+    ? maxForEngine
+    : Math.max(1, Math.min(maxForEngine, clampedRequested));
+
+  return {
+    cpuThreads,
+    cpuMax,
+    gpuMax,
+    maxForEngine,
+    effectiveConcurrency,
+    gpuLimitReason,
+    gpuAdapter: selectedGpu,
+  };
+}
+
+function getInitialCpuDefaultConcurrency(): number {
+  return Math.min(8, getCpuMaxConcurrency(getHardwareCpuThreads()));
 }
 
 export const DEFAULT_SETTINGS: CompressionSettings = {
@@ -87,10 +197,11 @@ export function loadSettings(): CompressionSettings {
         ? Math.max(5, Math.min(300, Math.round(rawEffortTimeout)))
         : DEFAULT_SETTINGS.avif.effortTimeoutSeconds;
 
+    const initialCpuMax = getCpuMaxConcurrency(getHardwareCpuThreads());
     const rawConc = parsed?.concurrency;
     const clampedConc =
       typeof rawConc === 'number' && Number.isFinite(rawConc)
-        ? Math.max(1, Math.min(64, Math.round(rawConc)))
+        ? Math.max(1, Math.min(initialCpuMax, Math.round(rawConc)))
         : DEFAULT_SETTINGS.concurrency;
 
     return {

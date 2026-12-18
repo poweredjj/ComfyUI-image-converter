@@ -12,6 +12,10 @@ import {
   measureSampleBytesPerPixelCore,
 } from './encodeCore';
 import { normalizeRelativePath, readImageDimensions } from './fileScanner';
+import {
+  getCpuMaxConcurrency,
+  getHardwareCpuThreads,
+} from './settingsStorage';
 import type {
   ComfyMetadata,
   CompressionSettings,
@@ -375,7 +379,14 @@ function getPreviewWorker(): ManagedWorker {
 }
 
 function getLeastBusyBatchWorker(targetPoolSize: number): ManagedWorker {
-  const limit = Math.max(1, Math.min(MAX_BATCH_WORKERS, targetPoolSize));
+  const hardwareLimit = getCpuMaxConcurrency(getHardwareCpuThreads());
+  const normalizedTarget = Number.isFinite(targetPoolSize)
+    ? Math.floor(targetPoolSize)
+    : 1;
+  const limit = Math.max(
+    1,
+    Math.min(MAX_BATCH_WORKERS, hardwareLimit, normalizedTarget)
+  );
   for (let i = 0; i < batchWorkers.length; i++) {
     if (batchWorkers[i].dead) {
       batchWorkers[i] = new ManagedWorker();
@@ -841,7 +852,12 @@ export async function inspectImageInWorker(
     return inspectImageMainThreadFallback(file);
   }
 
-  const cappedPool = Math.max(2, Math.min(MAX_INSPECT_WORKERS, poolSize));
+  const hardwareLimit = getCpuMaxConcurrency(getHardwareCpuThreads());
+  const normalizedPool = Number.isFinite(poolSize) ? Math.floor(poolSize) : 1;
+  const cappedPool = Math.max(
+    1,
+    Math.min(MAX_INSPECT_WORKERS, hardwareLimit, normalizedPool)
+  );
   const worker = getLeastBusyInspectWorker(cappedPool);
   try {
     const res = await worker.run({ type: 'inspect', file }, nextRequestId++, 8000);

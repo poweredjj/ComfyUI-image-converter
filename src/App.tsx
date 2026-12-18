@@ -78,6 +78,7 @@ import {
   DEFAULT_SETTINGS,
   getSettingsSignature,
   loadSettings,
+  resolveConcurrencyLimits,
   saveSettings,
 } from './lib/settingsStorage';
 import {
@@ -730,32 +731,24 @@ export default function App() {
     }
   }, []);
 
-  // Resolve active batch concurrency against probed CPU threads or selected GPU capacity
-  const effectiveConcurrency = useMemo(() => {
-    const cpuMax = Math.max(
-      1,
-      capabilities?.cpuThreads ??
-        (typeof navigator !== 'undefined' && navigator.hardwareConcurrency
-          ? navigator.hardwareConcurrency
-          : 4)
-    );
-    const gpuAdapters = capabilities?.gpuAdapters ?? [];
-    const selectedGpu =
-      gpuAdapters.find((g) => g.id === settings.gpuId) ?? gpuAdapters[0];
-    const gpuMax = Math.max(
-      1,
-      selectedGpu?.estimatedMaxConcurrency ?? capabilities?.gpuMaxConcurrency ?? 4
-    );
-    const maxForEngine = settings.engine === 'cpu' ? cpuMax : gpuMax;
-    if (settings.useMaxConcurrency) return maxForEngine;
-    return Math.max(1, Math.min(maxForEngine, settings.concurrency));
-  }, [
-    capabilities,
-    settings.engine,
-    settings.gpuId,
-    settings.useMaxConcurrency,
-    settings.concurrency,
-  ]);
+  // Resolve active batch concurrency against probed CPU threads (with UI headroom) or real GPU capacity
+  const effectiveConcurrency = useMemo(
+    () =>
+      resolveConcurrencyLimits(
+        capabilities,
+        settings.engine,
+        settings.gpuId,
+        settings.concurrency,
+        settings.useMaxConcurrency
+      ).effectiveConcurrency,
+    [
+      capabilities,
+      settings.engine,
+      settings.gpuId,
+      settings.useMaxConcurrency,
+      settings.concurrency,
+    ]
+  );
 
   const effectiveSettings = useMemo<CompressionSettings>(
     () =>
@@ -952,7 +945,7 @@ export default function App() {
       let lastFileName = '';
       let scanFinished = false;
       let activeWorkers = 0;
-      const maxInspectWorkers = Math.max(4, effectiveConcurrency);
+      const maxInspectWorkers = Math.max(1, Math.min(4, effectiveConcurrency));
 
       let resolveAllDone: (() => void) | null = null;
       const allDonePromise = new Promise<void>((resolve) => {
@@ -1048,7 +1041,7 @@ export default function App() {
                 height,
                 thumbnailBuffer,
                 thumbnailMimeType,
-              } = await inspectImageInWorker(entry.file, effectiveConcurrency);
+              } = await inspectImageInWorker(entry.file, maxInspectWorkers);
               if (abortController.signal.aborted) return;
 
               const cleanRelPath =
