@@ -1052,6 +1052,142 @@ export interface DiskScanError {
   detail: string;
 }
 
+export function isPathLengthError(err: unknown): boolean {
+  const errName =
+    err instanceof Error
+      ? err.name
+      : typeof err === 'object' && err !== null && 'name' in err
+        ? String((err as { name: unknown }).name)
+        : '';
+  const errMsg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : String(err);
+  const lower = `${errName} ${errMsg}`.toLowerCase();
+  return (
+    errName === 'NotFoundError' ||
+    lower.includes('[notfounderror:') ||
+    lower.includes('max_path') ||
+    lower.includes('enametoolong') ||
+    lower.includes('path too long')
+  );
+}
+
+const WINDOWS_MAX_USABLE_PATH = 259; // MAX_PATH (260) minus null terminator
+const CHROME_CRSWAP_SUFFIX_LEN = 7; // ".crswap"
+const CONVERTED_DIR_OVERHEAD = '/_converted'.length; // 11 chars
+const BACKUP_MANIFEST_NAME = '_backup_names.txt';
+
+function fnv1aHex32(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function buildShortBackupFileName(
+  originalFileName: string,
+  options?: {
+    maxStemLen?: number;
+    collisionIndex?: number;
+  }
+): string | null {
+  const dot = originalFileName.lastIndexOf('.');
+  const stem = dot > 0 ? originalFileName.slice(0, dot) : originalFileName;
+  const ext = dot > 0 ? originalFileName.slice(dot) : '';
+  const hash = fnv1aHex32(originalFileName);
+  const collisionSuffix =
+    options?.collisionIndex && options.collisionIndex >= 2
+      ? `_${options.collisionIndex}`
+      : '';
+  const targetMaxStem = options?.maxStemLen ?? 48;
+  // Minimum savings: ensure backup inside _converted/ (+11) + .crswap (+7) is much shorter than original
+  const desiredMaxStem = Math.max(
+    0,
+    Math.min(
+      targetMaxStem,
+      stem.length - (CONVERTED_DIR_OVERHEAD + CHROME_CRSWAP_SUFFIX_LEN + 10)
+    )
+  );
+
+  let candidate: string;
+  if (desiredMaxStem >= 8) {
+    const prefix = stem
+      .slice(0, desiredMaxStem)
+      .replace(/[\s._-]+$/g, '');
+    candidate = prefix
+      ? `${prefix}__${hash}${collisionSuffix}${ext}`
+      : `${hash}${collisionSuffix}${ext}`;
+  } else {
+    candidate = `${hash}${collisionSuffix}${ext}`;
+  }
+
+  return candidate.length < originalFileName.length ? candidate : null;
+}
+
+const manifestWriteLocks = new Map<string, Promise<void>>();
+
+function runSerializedForDirKey(
+  dirKey: string,
+  task: () => Promise<void>
+): Promise<void> {
+  const key = dirKey.toLowerCase();
+  const prev = manifestWriteLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  const stored = next.catch(() => {});
+  manifestWriteLocks.set(key, stored);
+  void stored.finally(() => {
+    if (manifestWriteLocks.get(key) === stored) {
+      manifestWriteLocks.delete(key);
+    }
+  });
+  return next;
+}
+
+async function appendBackupNameManifest(
+  convertedDir: DiskDirHandleRW,
+  convertedDirRel: string,
+  shortName: string,
+  originalName: string
+): Promise<void> {
+  await runSerializedForDirKey(convertedDirRel, async () => {
+    try {
+      const handle = (await convertedDir.getFileHandle(BACKUP_MANIFEST_NAME, {
+        create: true,
+      })) as DiskHandleRW;
+      const existingFile = await handle.getFile();
+      const existingText = existingFile.size > 0 ? await existingFile.text() : '';
+      const entryLine = `${shortName}\t${originalName}`;
+      const lines = existingText ? existingText.split(/\r?\n/) : [];
+      if (lines.includes(entryLine)) return;
+      const updated =
+        lines.filter(Boolean).length > 0
+          ? `${lines.filter(Boolean).join('\n')}\n${entryLine}\n`
+          : `# Shortened backup filenames mapped to original names (tab-separated)\n${entryLine}\n`;
+      const writable = await handle.createWritable();
+      await writable.write(updated);
+      await writable.close();
+    } catch {
+      // Best-effort manifest: never fail a verified image backup because the log file could not be written
+    }
+  });
+}
+
+function actionUsesSwapFile(action: string): boolean {
+  const lower = action.toLowerCase();
+  return (
+    lower.includes('open file for writing') ||
+    lower.includes('write file to disk') ||
+    lower.includes('write converted file') ||
+    lower.includes('create backup file') ||
+    lower.includes('create output file')
+  );
+}
+
 export function formatDiskAccessError(
   err: unknown,
   targetPath: string,
@@ -1072,16 +1208,31 @@ export function formatDiskAccessError(
   const lower = `${errName} ${errMsg}`.toLowerCase();
   const relLen = targetPath.length;
 
-  if (
-    errName === 'NotFoundError' ||
-    lower.includes('max_path') ||
-    lower.includes('enametoolong') ||
-    lower.includes('path too long')
-  ) {
-    const extraHint =
-      relLen >= 110 || targetPath.includes('_converted')
-        ? ` (relative path ${relLen} chars; Windows 260-char MAX_PATH limit likely exceeded — try moving the folder closer to drive root or shortening filenames)`
-        : ' (possible Windows 260-char MAX_PATH limit if parent folders are deep, or file was moved/deleted)';
+  if (isPathLengthError(err)) {
+    const hasConverted = targetPath.includes('_converted');
+    const usesSwap = actionUsesSwapFile(action);
+    const effectiveRelLen = usesSwap
+      ? relLen + CHROME_CRSWAP_SUFFIX_LEN
+      : relLen;
+    const maxParentPrefix = WINDOWS_MAX_USABLE_PATH - effectiveRelLen;
+
+    let extraHint: string;
+    if (relLen >= 110 || hasConverted) {
+      const convertedNote = hasConverted ? ' incl. _converted/' : '';
+      const swapNote = usesSwap
+        ? ` + ${CHROME_CRSWAP_SUFFIX_LEN} chars for .crswap temp file = ${effectiveRelLen} chars`
+        : '';
+      const budgetNote =
+        maxParentPrefix < 0
+          ? 'exceeds Windows 259-char MAX_PATH even at drive root — shorten filenames/subfolders or enable LongPathsEnabled'
+          : maxParentPrefix <= 3
+            ? `leaves at most ${maxParentPrefix} char(s) for parent folders — move straight to drive root or shorten filenames / enable LongPathsEnabled`
+            : `leaves at most ${maxParentPrefix} chars for parent folders before this root folder — move folder directly to drive root (e.g. D:\\<folder>), shorten filenames, or enable LongPathsEnabled`;
+      extraHint = ` (relative path ${relLen} chars${convertedNote}${swapNote}; Windows MAX_PATH is ${WINDOWS_MAX_USABLE_PATH} chars, ${budgetNote})`;
+    } else {
+      extraHint =
+        ' (possible Windows 259-char MAX_PATH limit if parent folders are deep, or file was moved/deleted)';
+    }
     return `Failed to ${action}${extraHint}. [${errName}: ${errMsg}]`;
   }
 
@@ -1328,6 +1479,31 @@ async function writeBlobToFileHandle(
   }
 }
 
+async function resolveUniqueShortBackupName(
+  dir: DiskDirHandleRW,
+  originalFileName: string,
+  collisionPolicy: DiskCollisionPolicy
+): Promise<string | null> {
+  const baseShort = buildShortBackupFileName(originalFileName);
+  if (!baseShort) return null;
+  if (collisionPolicy !== 'rename') {
+    return baseShort;
+  }
+  if (!(await entryExistsInDir(dir, baseShort))) {
+    return baseShort;
+  }
+  for (let i = 2; i < 1000; i++) {
+    const candidate = buildShortBackupFileName(originalFileName, {
+      collisionIndex: i,
+    });
+    if (!candidate) return null;
+    if (!(await entryExistsInDir(dir, candidate))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export async function writeConvertedItemInPlace(params: {
   parentDirHandle: DiskDirHandleRW;
   fileHandle: DiskHandleRW;
@@ -1336,7 +1512,7 @@ export async function writeConvertedItemInPlace(params: {
   outputBlob: Blob;
   targetFormat: TargetFormat;
   collisionPolicy: DiskCollisionPolicy;
-}): Promise<{ backupPath: string; outputPath: string }> {
+}): Promise<{ backupPath: string; outputPath: string; backupShortened?: boolean }> {
   const {
     parentDirHandle,
     fileHandle,
@@ -1377,36 +1553,71 @@ export async function writeConvertedItemInPlace(params: {
   }
 
   // 2. Determine backup filename in _converted/
-  const backupFileName =
+  let backupFileName =
     collisionPolicy === 'rename'
       ? await resolveUniqueNameInDir(convertedDir, sourceFile.name)
       : sourceFile.name;
-  const backupPath = parentRel
+  let backupPath = parentRel
     ? `${parentRel}/_converted/${backupFileName}`
     : `_converted/${backupFileName}`;
+  let backupShortened = false;
   const outFileName = replaceExtension(sourceFile.name, targetFormat);
   const outputPath = parentRel ? `${parentRel}/${outFileName}` : outFileName;
 
-  // 3. Move original into _converted/ (prefer native FileSystemFileHandle.move(), fallback to verified copy + delete)
+  // 3. Move original into _converted/ (prefer native FileSystemFileHandle.move(),
+  //    retrying with a shortened backup name if MAX_PATH blocks the full name,
+  //    and falling back to verified copy + delete with shortened-name retry).
   let moved = false;
   let movedBackupHandle: DiskHandleRW | null = null;
+  let moveError: unknown = null;
+
+  const tryNativeMove = async (targetName: string): Promise<DiskHandleRW | null> => {
+    if (typeof fileHandle.move !== 'function') return null;
+    await fileHandle.move(convertedDir, targetName);
+    const checkHandle = (await convertedDir.getFileHandle(
+      targetName
+    )) as DiskHandleRW;
+    const checkFile = await checkHandle.getFile();
+    if (checkFile.size !== sourceFile.size) {
+      throw new Error(
+        `Moved backup size mismatch for "${sourceFile.name}": expected ${sourceFile.size} B, got ${checkFile.size} B`
+      );
+    }
+    return checkHandle;
+  };
 
   if (typeof fileHandle.move === 'function') {
     try {
-      await fileHandle.move(convertedDir, backupFileName);
-      const checkHandle = (await convertedDir.getFileHandle(
-        backupFileName
-      )) as DiskHandleRW;
-      const checkFile = await checkHandle.getFile();
-      if (checkFile.size !== sourceFile.size) {
-        throw new Error(
-          `Moved backup size mismatch for "${sourceFile.name}": expected ${sourceFile.size} B, got ${checkFile.size} B`
-        );
+      const checkHandle = await tryNativeMove(backupFileName);
+      if (checkHandle) {
+        moved = true;
+        movedBackupHandle = checkHandle;
       }
-      moved = true;
-      movedBackupHandle = checkHandle;
-    } catch {
-      moved = false;
+    } catch (err) {
+      moveError = err;
+      if (isPathLengthError(err)) {
+        const shortName = await resolveUniqueShortBackupName(
+          convertedDir,
+          sourceFile.name,
+          collisionPolicy
+        );
+        if (shortName) {
+          try {
+            const checkHandle = await tryNativeMove(shortName);
+            if (checkHandle) {
+              backupFileName = shortName;
+              backupPath = parentRel
+                ? `${parentRel}/_converted/${shortName}`
+                : `_converted/${shortName}`;
+              backupShortened = true;
+              moved = true;
+              movedBackupHandle = checkHandle;
+            }
+          } catch (shortErr) {
+            moveError = shortErr;
+          }
+        }
+      }
     }
   }
 
@@ -1422,23 +1633,72 @@ export async function writeConvertedItemInPlace(params: {
       );
     }
 
+    const writeBackupCopy = async (
+      targetName: string,
+      targetPath: string
+    ): Promise<DiskHandleRW> => {
+      let handle: DiskHandleRW;
+      try {
+        handle = (await convertedDir.getFileHandle(targetName, {
+          create: true,
+        })) as DiskHandleRW;
+      } catch (err) {
+        const wrapped = new Error(
+          formatDiskAccessError(err, targetPath, 'create backup file in _converted')
+        ) as Error & { cause?: unknown };
+        wrapped.cause = err;
+        throw wrapped;
+      }
+
+      try {
+        await writeBlobToFileHandle(handle, freshSrc, targetPath);
+        return handle;
+      } catch (err) {
+        await convertedDir.removeEntry(targetName).catch(() => {});
+        throw err;
+      }
+    };
+
     let backupHandle: DiskHandleRW;
     try {
-      backupHandle = (await convertedDir.getFileHandle(backupFileName, {
-        create: true,
-      })) as DiskHandleRW;
+      backupHandle = await writeBackupCopy(backupFileName, backupPath);
     } catch (err) {
-      throw new Error(
-        `${formatDiskAccessError(err, backupPath, 'create backup file in _converted')} Original file was NOT modified.`
-      );
-    }
+      const cause =
+        err instanceof Error && 'cause' in err
+          ? (err as Error & { cause?: unknown }).cause
+          : err;
+      const shouldRetryShort =
+        isPathLengthError(cause) || isPathLengthError(err);
+      const shortName = shouldRetryShort
+        ? await resolveUniqueShortBackupName(
+            convertedDir,
+            sourceFile.name,
+            collisionPolicy
+          )
+        : null;
 
-    try {
-      await writeBlobToFileHandle(backupHandle, freshSrc, backupPath);
-    } catch (err) {
-      await convertedDir.removeEntry(backupFileName).catch(() => {});
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(`${reason} Original file was NOT modified.`);
+      if (!shortName) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const moveNote =
+          moveError && !isPathLengthError(moveError)
+            ? ` (native move also failed: ${formatError(moveError)})`
+            : '';
+        throw new Error(`${reason}${moveNote} Original file was NOT modified.`);
+      }
+
+      const shortPath = parentRel
+        ? `${parentRel}/_converted/${shortName}`
+        : `_converted/${shortName}`;
+      try {
+        backupHandle = await writeBackupCopy(shortName, shortPath);
+        backupFileName = shortName;
+        backupPath = shortPath;
+        backupShortened = true;
+      } catch (shortErr) {
+        const reason =
+          shortErr instanceof Error ? shortErr.message : String(shortErr);
+        throw new Error(`${reason} Original file was NOT modified.`);
+      }
     }
 
     // Only delete original entry after verified backup copy succeeded.
@@ -1471,6 +1731,28 @@ export async function writeConvertedItemInPlace(params: {
         restored = false;
       }
     }
+    if (!restored && movedBackupHandle) {
+      try {
+        const backupFile = await movedBackupHandle.getFile();
+        const restoreHandle = (await parentDirHandle.getFileHandle(
+          sourceFile.name,
+          { create: true }
+        )) as DiskHandleRW;
+        await writeBlobToFileHandle(restoreHandle, backupFile, relativePath);
+        await convertedDir.removeEntry(backupFileName).catch(() => {});
+        restored = true;
+      } catch {
+        restored = false;
+      }
+    }
+    if (!restored && backupShortened) {
+      await appendBackupNameManifest(
+        convertedDir,
+        convertedDirRel,
+        backupFileName,
+        sourceFile.name
+      );
+    }
     const reason =
       err instanceof Error
         ? err.message.startsWith('Failed to ') ||
@@ -1485,7 +1767,16 @@ export async function writeConvertedItemInPlace(params: {
     );
   }
 
-  return { backupPath, outputPath };
+  if (backupShortened) {
+    await appendBackupNameManifest(
+      convertedDir,
+      convertedDirRel,
+      backupFileName,
+      sourceFile.name
+    );
+  }
+
+  return { backupPath, outputPath, backupShortened };
 }
 
 export async function exportBlobToFolderTree(
