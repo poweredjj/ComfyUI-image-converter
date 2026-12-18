@@ -97,6 +97,8 @@ export interface ComfyMetadata {
 export interface AvifSettings {
   crf: number; // 0..63 (lower = higher quality, default 18)
   effort: number; // 0..10 (higher = slower/more compression, mapped to libaom speed 10..0, default 4)
+  retryAtEffortZeroOnTimeout: boolean; // abort slow single-image encode after timeout and retry once with effort = 0
+  effortTimeoutSeconds: number; // timeout threshold in seconds (default 30)
   subsample: '420' | '444';
   qualityMode: QualityMode;
   targetSsim: number; // e.g. 0.985

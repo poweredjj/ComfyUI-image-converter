@@ -448,6 +448,63 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     : 'Slower: effort 5–7 (speed 5–3) is significantly slower than default effort 4 (speed 6) with modest size reduction.'}
                 </p>
               )}
+
+              <div className="pt-2 space-y-1.5">
+                <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
+                  <span>Retry at 0 after timeout</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.avif.retryAtEffortZeroOnTimeout}
+                    onChange={(e) =>
+                      onChange({
+                        ...settings,
+                        avif: {
+                          ...settings.avif,
+                          retryAtEffortZeroOnTimeout: e.target.checked,
+                        },
+                      })
+                    }
+                    className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
+                  />
+                </label>
+                {settings.avif.retryAtEffortZeroOnTimeout && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E97A4]">
+                    <label htmlFor="effort-timeout-seconds">Timeout</label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="effort-timeout-seconds"
+                        type="number"
+                        min={5}
+                        max={300}
+                        step={5}
+                        value={settings.avif.effortTimeoutSeconds}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isFinite(raw)
+                            ? Math.max(5, Math.min(300, Math.round(raw)))
+                            : 30;
+                          onChange({
+                            ...settings,
+                            avif: {
+                              ...settings.avif,
+                              effortTimeoutSeconds: clamped,
+                            },
+                          });
+                        }}
+                        className="w-16 px-2 py-0.5 text-right font-mono tabular-nums text-xs text-[#E6EAF0] bg-[#0C0E12] border border-[#242A33] rounded focus:outline-none focus:border-[#4A9EFF]"
+                      />
+                      <span className="font-mono text-[#6B7482]">s</span>
+                    </div>
+                  </div>
+                )}
+                <p className="text-[10px] text-[#6B7482] leading-relaxed">
+                  {settings.avif.retryAtEffortZeroOnTimeout
+                    ? settings.avif.effort > 0
+                      ? `If a single image exceeds ${settings.avif.effortTimeoutSeconds}s, its worker is aborted and that image retries once at effort 0 (speed 10).`
+                      : 'Currently at effort 0 — timeout retry applies only when effort is above 0.'
+                    : 'Aborts a slow image after the timeout threshold and retries it once at effort 0 (speed 10).'}
+                </p>
+              </div>
             </div>
           </div>
 

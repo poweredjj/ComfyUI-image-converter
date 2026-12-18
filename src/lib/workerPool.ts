@@ -59,6 +59,13 @@ export class BatchCancelledError extends Error {
   }
 }
 
+export class WorkerTimeoutError extends Error {
+  constructor(message = 'Background worker timed out') {
+    super(message);
+    this.name = 'WorkerTimeoutError';
+  }
+}
+
 type WorkerRequestPayload = DistributiveOmit<WorkerRequest, 'id'>;
 
 class ManagedWorker {
@@ -135,12 +142,12 @@ class ManagedWorker {
           }
           for (const other of this.pending.values()) {
             if (other.timer !== undefined) clearTimeout(other.timer);
-            other.reject(new Error('Background worker timed out'));
+            other.reject(new WorkerTimeoutError('Background worker timed out'));
           }
           this.pending.clear();
           this.activeCount = 0;
           this.activeConvertCount = 0;
-          reject(new Error('Background worker timed out'));
+          reject(new WorkerTimeoutError('Background worker timed out'));
         }, timeoutMs);
       }
       this.pending.set(nextId, { resolve, reject, timer });
@@ -158,10 +165,13 @@ class ManagedWorker {
 
   runConvertExclusive(
     req: Extract<WorkerRequestPayload, { type: 'convert' }>,
-    getNextId: () => number
+    getNextId: () => number,
+    timeoutMs?: number
   ): Promise<WorkerResponse> {
     this.activeConvertCount++;
-    const task = this.convertChain.then(() => this.run(req, getNextId()));
+    const task = this.convertChain.then(() =>
+      this.run(req, getNextId(), timeoutMs)
+    );
     this.convertChain = task.then(
       () => undefined,
       () => undefined
@@ -661,23 +671,69 @@ export async function convertImageInWorker(
       correlationId?: string;
     };
 
+    let retriedAtEffortZero = false;
+    const timeoutSec = Math.max(
+      5,
+      Math.min(300, Math.round(settings.avif.effortTimeoutSeconds ?? 30))
+    );
+    const shouldRetryAtZero =
+      Boolean(settings.avif.retryAtEffortZeroOnTimeout) &&
+      settings.avif.effort > 0;
+    const attemptTimeoutMs = shouldRetryAtZero ? timeoutSec * 1000 : undefined;
+
     if (!supportsWorkers()) {
       payload = await convertComfyImageCore(file, metadata, settings, expected);
     } else {
-      const worker =
-        channel === 'preview'
-          ? getPreviewWorker()
-          : getLeastBusyBatchWorker(settings.concurrency);
+      const dispatchConvert = async (
+        runSettings: CompressionSettings,
+        timeoutMs?: number
+      ) => {
+        const worker =
+          channel === 'preview'
+            ? getPreviewWorker()
+            : getLeastBusyBatchWorker(runSettings.concurrency);
 
-      const res = await worker.runConvertExclusive(
-        { type: 'convert', file, metadata, settings, expected },
-        () => nextRequestId++
-      );
+        const res = await worker.runConvertExclusive(
+          { type: 'convert', file, metadata, settings: runSettings, expected },
+          () => nextRequestId++,
+          timeoutMs
+        );
 
-      if (res.type !== 'convert' || !res.ok) {
-        throw new Error('Unexpected worker response');
+        if (res.type !== 'convert' || !res.ok) {
+          throw new Error('Unexpected worker response');
+        }
+        return res.payload;
+      };
+
+      try {
+        payload = await dispatchConvert(settings, attemptTimeoutMs);
+      } catch (err) {
+        if (err instanceof BatchCancelledError || myEpoch !== batchAbortEpoch) {
+          throw err instanceof BatchCancelledError
+            ? err
+            : new BatchCancelledError('Batch conversion cancelled');
+        }
+        if (shouldRetryAtZero && err instanceof WorkerTimeoutError) {
+          retriedAtEffortZero = true;
+          const retrySettings: CompressionSettings = {
+            ...settings,
+            avif: {
+              ...settings.avif,
+              effort: 0,
+            },
+          };
+          payload = await dispatchConvert(retrySettings, undefined);
+        } else if (
+          err instanceof Error &&
+          err.message === 'Background worker is no longer active'
+        ) {
+          // A previous task on the same queued worker timed out and terminated it;
+          // dispatch this untouched task cleanly on a fresh worker with original settings.
+          payload = await dispatchConvert(settings, attemptTimeoutMs);
+        } else {
+          throw err;
+        }
       }
-      payload = res.payload;
     }
 
     if (payload.correlationId !== correlationId) {
@@ -695,6 +751,15 @@ export async function convertImageInWorker(
       }
     }
 
+    const retryNote = retriedAtEffortZero
+      ? `Timed out after ${timeoutSec}s at effort ${settings.avif.effort}; retried once at effort 0 (speed 10).`
+      : undefined;
+    const warningMessage = retryNote
+      ? payload.warningMessage
+        ? `${retryNote} ${payload.warningMessage}`
+        : retryNote
+      : payload.warningMessage;
+
     return {
       blob: new Blob([payload.buffer], { type: payload.mimeType }),
       width: payload.width,
@@ -702,7 +767,7 @@ export async function convertImageInWorker(
       format: payload.format,
       metadataVerified: payload.metadataVerified,
       qualityMetrics: payload.qualityMetrics,
-      warningMessage: payload.warningMessage,
+      warningMessage,
       correlationId: payload.correlationId,
     };
   } finally {

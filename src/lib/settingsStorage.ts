@@ -18,6 +18,8 @@ export const DEFAULT_SETTINGS: CompressionSettings = {
   avif: {
     crf: 18,
     effort: 4,
+    retryAtEffortZeroOnTimeout: false,
+    effortTimeoutSeconds: 30,
     subsample: '420',
     qualityMode: 'manual',
     targetSsim: 0.985,
@@ -79,6 +81,12 @@ export function loadSettings(): CompressionSettings {
         ? Math.max(0, Math.min(10, Math.round(rawEffort)))
         : DEFAULT_SETTINGS.avif.effort;
 
+    const rawEffortTimeout = parsed?.avif?.effortTimeoutSeconds;
+    const clampedEffortTimeout =
+      typeof rawEffortTimeout === 'number' && Number.isFinite(rawEffortTimeout)
+        ? Math.max(5, Math.min(300, Math.round(rawEffortTimeout)))
+        : DEFAULT_SETTINGS.avif.effortTimeoutSeconds;
+
     const rawConc = parsed?.concurrency;
     const clampedConc =
       typeof rawConc === 'number' && Number.isFinite(rawConc)
@@ -89,6 +97,10 @@ export function loadSettings(): CompressionSettings {
       avif: {
         crf: clampedCrf,
         effort: clampedEffort,
+        retryAtEffortZeroOnTimeout: Boolean(
+          parsed?.avif?.retryAtEffortZeroOnTimeout
+        ),
+        effortTimeoutSeconds: clampedEffortTimeout,
         subsample:
           parsed?.avif?.subsample === '444' ? '444' : '420',
         qualityMode:
@@ -167,6 +179,12 @@ export function getSettingsSignature(settings: CompressionSettings): string {
     format: 'avif',
     engine: settings.engine,
     gpuId: settings.gpuId,
-    avif: settings.avif,
+    avif: {
+      crf: settings.avif.crf,
+      effort: settings.avif.effort,
+      subsample: settings.avif.subsample,
+      qualityMode: settings.avif.qualityMode,
+      targetSsim: settings.avif.targetSsim,
+    },
   });
 }
