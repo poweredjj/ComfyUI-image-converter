@@ -1513,7 +1513,32 @@ export default function App() {
   const handleToggleDiskAccessOnDrop = useCallback(
     async (enabled: boolean) => {
       diskAccessOnDropRef.current = enabled;
-      setSettings((prev) => ({ ...prev, diskAccessOnDrop: enabled }));
+      if (enabled) {
+        copyUnsupportedRef.current = false;
+        setSettings((prev) => ({
+          ...prev,
+          diskAccessOnDrop: true,
+          copyUnsupportedFiles: false,
+        }));
+        const removedIds = new Set<string>();
+        const next = itemsRef.current.filter((it) => {
+          if (it.itemKind === 'passthrough') {
+            removedIds.add(it.id);
+            pendingItemPatchesRef.current.delete(it.id);
+            revokeItemObjectUrls(it);
+            return false;
+          }
+          return true;
+        });
+        if (removedIds.size > 0) {
+          commitItemsArray(next);
+          if (selectedIdRef.current && removedIds.has(selectedIdRef.current)) {
+            setSelectedId(next[0]?.id ?? null);
+          }
+        }
+      } else {
+        setSettings((prev) => ({ ...prev, diskAccessOnDrop: false }));
+      }
       if (
         enabled &&
         pendingDiskHandlesRef.current.length > 0 &&
@@ -1523,7 +1548,7 @@ export default function App() {
         await grantPendingDiskAccess();
       }
     },
-    [operation.active, grantPendingDiskAccess]
+    [operation.active, grantPendingDiskAccess, commitItemsArray]
   );
 
   const handleDropSnapshot = useCallback(
@@ -2106,6 +2131,15 @@ export default function App() {
 
   const handleToggleCopyUnsupportedFiles = useCallback(
     (enabled: boolean) => {
+      if (enabled && diskAccessOnDropRef.current && diskAccessSupported) {
+        copyUnsupportedRef.current = false;
+        setSettings((prev) =>
+          prev.copyUnsupportedFiles
+            ? { ...prev, copyUnsupportedFiles: false }
+            : prev
+        );
+        return;
+      }
       copyUnsupportedRef.current = enabled;
       setSettings((prev) => ({ ...prev, copyUnsupportedFiles: enabled }));
 
@@ -2142,7 +2176,7 @@ export default function App() {
         }
       }
     },
-    [selectedId, commitItemsArray]
+    [selectedId, diskAccessSupported, commitItemsArray]
   );
 
   const handleToggleRecompressAvif = useCallback(

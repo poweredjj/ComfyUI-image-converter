@@ -486,23 +486,35 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       </div>
 
       <div className="px-3.5 py-1.5 border-b border-[#222832] bg-[#0F1319] shrink-0 space-y-1.5">
-        <label
-          className={`flex items-center justify-between gap-2 w-full select-none ${
-            isBusy ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-          }`}
-          title="Copy non-image files (excluding .txt files used for metadata enrichment) unchanged into the output, preserving folder structure"
-        >
-          <span className="text-[11px] font-medium text-[#C8D0DC]">
-            Copy unsupported files
-          </span>
-          <input
-            type="checkbox"
-            checked={copyUnsupportedFiles}
-            disabled={isBusy}
-            onChange={(e) => onCopyUnsupportedFilesChange(e.target.checked)}
-            className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
-          />
-        </label>
+        {(() => {
+          const isDiskAccessActive = diskAccessOnDrop && diskAccessSupported;
+          const isCopyUnsupportedDisabled = isBusy || isDiskAccessActive;
+          return (
+            <label
+              className={`flex items-center justify-between gap-2 w-full select-none ${
+                isCopyUnsupportedDisabled
+                  ? 'opacity-50 cursor-not-allowed'
+                  : 'cursor-pointer'
+              }`}
+              title={
+                isDiskAccessActive
+                  ? 'Not applicable when Disk access is enabled — non-image files remain untouched on disk'
+                  : 'Copy non-image files (excluding .txt files used for metadata enrichment) unchanged into the output, preserving folder structure'
+              }
+            >
+              <span className="text-[11px] font-medium text-[#C8D0DC]">
+                Copy unsupported files
+              </span>
+              <input
+                type="checkbox"
+                checked={isDiskAccessActive ? false : copyUnsupportedFiles}
+                disabled={isCopyUnsupportedDisabled}
+                onChange={(e) => onCopyUnsupportedFilesChange(e.target.checked)}
+                className="w-3.5 h-3.5 accent-[#4A9EFF] rounded cursor-pointer disabled:cursor-not-allowed"
+              />
+            </label>
+          );
+        })()}
 
         <label
           className={`flex items-center justify-between gap-2 w-full select-none ${

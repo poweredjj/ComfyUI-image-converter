@@ -111,7 +111,9 @@ export function loadSettings(): CompressionSettings {
         parsed.splitDirection === 'single'
           ? parsed.splitDirection
           : DEFAULT_SETTINGS.splitDirection,
-      copyUnsupportedFiles: Boolean(parsed.copyUnsupportedFiles),
+      copyUnsupportedFiles: Boolean(parsed.diskAccessOnDrop)
+        ? false
+        : Boolean(parsed.copyUnsupportedFiles),
     };
   } catch {
     return DEFAULT_SETTINGS;
