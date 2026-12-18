@@ -17,6 +17,7 @@ function getInitialCpuDefaultConcurrency(): number {
 export const DEFAULT_SETTINGS: CompressionSettings = {
   avif: {
     crf: 18,
+    effort: 4,
     subsample: '420',
     qualityMode: 'manual',
     targetSsim: 0.985,
@@ -72,6 +73,12 @@ export function loadSettings(): CompressionSettings {
         ? Math.max(0.9, Math.min(0.999, Math.round(rawTargetSsim * 1000) / 1000))
         : DEFAULT_SETTINGS.avif.targetSsim;
 
+    const rawEffort = parsed?.avif?.effort;
+    const clampedEffort =
+      typeof rawEffort === 'number' && Number.isFinite(rawEffort)
+        ? Math.max(0, Math.min(10, Math.round(rawEffort)))
+        : DEFAULT_SETTINGS.avif.effort;
+
     const rawConc = parsed?.concurrency;
     const clampedConc =
       typeof rawConc === 'number' && Number.isFinite(rawConc)
@@ -81,6 +88,7 @@ export function loadSettings(): CompressionSettings {
     return {
       avif: {
         crf: clampedCrf,
+        effort: clampedEffort,
         subsample:
           parsed?.avif?.subsample === '444' ? '444' : '420',
         qualityMode:

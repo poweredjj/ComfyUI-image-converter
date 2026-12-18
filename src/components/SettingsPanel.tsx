@@ -397,6 +397,58 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </button>
               </div>
             </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#8E97A4]">Effort (Speed)</span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    settings.avif.effort >= 8
+                      ? 'text-[#FCA5A5]'
+                      : settings.avif.effort >= 5
+                        ? 'text-[#FDE68A]'
+                        : 'text-[#E6EAF0]'
+                  }`}
+                >
+                  {settings.avif.effort} / 10 (speed {10 - settings.avif.effort})
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={10}
+                step={1}
+                value={settings.avif.effort}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    avif: {
+                      ...settings.avif,
+                      effort: Number(e.target.value),
+                    },
+                  })
+                }
+                className="w-full studio-slider"
+              />
+              <div className="flex justify-between text-[10px] text-[#6B7482]">
+                <span>0 (Fastest)</span>
+                <span>4 (Default)</span>
+                <span>10 (Max Effort)</span>
+              </div>
+              {settings.avif.effort >= 5 && (
+                <p
+                  className={`text-[10px] leading-relaxed ${
+                    settings.avif.effort >= 8
+                      ? 'text-[#FCA5A5]'
+                      : 'text-[#FDE68A]'
+                  }`}
+                >
+                  {settings.avif.effort >= 8
+                    ? 'Very slow: software AVIF encoding at effort 8–10 (speed 2–0) can take several minutes per high-res image for minimal extra savings.'
+                    : 'Slower: effort 5–7 (speed 5–3) is significantly slower than default effort 4 (speed 6) with modest size reduction.'}
+                </p>
+              )}
+            </div>
           </div>
 
         {/* Shared Resize, AVIF Policy & Disk Backup Conflict */}

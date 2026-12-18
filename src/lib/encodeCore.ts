@@ -1181,10 +1181,16 @@ async function encodeViaCanvasFallback(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-// Default libaom effort: speed 6 matches @jsquash/avif's default and avoids the
-// severe RD-search cliff at speed <= 5 (on 1477x1965: speed 6 ~5s vs speed 4 ~57s,
-// speed 2 ~167s, speed 0 5-10+ min for <5% smaller output).
+// Default libaom effort: effort 4 => speed 6 matches @jsquash/avif's default and
+// avoids the severe RD-search cliff at speed <= 5 (on 1477x1965: speed 6 ~5s vs
+// speed 4 ~57s, speed 2 ~167s, speed 0 5-10+ min for <5% smaller output).
 const DEFAULT_AVIF_SPEED = 6;
+
+export function avifEffortToSpeed(effort: number): number {
+  if (!Number.isFinite(effort)) return DEFAULT_AVIF_SPEED;
+  const clamped = Math.max(0, Math.min(10, Math.round(effort)));
+  return 10 - clamped;
+}
 
 export async function encodeRawImageDataCore(
   imageData: ImageData,
@@ -1192,10 +1198,11 @@ export async function encodeRawImageDataCore(
   speedOverride?: number
 ): Promise<Uint8Array> {
   const mappedQuality = avifCrfToQuality(settings.avif.crf);
+  const resolvedSpeed = speedOverride ?? avifEffortToSpeed(settings.avif.effort);
   try {
     const buffer = await encodeAvif(imageData, {
       quality: mappedQuality,
-      speed: speedOverride ?? DEFAULT_AVIF_SPEED,
+      speed: resolvedSpeed,
       subsample: settings.avif.subsample === '444' ? 3 : 1,
       lossless: false,
       bitDepth: 8,
@@ -1275,7 +1282,7 @@ async function encodeIsolatedCanvas(
     height,
     settings.avif.crf,
     settings.avif.subsample,
-    speedOverride ?? DEFAULT_AVIF_SPEED
+    speedOverride ?? avifEffortToSpeed(settings.avif.effort)
   );
   if (webCodecsAvif) return webCodecsAvif;
   return null;
@@ -1350,7 +1357,8 @@ export async function convertComfyImageCore(
   if (isAutoCrf) {
     const refData = await ensureRefImageData();
     const targetSsim = Math.max(0.9, Math.min(0.999, settings.avif.targetSsim));
-    const probeSpeed = 6;
+    const exactSpeed = avifEffortToSpeed(settings.avif.effort);
+    const probeSpeed = Math.max(6, exactSpeed);
     const probeCache = new Map<
       number,
       { bytes: Uint8Array; ssim: number; psnr: number; usedExactSpeed: boolean }
@@ -1364,7 +1372,7 @@ export async function convertComfyImageCore(
           crf,
         },
       };
-      const targetSpeed = useExactSpeed ? DEFAULT_AVIF_SPEED : probeSpeed;
+      const targetSpeed = useExactSpeed ? exactSpeed : probeSpeed;
       let bytes: Uint8Array | null = null;
       if (gpuPrep) {
         bytes = await encodeIsolatedCanvas(
@@ -1391,7 +1399,7 @@ export async function convertComfyImageCore(
         bytes,
         ssim: metrics.ssim,
         psnr: metrics.psnr,
-        usedExactSpeed: useExactSpeed || targetSpeed === DEFAULT_AVIF_SPEED,
+        usedExactSpeed: useExactSpeed || targetSpeed === exactSpeed,
       };
     };
 
@@ -1403,7 +1411,7 @@ export async function convertComfyImageCore(
 
     while (low <= high && probes < 6) {
       const mid = Math.floor((low + high) / 2);
-      const res = await runProbe(mid, probeSpeed === DEFAULT_AVIF_SPEED);
+      const res = await runProbe(mid, probeSpeed === exactSpeed);
       probeCache.set(mid, res);
       probes++;
       if (res.ssim >= targetSsim) {
@@ -1591,8 +1599,12 @@ export async function measureSampleBytesPerPixelCore(
   }
 
   if (!sampleBytes) {
-    // Match DEFAULT_AVIF_SPEED (6) so estimates reflect real output sizes accurately
-    sampleBytes = await encodeRawImageDataCore(sample, settings, DEFAULT_AVIF_SPEED);
+    // Cap calibration effort at speed >= 6 so dragging the Effort slider stays snappy
+    sampleBytes = await encodeRawImageDataCore(
+      sample,
+      settings,
+      Math.max(DEFAULT_AVIF_SPEED, avifEffortToSpeed(settings.avif.effort))
+    );
   }
 
   const payloadBytes = Math.max(256, sampleBytes.length - 350);
