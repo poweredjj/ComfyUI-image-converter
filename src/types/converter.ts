@@ -167,6 +167,7 @@ export interface ImageQueueItem {
   previewWidth?: number;
   previewHeight?: number;
   previewVerified?: boolean;
+  previewQualityMetrics?: QualityMetrics;
   previewSettingsSignature?: string;
   previewError?: string;
 }

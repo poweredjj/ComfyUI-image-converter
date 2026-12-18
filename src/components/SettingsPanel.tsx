@@ -251,14 +251,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
                     <button
                       type="button"
-                      disabled={isBusy}
                       onClick={() =>
                         onChange({
                           ...settings,
                           avif: { ...settings.avif, qualityMode: 'manual' },
                         })
                       }
-                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                         settings.avif.qualityMode === 'manual'
                           ? 'bg-[#252C38] text-[#E6EAF0]'
                           : 'text-[#8E97A4] hover:text-[#E6EAF0]'
@@ -268,14 +267,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={isBusy}
                       onClick={() =>
                         onChange({
                           ...settings,
                           avif: { ...settings.avif, qualityMode: 'targetSsim' },
                         })
                       }
-                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-60 ${
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
                         settings.avif.qualityMode === 'targetSsim'
                           ? 'bg-[#252C38] text-[#93C5FD]'
                           : 'text-[#8E97A4] hover:text-[#E6EAF0]'

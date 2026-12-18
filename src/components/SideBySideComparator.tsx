@@ -30,7 +30,6 @@ import { ImageNavigator } from './ImageNavigator';
 
 interface SideBySideComparatorProps {
   item: ImageQueueItem | null;
-  isBusy: boolean;
   splitDirection: SplitDirection;
   onSplitDirectionChange: (direction: SplitDirection) => void;
   onConvertSingle: (item: ImageQueueItem) => void;
@@ -40,7 +39,6 @@ interface SideBySideComparatorProps {
 
 export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   item,
-  isBusy,
   splitDirection,
   onSplitDirectionChange,
   onConvertSingle,
@@ -240,7 +238,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [splitDirection, item]);
 
-  const activeDisplayUrl = item?.convertedUrl || item?.previewUrl;
+  const activeDisplayUrl = item?.previewUrl || item?.convertedUrl;
 
   // Render amplified pixel difference canvas when Diff overlay is active
   useEffect(() => {
@@ -559,16 +557,26 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
     );
   }
 
-  const hasConverted = Boolean(item.convertedUrl || item.previewUrl);
-  const displayUrl = item.convertedUrl || item.previewUrl;
-  const displaySize = item.convertedSize ?? item.previewSize;
-  const displayFormat = item.convertedFormat ?? item.previewFormat;
-  const displayWidth = item.convertedWidth ?? item.previewWidth ?? item.width;
-  const displayHeight = item.convertedHeight ?? item.previewHeight ?? item.height;
-  const displayVerified = item.convertedUrl
-    ? item.metadataVerified
-    : Boolean(item.previewVerified);
-  const isUpdatingPreview = Boolean(item.isPreviewing || item.status === 'converting');
+  const usingPreview = Boolean(item.previewUrl);
+  const hasConverted = Boolean(item.previewUrl || item.convertedUrl);
+  const displayUrl = item.previewUrl || item.convertedUrl;
+  const displaySize = usingPreview ? item.previewSize : item.convertedSize;
+  const displayFormat = usingPreview ? item.previewFormat : item.convertedFormat;
+  const displayWidth =
+    (usingPreview ? item.previewWidth : item.convertedWidth) ?? item.width;
+  const displayHeight =
+    (usingPreview ? item.previewHeight : item.convertedHeight) ?? item.height;
+  const displayVerified = usingPreview
+    ? Boolean(item.previewVerified)
+    : item.metadataVerified;
+  const displayMetrics = usingPreview
+    ? item.previewQualityMetrics
+    : item.qualityMetrics;
+  const displayError =
+    item.previewError || (!usingPreview && item.status === 'error' ? item.statusMessage : undefined);
+  const isUpdatingPreview = Boolean(
+    item.isPreviewing || (!usingPreview && item.status === 'converting')
+  );
 
   const sizeDiffBytes =
     displaySize !== undefined ? item.sourceSize - displaySize : null;
@@ -603,39 +611,39 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           </div>
 
           <div className="shrink-0 flex items-center justify-end gap-2.5 min-w-[210px] text-xs font-mono tabular-nums whitespace-nowrap">
-            {item.qualityMetrics && hasConverted && !(item.previewError || item.status === 'error') && (
+            {displayMetrics && hasConverted && !displayError && (
               <span
                 className="inline-flex items-center gap-1.5 text-[#C8D0DC] pr-2 border-r border-[#242A33]"
                 title="Structural Similarity Index (SSIM), Peak Signal-to-Noise Ratio (PSNR), and chosen CRF"
               >
-                {item.qualityMetrics.ssim >= 0.98 ? (
+                {displayMetrics.ssim >= 0.98 ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
                 ) : (
                   <AlertTriangle className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
                 )}
-                <span>SSIM {item.qualityMetrics.ssim.toFixed(3)}</span>
+                <span>SSIM {displayMetrics.ssim.toFixed(3)}</span>
                 <span className="text-[#6B7482]" aria-hidden="true">·</span>
                 <span className="text-[#8E97A4]">
-                  {item.qualityMetrics.psnr >= 99.9
+                  {displayMetrics.psnr >= 99.9
                     ? 'Lossless'
-                    : `${item.qualityMetrics.psnr.toFixed(1)} dB`}
+                    : `${displayMetrics.psnr.toFixed(1)} dB`}
                 </span>
-                {item.qualityMetrics.chosenCrf !== undefined && (
+                {displayMetrics.chosenCrf !== undefined && (
                   <>
                     <span className="text-[#6B7482]" aria-hidden="true">·</span>
                     <span className="text-[#93C5FD]">
-                      CRF {item.qualityMetrics.chosenCrf}
+                      CRF {displayMetrics.chosenCrf}
                     </span>
                   </>
                 )}
               </span>
             )}
-            {item.previewError || item.status === 'error' ? (
+            {displayError ? (
               <span
                 className="text-[#EF4444] truncate max-w-[280px]"
-                title={item.previewError || item.statusMessage}
+                title={displayError}
               >
-                {item.previewError || item.statusMessage || 'Preview error'}
+                {displayError || 'Preview error'}
               </span>
             ) : sizeDiffBytes !== null &&
               sizeDiffPct !== null &&
@@ -657,11 +665,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             ) : isUpdatingPreview || !hasConverted ? (
               <span className="inline-flex items-center gap-1.5 text-[#93C5FD]">
                 <Loader2 className="w-3 h-3 text-[#4A9EFF] animate-spin shrink-0" />
-                <span>
-                  {isBusy && !isUpdatingPreview
-                    ? 'Waiting in queue...'
-                    : 'Generating preview...'}
-                </span>
+                <span>Generating preview...</span>
               </span>
             ) : null}
           </div>
@@ -895,7 +899,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               <span className="text-[#93C5FD]">
                 {diffAmp !== 'off'
                   ? `Diff ${diffAmp}×`
-                  : `${item.convertedUrl ? 'After' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                  : `${usingPreview ? 'Preview' : 'After'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
               </span>
               {displayVerified && hasConverted && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -978,7 +982,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
                 <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
                 <span className="text-xs text-[#8E97A4]">
-                  {isBusy ? 'Waiting in queue...' : 'Generating preview...'}
+                  Generating preview...
                 </span>
               </div>
             )}
@@ -1052,7 +1056,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 <span className="shrink-0">
                   {diffAmp !== 'off'
                     ? `Diff ${diffAmp}×`
-                    : `After · ${item.convertedUrl ? 'Converted' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                    : `After · ${usingPreview ? 'Preview' : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -1138,22 +1142,20 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 />
               </>
             ) : !holdingBefore ? (
-              item.previewError || item.status === 'error' ? (
+              displayError ? (
                 <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
                   <p className="text-sm font-medium text-[#E6EAF0] mb-1">
                     Preview generation failed
                   </p>
                   <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                    {item.previewError ||
-                      item.statusMessage ||
+                    {displayError ||
                       'Unable to encode this image with the selected settings.'}
                   </p>
                   <button
                     type="button"
-                    disabled={isBusy}
                     onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => onConvertSingle(item)}
-                    className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     Retry Preview
@@ -1163,9 +1165,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
                   <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
                   <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                    {isBusy && !isUpdatingPreview
-                      ? 'Waiting in queue...'
-                      : 'Generating preview...'}
+                    Generating preview...
                   </p>
                   <p className="text-xs text-[#8E97A4] max-w-[260px]">
                     Encoding compressed image and verifying ComfyUI workflow metadata.
@@ -1242,7 +1242,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 <span className="shrink-0">
                   {diffAmp !== 'off'
                     ? `Diff ${diffAmp}×`
-                    : `${item.convertedUrl ? 'Converted' : 'Preview'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                    : `${usingPreview ? 'Preview' : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -1308,21 +1308,19 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   </div>
                 )}
               </div>
-            ) : item.previewError || item.status === 'error' ? (
+            ) : displayError ? (
               <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
                 <p className="text-sm font-medium text-[#E6EAF0] mb-1">
                   Preview generation failed
                 </p>
                 <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                  {item.previewError ||
-                    item.statusMessage ||
+                  {displayError ||
                     'Unable to encode this image with the selected settings.'}
                 </p>
                 <button
                   type="button"
-                  disabled={isBusy}
                   onClick={() => onConvertSingle(item)}
-                  className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] disabled:opacity-50 text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" />
                   Retry Preview
@@ -1332,9 +1330,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
                 <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
                 <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                  {isBusy && !isUpdatingPreview
-                    ? 'Waiting in queue...'
-                    : 'Generating preview...'}
+                  Generating preview...
                 </p>
                 <p className="text-xs text-[#8E97A4] max-w-[260px]">
                   Encoding compressed image and verifying ComfyUI workflow metadata.

@@ -47,6 +47,7 @@ interface QueuePanelProps {
   isCollapsed: boolean;
   onToggleCollapse: () => void;
   onSelect: (id: string) => void;
+  onUserScroll?: () => void;
   onVisibleRangeChange?: (startIndex: number, endIndex: number) => void;
   onThumbnailSizeChange: (size: ThumbnailSize) => void;
   onCopyUnsupportedFilesChange: (enabled: boolean) => void;
@@ -144,6 +145,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   isCollapsed,
   onToggleCollapse,
   onSelect,
+  onUserScroll,
   onVisibleRangeChange,
   onThumbnailSizeChange,
   onCopyUnsupportedFilesChange,
@@ -162,6 +164,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
   onAddFolderClick,
 }) => {
   const listContainerRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollRef = useRef(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(640);
 
@@ -209,8 +212,10 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
     const viewBottom = viewTop + container.clientHeight;
 
     if (itemTop < viewTop) {
+      programmaticScrollRef.current = true;
       container.scrollTop = itemTop;
     } else if (itemBottom > viewBottom) {
+      programmaticScrollRef.current = true;
       container.scrollTop = Math.max(0, itemBottom - container.clientHeight);
     }
   }, [selectedId, isCollapsed]);
@@ -546,7 +551,14 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
       <div
         ref={listContainerRef}
         data-audit-queue-list="true"
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onScroll={(e) => {
+          setScrollTop(e.currentTarget.scrollTop);
+          if (programmaticScrollRef.current) {
+            programmaticScrollRef.current = false;
+            return;
+          }
+          onUserScroll?.();
+        }}
         className="flex-1 overflow-y-auto min-h-0"
       >
         {items.length === 0 ? (

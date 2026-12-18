@@ -196,13 +196,19 @@ const inspectWorkers: ManagedWorker[] = [];
 const MAX_BATCH_WORKERS = 64;
 const MAX_INSPECT_WORKERS = 6;
 
-// Priority gate: image conversions (preview & batch) and metadata reads take priority over thumbnails
-let activeHighPriorityTasks = 0;
+// Priority gate: preview conversions, user interactions, and prioritized visible thumbnails take precedence over batch queue dispatch
+let activePreviewTasks = 0;
+let activePriorityThumbnails = 0;
 let batchConversionPriorityActive = false;
+let interactivePriorityUntil = 0;
+let interactionCooldownTimer: ReturnType<typeof setTimeout> | null = null;
+let batchAbortEpoch = 0;
+const batchGateWaiters: Array<() => void> = [];
 
 interface ThumbnailJob {
   itemId: string;
   file: File;
+  prioritized: boolean;
   onReady: (blobUrl: string, byteSize: number) => void;
 }
 
@@ -213,6 +219,99 @@ const queuedThumbnailIds = new Set<string>();
 const cancelledThumbnailIds = new Set<string>();
 let activeThumbnailWorkers = 0;
 const MAX_THUMBNAIL_CONCURRENCY = 2;
+
+export type InteractionPriorityReason =
+  | 'select'
+  | 'scroll'
+  | 'settings'
+  | 'preview';
+
+export function isBatchYielding(): boolean {
+  return (
+    activePreviewTasks > 0 ||
+    activePriorityThumbnails > 0 ||
+    priorityThumbnailStack.length > 0 ||
+    Date.now() < interactivePriorityUntil
+  );
+}
+
+function scheduleCooldownTimerIfNeeded(): void {
+  const remainingMs = interactivePriorityUntil - Date.now();
+  if (remainingMs <= 0) {
+    if (interactionCooldownTimer !== null) {
+      clearTimeout(interactionCooldownTimer);
+      interactionCooldownTimer = null;
+    }
+    return;
+  }
+  if (interactionCooldownTimer !== null) {
+    clearTimeout(interactionCooldownTimer);
+  }
+  interactionCooldownTimer = setTimeout(() => {
+    interactionCooldownTimer = null;
+    pumpBatchGate();
+  }, remainingMs + 5);
+}
+
+function pumpBatchGate(): void {
+  if (Date.now() < interactivePriorityUntil) {
+    scheduleCooldownTimerIfNeeded();
+    return;
+  }
+  if (interactionCooldownTimer !== null) {
+    clearTimeout(interactionCooldownTimer);
+    interactionCooldownTimer = null;
+  }
+  if (
+    activePreviewTasks > 0 ||
+    activePriorityThumbnails > 0 ||
+    priorityThumbnailStack.length > 0
+  ) {
+    return;
+  }
+  if (batchGateWaiters.length > 0) {
+    const waiters = batchGateWaiters.splice(0, batchGateWaiters.length);
+    for (const wake of waiters) {
+      wake();
+    }
+  }
+}
+
+export function notifyUserInteraction(
+  reason: InteractionPriorityReason,
+  cooldownMs?: number
+): void {
+  const defaultMs =
+    reason === 'settings'
+      ? 650
+      : reason === 'select'
+        ? 500
+        : reason === 'scroll'
+          ? 400
+          : 350;
+  const duration = Math.max(0, cooldownMs ?? defaultMs);
+  const nextUntil = Date.now() + duration;
+  if (nextUntil > interactivePriorityUntil) {
+    interactivePriorityUntil = nextUntil;
+  }
+  scheduleCooldownTimerIfNeeded();
+  pumpThumbnailQueue();
+}
+
+async function waitForBatchSlot(expectedEpoch: number): Promise<void> {
+  while (isBatchYielding()) {
+    if (expectedEpoch !== batchAbortEpoch) {
+      throw new BatchCancelledError('Batch conversion cancelled');
+    }
+    scheduleCooldownTimerIfNeeded();
+    await new Promise<void>((resolve) => {
+      batchGateWaiters.push(resolve);
+    });
+    if (expectedEpoch !== batchAbortEpoch) {
+      throw new BatchCancelledError('Batch conversion cancelled');
+    }
+  }
+}
 
 function getQueuedThumbnailCount(): number {
   return (
@@ -230,6 +329,9 @@ function dequeueThumbnailJob(): ThumbnailJob | undefined {
       continue;
     }
     return job;
+  }
+  if (batchConversionPriorityActive) {
+    return undefined;
   }
   while (backgroundThumbnailHead < backgroundThumbnailQueue.length) {
     const job = backgroundThumbnailQueue[backgroundThumbnailHead++];
@@ -304,21 +406,26 @@ function getLeastBusyInspectWorker(targetPoolSize: number): ManagedWorker {
   return best;
 }
 
-function hasConversionPriorityBlock(): boolean {
-  return batchConversionPriorityActive || activeHighPriorityTasks > 0;
+function canDispatchMoreThumbnails(): boolean {
+  if (activePreviewTasks > 0) return false;
+  if (priorityThumbnailStack.length > 0) return true;
+  if (batchConversionPriorityActive) return false;
+  return backgroundThumbnailHead < backgroundThumbnailQueue.length;
 }
 
 function pumpThumbnailQueue(): void {
-  if (hasConversionPriorityBlock()) return;
+  if (!canDispatchMoreThumbnails()) return;
 
   while (
     activeThumbnailWorkers < MAX_THUMBNAIL_CONCURRENCY &&
-    getQueuedThumbnailCount() > 0 &&
-    !hasConversionPriorityBlock()
+    canDispatchMoreThumbnails()
   ) {
     const job = dequeueThumbnailJob();
     if (!job) break;
     activeThumbnailWorkers++;
+    if (job.prioritized) {
+      activePriorityThumbnails++;
+    }
 
     void (async () => {
       try {
@@ -341,9 +448,13 @@ function pumpThumbnailQueue(): void {
       } catch {
         // Fallback silently if thumbnail generation fails for an image
       } finally {
-        activeThumbnailWorkers--;
-        if (!hasConversionPriorityBlock() && getQueuedThumbnailCount() > 0) {
-          // Yield a micro-tick so any queued conversion takes precedence
+        activeThumbnailWorkers = Math.max(0, activeThumbnailWorkers - 1);
+        if (job.prioritized) {
+          activePriorityThumbnails = Math.max(0, activePriorityThumbnails - 1);
+        }
+        pumpBatchGate();
+        if (canDispatchMoreThumbnails()) {
+          // Yield a micro-tick so any queued preview takes precedence
           setTimeout(pumpThumbnailQueue, 0);
         }
       }
@@ -354,17 +465,30 @@ function pumpThumbnailQueue(): void {
 export function setBatchConversionPriority(active: boolean): void {
   batchConversionPriorityActive = active;
   if (!active) {
+    pumpBatchGate();
     pumpThumbnailQueue();
   }
 }
 
 export function abortBatchConversions(): void {
+  batchAbortEpoch++;
+  interactivePriorityUntil = 0;
+  if (interactionCooldownTimer !== null) {
+    clearTimeout(interactionCooldownTimer);
+    interactionCooldownTimer = null;
+  }
   const workersToStop = batchWorkers.splice(0, batchWorkers.length);
   for (const w of workersToStop) {
     w.terminate('Batch conversion cancelled');
   }
   batchConversionPriorityActive = false;
-  if (!hasConversionPriorityBlock()) {
+  if (batchGateWaiters.length > 0) {
+    const waiters = batchGateWaiters.splice(0, batchGateWaiters.length);
+    for (const wake of waiters) {
+      wake();
+    }
+  }
+  if (canDispatchMoreThumbnails()) {
     setTimeout(pumpThumbnailQueue, 16);
   }
 }
@@ -375,19 +499,20 @@ export function enqueueThumbnailInWorker(
   onReady: (blobUrl: string, byteSize: number) => void,
   options?: { prioritize?: boolean }
 ): void {
+  const prioritize = Boolean(options?.prioritize);
   cancelledThumbnailIds.delete(itemId);
   if (queuedThumbnailIds.has(itemId)) {
-    if (options?.prioritize) {
-      priorityThumbnailStack.push({ itemId, file, onReady });
+    if (prioritize) {
+      priorityThumbnailStack.push({ itemId, file, prioritized: true, onReady });
       pumpThumbnailQueue();
     }
     return;
   }
   queuedThumbnailIds.add(itemId);
-  if (options?.prioritize) {
-    priorityThumbnailStack.push({ itemId, file, onReady });
+  if (prioritize) {
+    priorityThumbnailStack.push({ itemId, file, prioritized: true, onReady });
   } else {
-    backgroundThumbnailQueue.push({ itemId, file, onReady });
+    backgroundThumbnailQueue.push({ itemId, file, prioritized: false, onReady });
   }
   pumpThumbnailQueue();
 }
@@ -399,6 +524,7 @@ export function cancelThumbnailsForIds(ids?: Set<string>): void {
     backgroundThumbnailHead = 0;
     queuedThumbnailIds.clear();
     cancelledThumbnailIds.clear();
+    pumpBatchGate();
     return;
   }
   for (const id of ids) {
@@ -504,7 +630,12 @@ export async function convertImageInWorker(
   channel: 'preview' | 'batch',
   expectedIdentity?: ConvertExpectedIdentity
 ): Promise<BackgroundConvertResult> {
-  activeHighPriorityTasks++;
+  const myEpoch = batchAbortEpoch;
+  if (channel === 'preview') {
+    activePreviewTasks++;
+  } else {
+    await waitForBatchSlot(myEpoch);
+  }
   const correlationId =
     expectedIdentity?.correlationId ||
     `job-${nextRequestId}-${Math.random().toString(36).slice(2, 8)}`;
@@ -574,9 +705,12 @@ export async function convertImageInWorker(
       correlationId: payload.correlationId,
     };
   } finally {
-    activeHighPriorityTasks = Math.max(0, activeHighPriorityTasks - 1);
-    if (!hasConversionPriorityBlock()) {
-      setTimeout(pumpThumbnailQueue, 16);
+    if (channel === 'preview') {
+      activePreviewTasks = Math.max(0, activePreviewTasks - 1);
+      pumpBatchGate();
+      if (canDispatchMoreThumbnails()) {
+        setTimeout(pumpThumbnailQueue, 0);
+      }
     }
   }
 }

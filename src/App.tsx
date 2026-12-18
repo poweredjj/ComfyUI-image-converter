@@ -64,6 +64,7 @@ import {
   detectComputeCapabilitiesInWorker,
   enqueueThumbnailInWorker,
   inspectImageInWorker,
+  notifyUserInteraction,
   setBatchConversionPriority,
   type ZipStreamSession,
 } from './lib/workerPool';
@@ -388,6 +389,10 @@ export default function App() {
   const isBatchDiskActiveRef = useRef<boolean>(false);
   const isOperationActiveRef = useRef<boolean>(false);
   isOperationActiveRef.current = operation.active;
+  const activeBatchSettingsRef = useRef<{
+    settings: CompressionSettings;
+    sig: string;
+  } | null>(null);
   const activeScanPromiseRef = useRef<Promise<unknown> | null>(null);
   const scanWaitersRef = useRef<Set<() => void>>(new Set());
 
@@ -566,8 +571,12 @@ export default function App() {
     (startIndex: number, endIndex: number) => {
       const list = itemsRef.current;
       if (list.length === 0) return;
-      const from = Math.max(0, startIndex - 4);
-      const to = Math.min(list.length - 1, endIndex + 12);
+      const batchActive =
+        activeBatchSettingsRef.current !== null ||
+        isBatchZipActiveRef.current ||
+        isBatchDiskActiveRef.current;
+      const from = Math.max(0, startIndex - (batchActive ? 1 : 4));
+      const to = Math.min(list.length - 1, endIndex + (batchActive ? 2 : 12));
       for (let i = from; i <= to; i++) {
         const it = list[i];
         if (!it || it.itemKind === 'passthrough' || it.thumbnailUrl) continue;
@@ -576,6 +585,37 @@ export default function App() {
     },
     [enqueueThumbnailForItem]
   );
+
+  const handleSelectItem = useCallback(
+    (nextId: string | null) => {
+      setSelectedId(nextId);
+      if (!nextId) return;
+      const target = itemsByIdRef.current.get(nextId);
+      if (target && target.itemKind !== 'passthrough' && !target.thumbnailUrl) {
+        enqueueThumbnailForItem(target, true);
+      }
+      if (
+        isScanningRef.current ||
+        isOperationActiveRef.current ||
+        isBatchZipActiveRef.current ||
+        isBatchDiskActiveRef.current
+      ) {
+        notifyUserInteraction('select', 500);
+      }
+    },
+    [enqueueThumbnailForItem]
+  );
+
+  const handleUserQueueScroll = useCallback(() => {
+    if (
+      isScanningRef.current ||
+      isOperationActiveRef.current ||
+      isBatchZipActiveRef.current ||
+      isBatchDiskActiveRef.current
+    ) {
+      notifyUserInteraction('scroll', 400);
+    }
+  }, []);
 
   // Resolve active batch concurrency against probed CPU threads or selected GPU capacity
   const effectiveConcurrency = useMemo(() => {
@@ -659,20 +699,22 @@ export default function App() {
       if (list.length === 0) return;
 
       e.preventDefault();
-      setSelectedId((prev) => {
-        const currentIdx = prev ? list.findIndex((it) => it.id === prev) : -1;
-        if (e.key === 'ArrowDown') {
-          if (currentIdx === -1) return list[0].id;
-          return list[Math.min(list.length - 1, currentIdx + 1)].id;
-        }
-        if (currentIdx === -1) return list[list.length - 1].id;
-        return list[Math.max(0, currentIdx - 1)].id;
-      });
+      const prev = selectedIdRef.current;
+      const currentIdx = prev ? list.findIndex((it) => it.id === prev) : -1;
+      const nextId =
+        e.key === 'ArrowDown'
+          ? currentIdx === -1
+            ? list[0].id
+            : list[Math.min(list.length - 1, currentIdx + 1)].id
+          : currentIdx === -1
+            ? list[list.length - 1].id
+            : list[Math.max(0, currentIdx - 1)].id;
+      handleSelectItem(nextId);
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [metadataModalOpen, cacheModalOpen, creditsModalOpen]);
+  }, [metadataModalOpen, cacheModalOpen, creditsModalOpen, handleSelectItem]);
 
   // Persist compression settings to localStorage whenever changed
   useEffect(() => {
@@ -683,6 +725,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     setIsEstimating(true);
+    const delayMs =
+      isOperationActiveRef.current || activeBatchSettingsRef.current !== null
+        ? 450
+        : 160;
     const timer = window.setTimeout(async () => {
       try {
         const bpp = await measureSampleBytesPerPixel(settings);
@@ -695,7 +741,7 @@ export default function App() {
           setIsEstimating(false);
         }
       }
-    }, 160);
+    }, delayMs);
 
     return () => {
       cancelled = true;
@@ -2335,6 +2381,18 @@ export default function App() {
 
   const handleSettingsChange = useCallback(
     (next: CompressionSettings) => {
+      if (
+        (isScanningRef.current ||
+          isOperationActiveRef.current ||
+          isBatchZipActiveRef.current ||
+          isBatchDiskActiveRef.current) &&
+        (next.avif.crf !== settings.avif.crf ||
+          next.avif.qualityMode !== settings.avif.qualityMode ||
+          next.avif.targetSsim !== settings.avif.targetSsim ||
+          next.avif.subsample !== settings.avif.subsample)
+      ) {
+        notifyUserInteraction('settings', 650);
+      }
       if (next.recompressAvif !== settings.recompressAvif) {
         setSettings(next);
         void handleToggleRecompressAvif(next.recompressAvif);
@@ -2342,7 +2400,14 @@ export default function App() {
       }
       setSettings(next);
     },
-    [settings.recompressAvif, handleToggleRecompressAvif]
+    [
+      settings.recompressAvif,
+      settings.avif.crf,
+      settings.avif.qualityMode,
+      settings.avif.targetSsim,
+      settings.avif.subsample,
+      handleToggleRecompressAvif,
+    ]
   );
 
   const handleResetSettings = useCallback(() => {
@@ -2419,16 +2484,30 @@ export default function App() {
         }
       }
 
-      queueItemPatch(
-        item.id,
-        {
-          status: 'converting',
-          statusMessage: undefined,
-          isPreviewing: channel === 'preview',
-          previewError: undefined,
-        },
-        channel === 'preview'
-      );
+      const isolatePreview =
+        channel === 'preview' && activeBatchSettingsRef.current !== null;
+
+      if (isolatePreview) {
+        queueItemPatch(
+          item.id,
+          {
+            isPreviewing: true,
+            previewError: undefined,
+          },
+          true
+        );
+      } else {
+        queueItemPatch(
+          item.id,
+          {
+            status: 'converting',
+            statusMessage: undefined,
+            isPreviewing: channel === 'preview',
+            previewError: undefined,
+          },
+          channel === 'preview'
+        );
+      }
 
       try {
         const expectedOutW = Math.max(1, item.width);
@@ -2459,51 +2538,89 @@ export default function App() {
         }
 
         if (abortIfStaleSig && sig !== latestSigRef.current) {
-          const latest = itemsByIdRef.current.get(item.id) ?? item;
-          queueItemPatch(
-            item.id,
-            {
-              isPreviewing: false,
-              status: latest.convertedUrl
-                ? latest.statusMessage
-                  ? 'warning'
-                  : 'converted'
-                : 'idle',
-            },
-            channel === 'preview'
-          );
+          if (isolatePreview) {
+            queueItemPatch(item.id, { isPreviewing: false }, true);
+          } else {
+            const latest = itemsByIdRef.current.get(item.id) ?? item;
+            queueItemPatch(
+              item.id,
+              {
+                isPreviewing: false,
+                status: latest.convertedUrl
+                  ? latest.statusMessage
+                    ? 'warning'
+                    : 'converted'
+                  : 'idle',
+              },
+              channel === 'preview'
+            );
+          }
           return null;
         }
         const nextUrl = URL.createObjectURL(result.blob);
 
-        queueItemPatch(
-          item.id,
-          {
-            status: result.warningMessage ? 'warning' : 'converted',
-            statusMessage: result.warningMessage,
-            convertedBlob: result.blob,
-            convertedUrl: nextUrl,
-            convertedFormat: result.format,
-            convertedSize: result.blob.size,
-            convertedWidth: result.width,
-            convertedHeight: result.height,
-            qualityMetrics: result.qualityMetrics,
-            metadataVerified: result.metadataVerified,
-            settingsSignature: sig,
-            isPreviewing: false,
-            previewUrl: undefined,
-            previewFormat: undefined,
-            previewSize: undefined,
-            previewWidth: undefined,
-            previewHeight: undefined,
-            previewVerified: undefined,
-            previewSettingsSignature: undefined,
-            previewError: undefined,
-          },
-          channel === 'preview'
-        );
+        if (isolatePreview) {
+          queueItemPatch(
+            item.id,
+            {
+              isPreviewing: false,
+              previewUrl: nextUrl,
+              previewFormat: result.format,
+              previewSize: result.blob.size,
+              previewWidth: result.width,
+              previewHeight: result.height,
+              previewQualityMetrics: result.qualityMetrics,
+              previewVerified: result.metadataVerified,
+              previewSettingsSignature: sig,
+              previewError: undefined,
+            },
+            true
+          );
+        } else {
+          const latest = itemsByIdRef.current.get(item.id) ?? item;
+          const keepSeparatePreview =
+            channel === 'batch' &&
+            (Boolean(latest.isPreviewing) ||
+              Boolean(
+                latest.previewUrl &&
+                  latest.previewSettingsSignature &&
+                  latest.previewSettingsSignature !== sig
+              ));
 
-        if (pendingDownloadIdsRef.current.has(item.id)) {
+          queueItemPatch(
+            item.id,
+            {
+              status: result.warningMessage ? 'warning' : 'converted',
+              statusMessage: result.warningMessage,
+              convertedBlob: result.blob,
+              convertedUrl: nextUrl,
+              convertedFormat: result.format,
+              convertedSize: result.blob.size,
+              convertedWidth: result.width,
+              convertedHeight: result.height,
+              qualityMetrics: result.qualityMetrics,
+              metadataVerified: result.metadataVerified,
+              settingsSignature: sig,
+              ...(keepSeparatePreview
+                ? {}
+                : {
+                    isPreviewing: false,
+                    previewUrl: undefined,
+                    previewFormat: undefined,
+                    previewSize: undefined,
+                    previewWidth: undefined,
+                    previewHeight: undefined,
+                    previewVerified: undefined,
+                    previewQualityMetrics: undefined,
+                    previewSettingsSignature: undefined,
+                    previewError: undefined,
+                  }),
+            },
+            channel === 'preview'
+          );
+        }
+
+        if (!isolatePreview && pendingDownloadIdsRef.current.has(item.id)) {
           pendingDownloadIdsRef.current.delete(item.id);
           const outName = replaceExtension(item.name, result.format);
           triggerBlobDownload(result.blob, outName);
@@ -2511,54 +2628,76 @@ export default function App() {
 
         return { blob: result.blob, format: result.format };
       } catch (err) {
-        pendingDownloadIdsRef.current.delete(item.id);
+        if (!isolatePreview) {
+          pendingDownloadIdsRef.current.delete(item.id);
+        }
         const latest = itemsByIdRef.current.get(item.id) ?? item;
         if (
           err instanceof BatchCancelledError ||
           (channel === 'batch' && cancelBatchRef.current)
         ) {
-          queueItemPatch(
-            item.id,
-            {
-              isPreviewing: false,
-              status: latest.convertedUrl
-                ? latest.statusMessage
-                  ? 'warning'
-                  : 'converted'
-                : 'idle',
-            },
-            channel === 'preview'
-          );
+          if (isolatePreview) {
+            queueItemPatch(item.id, { isPreviewing: false }, true);
+          } else {
+            queueItemPatch(
+              item.id,
+              {
+                isPreviewing: false,
+                status: latest.convertedUrl
+                  ? latest.statusMessage
+                    ? 'warning'
+                    : 'converted'
+                  : 'idle',
+              },
+              channel === 'preview'
+            );
+          }
           return null;
         }
         if (abortIfStaleSig && sig !== latestSigRef.current) {
-          queueItemPatch(
-            item.id,
-            {
-              isPreviewing: false,
-              status: latest.convertedUrl
-                ? latest.statusMessage
-                  ? 'warning'
-                  : 'converted'
-                : 'idle',
-            },
-            channel === 'preview'
-          );
+          if (isolatePreview) {
+            queueItemPatch(item.id, { isPreviewing: false }, true);
+          } else {
+            queueItemPatch(
+              item.id,
+              {
+                isPreviewing: false,
+                status: latest.convertedUrl
+                  ? latest.statusMessage
+                    ? 'warning'
+                    : 'converted'
+                  : 'idle',
+              },
+              channel === 'preview'
+            );
+          }
           return null;
         }
         const msg =
           err instanceof Error ? err.message : 'Failed to encode image';
-        queueItemPatch(
-          item.id,
-          {
-            isPreviewing: false,
-            status: 'error',
-            statusMessage: msg,
-            previewError: msg,
-            settingsSignature: sig,
-          },
-          channel === 'preview'
-        );
+        if (isolatePreview) {
+          queueItemPatch(
+            item.id,
+            {
+              isPreviewing: false,
+              previewError: msg,
+              previewSettingsSignature: sig,
+            },
+            true
+          );
+        } else {
+          queueItemPatch(
+            item.id,
+            {
+              isPreviewing: false,
+              status: 'error',
+              statusMessage: msg,
+              previewError: msg,
+              settingsSignature: sig,
+            },
+            channel === 'preview'
+          );
+        }
         return { blob: new Blob(), format: 'avif', errorMessage: msg };
       }
     },
@@ -2566,47 +2705,103 @@ export default function App() {
   );
 
   const handleConvertSingle = async (item: ImageQueueItem) => {
-    if (operation.active || item.itemKind === 'passthrough') return;
+    if (item.itemKind === 'passthrough') return;
+    if (
+      isScanningRef.current ||
+      isOperationActiveRef.current ||
+      isBatchZipActiveRef.current ||
+      isBatchDiskActiveRef.current
+    ) {
+      notifyUserInteraction('preview', 350);
+    }
     const sig = getSettingsSignature(effectiveSettings);
     await convertItemWithSettings(item, effectiveSettings, sig, 'preview', true);
   };
 
-  // Automatically compress selected image in background worker whenever selected image or settings change
+  // Automatically compress selected image in background worker whenever selected image or settings change (including live during batch processing)
   const currentSettingsSig = getSettingsSignature(effectiveSettings);
   useEffect(() => {
-    if (operation.active || !selectedId) return;
+    if (!selectedId) return;
     const target = itemsByIdRef.current.get(selectedId);
     if (!target || target.itemKind === 'passthrough') return;
-    if (target.isPreviewing || target.status === 'converting' || target.status === 'queued') {
+    if (target.isPreviewing) return;
+
+    const batchCtx = activeBatchSettingsRef.current;
+    if (
+      target.status === 'converting' &&
+      (!batchCtx || batchCtx.sig === currentSettingsSig)
+    ) {
       return;
     }
-    // Skip if already converted (or failed or moved on disk) under the exact active settings
+
+    if (target.convertedUrl && target.settingsSignature === currentSettingsSig) {
+      if (target.previewUrl || target.previewError) {
+        queueItemPatch(
+          target.id,
+          {
+            previewUrl: undefined,
+            previewFormat: undefined,
+            previewSize: undefined,
+            previewWidth: undefined,
+            previewHeight: undefined,
+            previewVerified: undefined,
+            previewQualityMetrics: undefined,
+            previewSettingsSignature: undefined,
+            previewError: undefined,
+          },
+          true
+        );
+      }
+      return;
+    }
+
     if (
-      (target.convertedUrl && target.settingsSignature === currentSettingsSig) ||
-      (target.status === 'error' && target.settingsSignature === currentSettingsSig) ||
+      (target.previewUrl &&
+        target.previewSettingsSignature === currentSettingsSig) ||
+      (target.previewError &&
+        target.previewSettingsSignature === currentSettingsSig) ||
+      (!batchCtx &&
+        target.status === 'error' &&
+        target.settingsSignature === currentSettingsSig) ||
       (target.diskExportState === 'moved_and_written' &&
         !target.convertedUrl &&
+        !target.previewUrl &&
         target.settingsSignature === currentSettingsSig)
     ) {
       return;
     }
 
-    const delay = target.convertedUrl ? 220 : 40;
+    const hasExistingVisual = Boolean(target.previewUrl || target.convertedUrl);
+    const delay = hasExistingVisual ? 200 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsByIdRef.current.get(selectedId);
       if (
         !latest ||
         latest.itemKind === 'passthrough' ||
-        latest.isPreviewing ||
-        latest.status === 'converting'
+        latest.isPreviewing
+      ) {
+        return;
+      }
+      const latestBatchCtx = activeBatchSettingsRef.current;
+      if (
+        latest.status === 'converting' &&
+        (!latestBatchCtx || latestBatchCtx.sig === currentSettingsSig)
       ) {
         return;
       }
       if (
-        (latest.convertedUrl && latest.settingsSignature === currentSettingsSig) ||
-        (latest.status === 'error' && latest.settingsSignature === currentSettingsSig) ||
+        (latest.convertedUrl &&
+          latest.settingsSignature === currentSettingsSig) ||
+        (latest.previewUrl &&
+          latest.previewSettingsSignature === currentSettingsSig) ||
+        (latest.previewError &&
+          latest.previewSettingsSignature === currentSettingsSig) ||
+        (!latestBatchCtx &&
+          latest.status === 'error' &&
+          latest.settingsSignature === currentSettingsSig) ||
         (latest.diskExportState === 'moved_and_written' &&
           !latest.convertedUrl &&
+          !latest.previewUrl &&
           latest.settingsSignature === currentSettingsSig)
       ) {
         return;
@@ -2624,16 +2819,20 @@ export default function App() {
   }, [
     selectedId,
     currentSettingsSig,
-    operation.active,
     items.length,
     convertItemWithSettings,
     effectiveSettings,
+    queueItemPatch,
   ]);
 
   const handleConvertAll = async () => {
     if (operation.active || items.length === 0) return;
 
-    const sig = getSettingsSignature(effectiveSettings);
+    const batchSettings: CompressionSettings = {
+      ...effectiveSettings,
+      avif: { ...effectiveSettings.avif },
+    };
+    const sig = getSettingsSignature(batchSettings);
     const staleOrPending = items.filter((it) => {
       if (it.itemKind === 'passthrough') {
         return it.status !== 'converted' || !it.convertedBlob;
@@ -2682,7 +2881,7 @@ export default function App() {
     setOperation({
       active: true,
       kind: 'converting',
-      label: `Converting (${effectiveSettings.engine.toUpperCase()}) to AVIF`,
+      label: `Converting (${batchSettings.engine.toUpperCase()}) to AVIF`,
       completed: 0,
       total,
       currentFileName,
@@ -2708,8 +2907,31 @@ export default function App() {
     }, 500);
 
     let cursor = 0;
+    const startedIds = new Set<string>();
+    const pendingById = new Map<string, ImageQueueItem>();
+    for (const t of targets) {
+      pendingById.set(t.id, t);
+    }
+    const takeNextTarget = (): ImageQueueItem | undefined => {
+      const selId = selectedIdRef.current;
+      if (selId && !startedIds.has(selId) && pendingById.has(selId)) {
+        const prioritized = pendingById.get(selId)!;
+        pendingById.delete(selId);
+        startedIds.add(selId);
+        return prioritized;
+      }
+      while (cursor < targets.length) {
+        const candidate = targets[cursor++];
+        if (!candidate || startedIds.has(candidate.id)) continue;
+        pendingById.delete(candidate.id);
+        startedIds.add(candidate.id);
+        return candidate;
+      }
+      return undefined;
+    };
+
     let lastOpUiUpdateTs = 0;
-    const workerCount = Math.min(effectiveSettings.concurrency, targets.length);
+    const workerCount = Math.min(batchSettings.concurrency, targets.length);
 
     const pushBatchProgressUi = (force = false) => {
       if (cancelBatchRef.current) return;
@@ -2731,16 +2953,20 @@ export default function App() {
     };
 
     const runWorker = async () => {
-      while (cursor < targets.length && !cancelBatchRef.current) {
-        const index = cursor++;
-        const rawTarget = targets[index];
+      while (!cancelBatchRef.current) {
+        const rawTarget = takeNextTarget();
         if (!rawTarget) break;
         const target = itemsByIdRef.current.get(rawTarget.id) ?? rawTarget;
 
         currentFileName = target.name;
         pushBatchProgressUi(false);
 
-        const res = await convertItemWithSettings(target, effectiveSettings, sig, 'batch');
+        const res = await convertItemWithSettings(
+          target,
+          batchSettings,
+          sig,
+          'batch'
+        );
         if (res && !res.errorMessage && (res.passthrough || res.blob.size > 0)) {
           verifiedSuccessIds.add(target.id);
         } else if (res?.errorMessage) {
@@ -2755,11 +2981,13 @@ export default function App() {
       }
     };
 
+    activeBatchSettingsRef.current = { settings: batchSettings, sig };
     setBatchConversionPriority(true);
     try {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     } finally {
       window.clearInterval(etaTimer);
+      activeBatchSettingsRef.current = null;
       setBatchConversionPriority(false);
     }
 
@@ -2870,7 +3098,11 @@ export default function App() {
     setIsBatchZipActive(true);
     cancelBatchRef.current = false;
 
-    const sig = getSettingsSignature(effectiveSettings);
+    const batchSettings: CompressionSettings = {
+      ...effectiveSettings,
+      avif: { ...effectiveSettings.avif },
+    };
+    const sig = getSettingsSignature(batchSettings);
 
     let zipSession: ZipStreamSession | null = null;
     try {
@@ -2970,6 +3202,8 @@ export default function App() {
 
     const handledIds = new Set<string>();
     const pendingConvertQueue: ImageQueueItem[] = [];
+    const startedZipIds = new Set<string>();
+    const pendingZipById = new Map<string, ImageQueueItem>();
     let pendingConvertCursor = 0;
     let scanCursor = 0;
     let discoveredTargetCount = 0;
@@ -2996,6 +3230,7 @@ export default function App() {
             queueZipEntry(it, it.convertedBlob, 'avif', true);
           } else {
             pendingConvertQueue.push(it);
+            pendingZipById.set(it.id, it);
             discoveredTargetCount++;
             if (!currentFileName) currentFileName = it.name;
             newlyQueuedIds.push(it.id);
@@ -3024,6 +3259,7 @@ export default function App() {
         }
 
         pendingConvertQueue.push(it);
+        pendingZipById.set(it.id, it);
         discoveredTargetCount++;
         totalPixels += Math.max(1, it.width * it.height);
         if (!currentFileName) currentFileName = it.name;
@@ -3036,6 +3272,25 @@ export default function App() {
         }
         flushPendingItemPatches();
       }
+    };
+
+    const takeNextZipTarget = (): ImageQueueItem | undefined => {
+      const selId = selectedIdRef.current;
+      if (selId && !startedZipIds.has(selId) && pendingZipById.has(selId)) {
+        const prioritized = pendingZipById.get(selId)!;
+        pendingZipById.delete(selId);
+        startedZipIds.add(selId);
+        return prioritized;
+      }
+      while (pendingConvertCursor < pendingConvertQueue.length) {
+        const candidate = pendingConvertQueue[pendingConvertCursor++];
+        pendingConvertQueue[pendingConvertCursor - 1] = undefined!;
+        if (!candidate || startedZipIds.has(candidate.id)) continue;
+        pendingZipById.delete(candidate.id);
+        startedZipIds.add(candidate.id);
+        return candidate;
+      }
+      return undefined;
     };
 
     collectNewItems();
@@ -3066,10 +3321,10 @@ export default function App() {
         active: true,
         kind: 'converting',
         label: waitingForScan
-          ? `Waiting for remaining files to load (${effectiveSettings.engine.toUpperCase()})`
+          ? `Waiting for remaining files to load (${batchSettings.engine.toUpperCase()})`
           : isScanningRef.current
-            ? `Converting & loading files (${effectiveSettings.engine.toUpperCase()})`
-            : `Converting & packing ZIP (${effectiveSettings.engine.toUpperCase()})`,
+            ? `Converting & loading files (${batchSettings.engine.toUpperCase()})`
+            : `Converting & packing ZIP (${batchSettings.engine.toUpperCase()})`,
         completed,
         total: discoveredTargetCount > 0 ? totalForBar : 0,
         currentFileName,
@@ -3242,7 +3497,7 @@ export default function App() {
       if (cancelBatchRef.current) return;
       const waiting =
         activeConvertWorkers === 0 &&
-        pendingConvertCursor >= pendingConvertQueue.length &&
+        pendingZipById.size === 0 &&
         (isScanningRef.current || activeScanPromiseRef.current !== null);
       updateConvertingOperation(waiting, true);
     }, 500);
@@ -3256,16 +3511,12 @@ export default function App() {
         scanWaitersRef.current.add(resolve);
       });
 
-    const workerCount = Math.max(1, effectiveSettings.concurrency);
+    const workerCount = Math.max(1, batchSettings.concurrency);
 
     const runWorker = async () => {
       while (!cancelBatchRef.current) {
         collectNewItems();
-        let queuedItem: ImageQueueItem | undefined;
-        if (pendingConvertCursor < pendingConvertQueue.length) {
-          queuedItem = pendingConvertQueue[pendingConvertCursor++];
-          pendingConvertQueue[pendingConvertCursor - 1] = undefined!;
-        }
+        const queuedItem = takeNextZipTarget();
         if (queuedItem) {
           // Read latest item object from itemsByIdRef so late-arriving sidecars are always included
           const target = itemsByIdRef.current.get(queuedItem.id) ?? queuedItem;
@@ -3276,7 +3527,7 @@ export default function App() {
           try {
             const res = await convertItemWithSettings(
               target,
-              effectiveSettings,
+              batchSettings,
               sig,
               'batch'
             );
@@ -3317,12 +3568,13 @@ export default function App() {
         }
 
         collectNewItems();
-        if (pendingConvertCursor >= pendingConvertQueue.length) {
+        if (pendingZipById.size === 0) {
           break;
         }
       }
     };
 
+    activeBatchSettingsRef.current = { settings: batchSettings, sig };
     setBatchConversionPriority(true);
     try {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
@@ -3336,7 +3588,7 @@ export default function App() {
           await activeScanPromiseRef.current;
         }
         collectNewItems();
-        if (pendingConvertCursor < pendingConvertQueue.length) {
+        if (pendingZipById.size > 0) {
           await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
         } else {
           break;
@@ -3345,12 +3597,13 @@ export default function App() {
 
       if (!cancelBatchRef.current) {
         collectNewItems();
-        if (pendingConvertCursor < pendingConvertQueue.length) {
+        if (pendingZipById.size > 0) {
           await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
         }
       }
     } finally {
       window.clearInterval(etaTimer);
+      activeBatchSettingsRef.current = null;
       setBatchConversionPriority(false);
     }
 
@@ -3590,7 +3843,11 @@ export default function App() {
     cancelBatchRef.current = false;
     auditBeginBatch('disk');
 
-    const sig = getSettingsSignature(effectiveSettings);
+    const batchSettings: CompressionSettings = {
+      ...effectiveSettings,
+      avif: { ...effectiveSettings.avif },
+    };
+    const sig = getSettingsSignature(batchSettings);
     const diskErrors = new Map<string, string>();
     const verifiedDiskResults = new Map<
       string,
@@ -3604,6 +3861,8 @@ export default function App() {
 
     const allTargetItems: ImageQueueItem[] = [];
     const pendingDiskQueue: ImageQueueItem[] = [];
+    const startedDiskIds = new Set<string>();
+    const pendingDiskById = new Map<string, ImageQueueItem>();
     const handledIds = new Set<string>();
     let pendingDiskCursor = 0;
     let scanCursor = 0;
@@ -3635,6 +3894,7 @@ export default function App() {
 
         allTargetItems.push(it);
         pendingDiskQueue.push(it);
+        pendingDiskById.set(it.id, it);
         discoveredTargetCount++;
         totalPixels += Math.max(1, it.width * it.height);
         if (!currentFileName) currentFileName = it.name;
@@ -3647,6 +3907,25 @@ export default function App() {
         }
         flushPendingItemPatches();
       }
+    };
+
+    const takeNextDiskTarget = (): ImageQueueItem | undefined => {
+      const selId = selectedIdRef.current;
+      if (selId && !startedDiskIds.has(selId) && pendingDiskById.has(selId)) {
+        const prioritized = pendingDiskById.get(selId)!;
+        pendingDiskById.delete(selId);
+        startedDiskIds.add(selId);
+        return prioritized;
+      }
+      while (pendingDiskCursor < pendingDiskQueue.length) {
+        const candidate = pendingDiskQueue[pendingDiskCursor++];
+        pendingDiskQueue[pendingDiskCursor - 1] = undefined!;
+        if (!candidate || startedDiskIds.has(candidate.id)) continue;
+        pendingDiskById.delete(candidate.id);
+        startedDiskIds.add(candidate.id);
+        return candidate;
+      }
+      return undefined;
     };
 
     collectNewDiskItems();
@@ -3693,9 +3972,9 @@ export default function App() {
         active: true,
         kind: 'converting',
         label: waitingForScan
-          ? `Waiting for remaining files to load (${effectiveSettings.engine.toUpperCase()})`
+          ? `Waiting for remaining files to load (${batchSettings.engine.toUpperCase()})`
           : isScanningRef.current
-            ? `Converting on disk & loading files (${effectiveSettings.engine.toUpperCase()})`
+            ? `Converting on disk & loading files (${batchSettings.engine.toUpperCase()})`
             : 'Converting & backing up originals to _converted/ (AVIF)',
         completed,
         total: discoveredTargetCount > 0 ? totalForBar : 0,
@@ -3712,7 +3991,7 @@ export default function App() {
       if (cancelBatchRef.current) return;
       const waiting =
         activeDiskWorkers === 0 &&
-        pendingDiskCursor >= pendingDiskQueue.length &&
+        pendingDiskById.size === 0 &&
         (isScanningRef.current || activeScanPromiseRef.current !== null);
       updateDiskOperation(waiting, true);
     }, 500);
@@ -3726,16 +4005,12 @@ export default function App() {
         scanWaitersRef.current.add(resolve);
       });
 
-    const workerCount = Math.max(1, effectiveSettings.concurrency);
+    const workerCount = Math.max(1, batchSettings.concurrency);
 
     const runWorker = async () => {
       while (!cancelBatchRef.current) {
         collectNewDiskItems();
-        let queuedItem: ImageQueueItem | undefined;
-        if (pendingDiskCursor < pendingDiskQueue.length) {
-          queuedItem = pendingDiskQueue[pendingDiskCursor++];
-          pendingDiskQueue[pendingDiskCursor - 1] = undefined!;
-        }
+        const queuedItem = takeNextDiskTarget();
 
         if (queuedItem) {
           const target = itemsByIdRef.current.get(queuedItem.id) ?? queuedItem;
@@ -3759,7 +4034,7 @@ export default function App() {
             } else {
               const res = await convertItemWithSettings(
                 target,
-                effectiveSettings,
+                batchSettings,
                 sig,
                 'batch'
               );
@@ -3789,7 +4064,7 @@ export default function App() {
                     relativePath: target.relativePath,
                     outputBlob: outBlob,
                     targetFormat: outFormat,
-                    collisionPolicy: effectiveSettings.diskCollisionPolicy,
+                    collisionPolicy: batchSettings.diskCollisionPolicy,
                   });
                 auditAddDiskWriteDuration(performance.now() - wStart);
                 auditRecordFirstBatchOutput();
@@ -3800,7 +4075,8 @@ export default function App() {
                   outputSize: outBlob.size,
                 });
                 const releaseLargeQueueBlob =
-                  discoveredTargetCount > 250 || itemsRef.current.length > 250;
+                  (discoveredTargetCount > 250 || itemsRef.current.length > 250) &&
+                  target.id !== selectedIdRef.current;
                 queueItemPatch(
                   target.id,
                   releaseLargeQueueBlob
@@ -3848,12 +4124,13 @@ export default function App() {
         }
 
         collectNewDiskItems();
-        if (pendingDiskCursor >= pendingDiskQueue.length) {
+        if (pendingDiskById.size === 0) {
           break;
         }
       }
     };
 
+    activeBatchSettingsRef.current = { settings: batchSettings, sig };
     setBatchConversionPriority(true);
     try {
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
@@ -3867,7 +4144,7 @@ export default function App() {
           await activeScanPromiseRef.current;
         }
         collectNewDiskItems();
-        if (pendingDiskCursor < pendingDiskQueue.length) {
+        if (pendingDiskById.size > 0) {
           await Promise.all(
             Array.from({ length: workerCount }, () => runWorker())
           );
@@ -3878,7 +4155,7 @@ export default function App() {
 
       if (!cancelBatchRef.current) {
         collectNewDiskItems();
-        if (pendingDiskCursor < pendingDiskQueue.length) {
+        if (pendingDiskById.size > 0) {
           await Promise.all(
             Array.from({ length: workerCount }, () => runWorker())
           );
@@ -3886,6 +4163,7 @@ export default function App() {
       }
     } finally {
       window.clearInterval(etaTimer);
+      activeBatchSettingsRef.current = null;
       setBatchConversionPriority(false);
     }
 
@@ -4018,7 +4296,11 @@ export default function App() {
       return;
     }
 
-    const sig = getSettingsSignature(effectiveSettings);
+    const batchSettings: CompressionSettings = {
+      ...effectiveSettings,
+      avif: { ...effectiveSettings.avif },
+    };
+    const sig = getSettingsSignature(batchSettings);
     const allItems = [...itemsRef.current];
     const pendingConvert = allItems.filter((it) => {
       if (it.itemKind === 'passthrough') {
@@ -4062,17 +4344,41 @@ export default function App() {
       });
 
       let cursor = 0;
+      const startedIds = new Set<string>();
+      const pendingById = new Map<string, ImageQueueItem>();
+      for (const p of pendingConvert) {
+        pendingById.set(p.id, p);
+      }
+      const takeNextPending = (): ImageQueueItem | undefined => {
+        const selId = selectedIdRef.current;
+        if (selId && !startedIds.has(selId) && pendingById.has(selId)) {
+          const prioritized = pendingById.get(selId)!;
+          pendingById.delete(selId);
+          startedIds.add(selId);
+          return prioritized;
+        }
+        while (cursor < pendingConvert.length) {
+          const candidate = pendingConvert[cursor++];
+          if (!candidate || startedIds.has(candidate.id)) continue;
+          pendingById.delete(candidate.id);
+          startedIds.add(candidate.id);
+          return candidate;
+        }
+        return undefined;
+      };
+
       const workerCount = Math.min(
-        effectiveSettings.concurrency,
+        batchSettings.concurrency,
         pendingConvert.length
       );
       const runConvert = async () => {
-        while (cursor < pendingConvert.length && !cancelBatchRef.current) {
-          const item = pendingConvert[cursor++];
+        while (!cancelBatchRef.current) {
+          const item = takeNextPending();
+          if (!item) break;
           const latest = itemsByIdRef.current.get(item.id) ?? item;
           const res = await convertItemWithSettings(
             latest,
-            effectiveSettings,
+            batchSettings,
             sig,
             'batch'
           );
@@ -4093,12 +4399,14 @@ export default function App() {
         }
       };
 
+      activeBatchSettingsRef.current = { settings: batchSettings, sig };
       setBatchConversionPriority(true);
       try {
         await Promise.all(
           Array.from({ length: workerCount }, () => runConvert())
         );
       } finally {
+        activeBatchSettingsRef.current = null;
         setBatchConversionPriority(false);
       }
       flushPendingItemPatches();
@@ -4473,7 +4781,8 @@ export default function App() {
               return next;
             })
           }
-          onSelect={(id) => setSelectedId(id)}
+          onSelect={handleSelectItem}
+          onUserScroll={handleUserQueueScroll}
           onVisibleRangeChange={handleEnsureThumbnailsForRange}
           onThumbnailSizeChange={(thumbnailSize) =>
             setSettings((prev) => ({ ...prev, thumbnailSize }))
@@ -4498,11 +4807,18 @@ export default function App() {
 
         <SideBySideComparator
           item={selectedItem}
-          isBusy={operation.active}
           splitDirection={settings.splitDirection}
-          onSplitDirectionChange={(splitDirection) =>
-            setSettings((prev) => ({ ...prev, splitDirection }))
-          }
+          onSplitDirectionChange={(splitDirection) => {
+            if (
+              isScanningRef.current ||
+              isOperationActiveRef.current ||
+              isBatchZipActiveRef.current ||
+              isBatchDiskActiveRef.current
+            ) {
+              notifyUserInteraction('preview', 350);
+            }
+            setSettings((prev) => ({ ...prev, splitDirection }));
+          }}
           onConvertSingle={handleConvertSingle}
           onDownloadOne={handleDownloadOne}
           onOpenMetadata={() => setMetadataModalOpen(true)}
