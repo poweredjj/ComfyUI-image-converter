@@ -1129,6 +1129,191 @@ export function buildShortBackupFileName(
   return candidate.length < originalFileName.length ? candidate : null;
 }
 
+export const MIN_WINDOWS_DRIVE_PREFIX_LEN = 3; // e.g. "V:\"
+export const TIGHT_PARENT_BUDGET_THRESHOLD = 24; // warn if <24 chars left for parent folders (e.g. "V:\_do konwersji\" is 17 chars)
+
+export interface PathLengthExample {
+  relativePath: string;
+  originalFileName: string;
+  shortenedBackupFileName: string | null;
+  shortenedBackupPath: string | null;
+  origLen: number;
+  backupLen: number;
+  backupWithSwapLen: number;
+  shortenedBackupLen: number | null;
+  outLen: number;
+  outWithSwapLen: number;
+  maxParentCharsForOutput: number;
+  maxParentCharsForBackup: number;
+  exceedsBackupEvenAtRoot: boolean;
+  exceedsOutputEvenAtRoot: boolean;
+  unreadableDuringScan?: boolean;
+  size?: number;
+}
+
+export interface PathLengthSummary {
+  totalChecked: number;
+  flaggedCount: number;
+  exceedsBackupEvenAtRootCount: number;
+  exceedsOutputEvenAtRootCount: number;
+  unreadableCount: number;
+  maxRelativeLength: number;
+  minParentBudgetForOutput: number;
+  minParentBudgetForBackup: number;
+  examples: PathLengthExample[];
+}
+
+export interface PathLengthCollector {
+  totalChecked: number;
+  flaggedCount: number;
+  exceedsBackupEvenAtRootCount: number;
+  exceedsOutputEvenAtRootCount: number;
+  unreadableCount: number;
+  maxRelativeLength: number;
+  minParentBudgetForOutput: number;
+  minParentBudgetForBackup: number;
+  examples: PathLengthExample[];
+  seenExamplePaths: Set<string>;
+  maxExamples: number;
+  targetFormat: TargetFormat;
+}
+
+export function createPathLengthCollector(options?: {
+  targetFormat?: TargetFormat;
+  maxExamples?: number;
+}): PathLengthCollector {
+  return {
+    totalChecked: 0,
+    flaggedCount: 0,
+    exceedsBackupEvenAtRootCount: 0,
+    exceedsOutputEvenAtRootCount: 0,
+    unreadableCount: 0,
+    maxRelativeLength: 0,
+    minParentBudgetForOutput: Infinity,
+    minParentBudgetForBackup: Infinity,
+    examples: [],
+    seenExamplePaths: new Set<string>(),
+    maxExamples: options?.maxExamples ?? 5,
+    targetFormat: options?.targetFormat ?? 'avif',
+  };
+}
+
+export function recordPathForLimitCheck(
+  collector: PathLengthCollector,
+  rawRelativePath: string,
+  options?: {
+    fileName?: string;
+    size?: number;
+    unreadableDuringScan?: boolean;
+    diskAccessMode?: boolean;
+  }
+): void {
+  const cleanRel = normalizeRelativePath(rawRelativePath);
+  if (!cleanRel) return;
+
+  const dedupKey = cleanRel.toLowerCase();
+  const fileName = options?.fileName || getFileNameFromPath(cleanRel);
+  const parentDir = getParentDirectory(cleanRel);
+  const origLen = cleanRel.length;
+  const outPath = replaceExtension(cleanRel, collector.targetFormat);
+  const outLen = outPath.length;
+  const outWithSwapLen = outLen + CHROME_CRSWAP_SUFFIX_LEN;
+  const backupLen = origLen + CONVERTED_DIR_OVERHEAD;
+  const backupWithSwapLen = backupLen + CHROME_CRSWAP_SUFFIX_LEN;
+
+  const maxParentCharsForOutput = WINDOWS_MAX_USABLE_PATH - outWithSwapLen;
+  const maxParentCharsForBackup = WINDOWS_MAX_USABLE_PATH - backupWithSwapLen;
+  const exceedsOutputEvenAtRoot =
+    MIN_WINDOWS_DRIVE_PREFIX_LEN + outWithSwapLen > WINDOWS_MAX_USABLE_PATH;
+  const exceedsBackupEvenAtRoot =
+    MIN_WINDOWS_DRIVE_PREFIX_LEN + backupWithSwapLen > WINDOWS_MAX_USABLE_PATH;
+  const diskMode = options?.diskAccessMode ?? true;
+  const tightParentBudget = diskMode
+    ? maxParentCharsForBackup < TIGHT_PARENT_BUDGET_THRESHOLD
+    : maxParentCharsForOutput < TIGHT_PARENT_BUDGET_THRESHOLD;
+  const flagged =
+    Boolean(options?.unreadableDuringScan) ||
+    exceedsOutputEvenAtRoot ||
+    exceedsBackupEvenAtRoot ||
+    tightParentBudget;
+
+  collector.totalChecked++;
+  if (origLen > collector.maxRelativeLength) {
+    collector.maxRelativeLength = origLen;
+  }
+  if (!flagged) return;
+
+  collector.flaggedCount++;
+  if (options?.unreadableDuringScan) {
+    collector.unreadableCount++;
+  }
+  if (exceedsBackupEvenAtRoot) {
+    collector.exceedsBackupEvenAtRootCount++;
+  }
+  if (exceedsOutputEvenAtRoot) {
+    collector.exceedsOutputEvenAtRootCount++;
+  }
+  if (maxParentCharsForOutput < collector.minParentBudgetForOutput) {
+    collector.minParentBudgetForOutput = maxParentCharsForOutput;
+  }
+  if (maxParentCharsForBackup < collector.minParentBudgetForBackup) {
+    collector.minParentBudgetForBackup = maxParentCharsForBackup;
+  }
+
+  if (
+    collector.examples.length < collector.maxExamples &&
+    !collector.seenExamplePaths.has(dedupKey)
+  ) {
+    collector.seenExamplePaths.add(dedupKey);
+    const shortenedBackupFileName = buildShortBackupFileName(fileName);
+    const shortenedBackupPath = shortenedBackupFileName
+      ? parentDir
+        ? `${parentDir}/_converted/${shortenedBackupFileName}`
+        : `_converted/${shortenedBackupFileName}`
+      : null;
+    collector.examples.push({
+      relativePath: cleanRel,
+      originalFileName: fileName,
+      shortenedBackupFileName,
+      shortenedBackupPath,
+      origLen,
+      backupLen,
+      backupWithSwapLen,
+      shortenedBackupLen: shortenedBackupPath
+        ? shortenedBackupPath.length
+        : null,
+      outLen,
+      outWithSwapLen,
+      maxParentCharsForOutput,
+      maxParentCharsForBackup,
+      exceedsBackupEvenAtRoot,
+      exceedsOutputEvenAtRoot,
+      unreadableDuringScan: options?.unreadableDuringScan,
+      size: options?.size,
+    });
+  }
+}
+
+export function finalizePathLengthCheck(
+  collector: PathLengthCollector
+): PathLengthSummary {
+  return {
+    totalChecked: collector.totalChecked,
+    flaggedCount: collector.flaggedCount,
+    exceedsBackupEvenAtRootCount: collector.exceedsBackupEvenAtRootCount,
+    exceedsOutputEvenAtRootCount: collector.exceedsOutputEvenAtRootCount,
+    unreadableCount: collector.unreadableCount,
+    maxRelativeLength: collector.maxRelativeLength,
+    minParentBudgetForOutput: Number.isFinite(collector.minParentBudgetForOutput)
+      ? collector.minParentBudgetForOutput
+      : WINDOWS_MAX_USABLE_PATH,
+    minParentBudgetForBackup: Number.isFinite(collector.minParentBudgetForBackup)
+      ? collector.minParentBudgetForBackup
+      : WINDOWS_MAX_USABLE_PATH,
+    examples: collector.examples,
+  };
+}
+
 const manifestWriteLocks = new Map<string, Promise<void>>();
 
 function runSerializedForDirKey(

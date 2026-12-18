@@ -27,6 +27,7 @@ export interface NoticeReportState {
   subtitle: string;
   summary?: ConversionSummaryStats;
   items: ReportListItem[];
+  footerText?: string;
 }
 
 interface ReportModalProps {
@@ -84,7 +85,11 @@ export const ReportModal: React.FC<ReportModalProps> = ({ report, onClose }) => 
     if (report.items.length > 0) {
       const lines = report.items.map((it, idx) => {
         const sizeStr = it.size !== undefined ? ` (${formatBytes(it.size)})` : '';
-        return `${idx + 1}. ${it.path}${sizeStr} — ${it.detail}`;
+        const renameStr =
+          it.renameFrom && it.renameTo
+            ? `\n   Original: ${it.renameFrom}\n   Shortened backup (_converted/): ${it.renameTo}`
+            : '';
+        return `${idx + 1}. ${it.path}${sizeStr} — ${it.detail}${renameStr}`;
       });
       sections.push(lines.join('\n'));
     }
@@ -274,6 +279,26 @@ export const ReportModal: React.FC<ReportModalProps> = ({ report, onClose }) => 
                   >
                     {item.detail}
                   </div>
+                  {item.renameFrom && item.renameTo && (
+                    <div className="mt-1.5 rounded border border-[#252B36] bg-[#11151C] px-2.5 py-1.5 space-y-1 text-[11px] font-mono select-text">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <span className="text-[#8E97A4] shrink-0 w-16">
+                          Original
+                        </span>
+                        <span className="text-[#CBD5E1] break-all min-w-0">
+                          {item.renameFrom}
+                        </span>
+                      </div>
+                      <div className="flex items-start gap-2 min-w-0">
+                        <span className="text-[#34D399] shrink-0 w-16">
+                          Backup →
+                        </span>
+                        <span className="text-[#6EE7B7] break-all min-w-0">
+                          {item.renameTo}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 {item.size !== undefined && (
                   <span className="text-[11px] font-mono text-[#6B7482] shrink-0 pt-0.5">
@@ -288,11 +313,12 @@ export const ReportModal: React.FC<ReportModalProps> = ({ report, onClose }) => 
         {/* Footer Actions */}
         <div className="px-5 py-3 border-t border-[#262C36] bg-[#101318] flex items-center justify-between gap-3 shrink-0">
           <span className="text-xs font-mono text-[#8E97A4]">
-            {report.items.length > 0
-              ? `${report.items.length} ${report.items.length === 1 ? 'issue' : 'issues'} listed`
-              : s
-                ? 'All operations verified cleanly'
-                : ''}
+            {report.footerText ??
+              (report.items.length > 0
+                ? `${report.items.length} ${report.items.length === 1 ? 'issue' : 'issues'} listed`
+                : s
+                  ? 'All operations verified cleanly'
+                  : '')}
           </span>
           <div className="flex items-center gap-2">
             <button

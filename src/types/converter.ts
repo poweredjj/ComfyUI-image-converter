@@ -129,6 +129,8 @@ export interface ReportListItem {
   path: string;
   detail: string;
   size?: number;
+  renameFrom?: string;
+  renameTo?: string;
 }
 
 export interface ImageQueueItem {

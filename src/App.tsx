@@ -28,12 +28,14 @@ import {
   addSidecarRecordToIndex,
   captureDataTransferSnapshot,
   type CapturedDataTransferSnapshot,
+  createPathLengthCollector,
   createSidecarIndex,
   type DiscoveredFile,
   type DiskScanError,
   ensureDirectoryPermission,
   exportBlobToFolderTree,
   extractDropDirectoryHandles,
+  finalizePathLengthCheck,
   findSidecarsFromIndex,
   formatDiskAccessError,
   getParentDirectory,
@@ -42,8 +44,11 @@ import {
   isUnderConvertedDirectory,
   normalizeRelativePath,
   parseSidecarRecord,
+  type PathLengthCollector,
+  type PathLengthSummary,
   pickDirectoryHandle,
   queryDirectoryPermissionState,
+  recordPathForLimitCheck,
   replaceExtension,
   scanCapturedDataTransfer,
   type ScanDiagnostics,
@@ -147,6 +152,112 @@ interface DropNotice {
   showAddFolderButton?: boolean;
   showOpenNewTabLink?: boolean;
   showGrantDiskAccessButton?: boolean;
+  showPathReportButton?: boolean;
+}
+
+function isScanErrorPathTooLong(detail: string): boolean {
+  const lower = detail.toLowerCase();
+  return (
+    lower.includes('notfounderror') ||
+    lower.includes('max_path') ||
+    lower.includes('enametoolong') ||
+    lower.includes('path too long')
+  );
+}
+
+function buildPathLengthReport(
+  summary: PathLengthSummary,
+  options: { diskAccessMode: boolean }
+): NoticeReportState | null {
+  if (summary.flaggedCount === 0) return null;
+
+  const isCritical =
+    summary.unreadableCount > 0 || summary.exceedsOutputEvenAtRootCount > 0;
+  const count = summary.flaggedCount;
+  const noun = count === 1 ? 'File' : 'Files';
+
+  const title =
+    summary.unreadableCount > 0
+      ? `Path Length Limit Exceeded (${count} ${noun})`
+      : summary.exceedsOutputEvenAtRootCount > 0 ||
+          summary.exceedsBackupEvenAtRootCount > 0
+        ? `Paths Exceed Windows 259-Char Limit (${count} ${noun})`
+        : `Long Paths Near Windows Limit (${count} ${noun})`;
+
+  const subtitleParts: string[] = [
+    `Longest relative path: ${summary.maxRelativeLength} chars (Windows MAX_PATH is 259 chars; _converted/ adds +11 and Chrome .crswap adds +7).`,
+  ];
+
+  if (summary.unreadableCount > 0) {
+    subtitleParts.push(
+      `${summary.unreadableCount} file(s) could not be read by the browser because the full path exceeded 259 chars.`
+    );
+  }
+
+  subtitleParts.push(
+    options.diskAccessMode
+      ? 'Original backup filenames inside _converted/ will be automatically shortened (full original names are saved in _converted/_backup_names.txt). Output .avif filenames stay unchanged so matching sidecars remain linked.'
+      : 'If you later use Disk Access (in-place _converted/ backups), backup filenames inside _converted/ will be automatically shortened (mapped in _converted/_backup_names.txt). Output .avif filenames stay unchanged.'
+  );
+
+  if (summary.exceedsOutputEvenAtRootCount > 0) {
+    subtitleParts.push(
+      `${summary.exceedsOutputEvenAtRootCount} output .avif file(s) exceed 259 chars (incl. .crswap) even from a drive root — shorten their filenames/subfolders or enable Windows LongPathsEnabled.`
+    );
+  } else if (summary.minParentBudgetForOutput <= 20) {
+    const safeBudget = Math.max(0, summary.minParentBudgetForOutput);
+    subtitleParts.push(
+      `Keep parent folders before this root folder to <= ${safeBudget} char(s) (e.g. V:\\) so .avif writes succeed.`
+    );
+  }
+
+  const items: ReportListItem[] = summary.examples.map((ex) => {
+    const parts: string[] = [];
+    if (ex.unreadableDuringScan) {
+      parts.push('Unreadable during scan (MAX_PATH)');
+    } else if (ex.exceedsOutputEvenAtRoot) {
+      parts.push('Output .avif + .crswap exceeds 259 even at drive root');
+    } else if (ex.exceedsBackupEvenAtRoot) {
+      parts.push('Full _converted/ backup + .crswap exceeds 259 even at drive root');
+    } else {
+      parts.push(
+        `Max parent prefix: ${Math.max(0, ex.maxParentCharsForBackup)} chars for full backup (${Math.max(0, ex.maxParentCharsForOutput)} chars for .avif)`
+      );
+    }
+
+    parts.push(`Path ${ex.origLen} chars`);
+    if (ex.shortenedBackupFileName && ex.shortenedBackupLen !== null) {
+      parts.push(
+        `_converted/ backup: ${ex.backupLen} → ${ex.shortenedBackupLen} chars (filename ${ex.originalFileName.length} → ${ex.shortenedBackupFileName.length} chars)`
+      );
+    } else {
+      parts.push(
+        `Backup filename cannot be shortened further (deep subfolder path)`
+      );
+    }
+
+    return {
+      path: ex.relativePath,
+      size: ex.size,
+      detail: parts.join(' · '),
+      renameFrom: ex.shortenedBackupFileName ? ex.originalFileName : undefined,
+      renameTo: ex.shortenedBackupFileName ?? undefined,
+    };
+  });
+
+  const shown = summary.examples.length;
+  const footerText =
+    count > shown
+      ? `Showing first ${shown} of ${count} affected ${noun.toLowerCase()}`
+      : `${count} affected ${noun.toLowerCase()}`;
+
+  return {
+    variant: isCritical ? 'verification-error' : 'skipped',
+    title,
+    subtitle: subtitleParts.join(' '),
+    items,
+    footerText,
+  };
 }
 
 function buildEmptyDropNotice(
@@ -317,6 +428,8 @@ export default function App() {
   const [isGlobalDragging, setIsGlobalDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState<DropNotice | null>(null);
   const [reportModal, setReportModal] = useState<NoticeReportState | null>(null);
+  const [pathWarningReport, setPathWarningReport] =
+    useState<NoticeReportState | null>(null);
   const [leftPanelCollapsed, setLeftPanelCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('comfy-panel-left-collapsed') === '1';
@@ -796,7 +909,8 @@ export default function App() {
         pushTextFile: (discovered: DiscoveredFile) => void,
         pushUnsupportedFile: (discovered: DiscoveredFile) => void,
         signal: AbortSignal
-      ) => Promise<unknown>
+      ) => Promise<unknown>,
+      ingestOptions?: { pathCollector?: PathLengthCollector; diskAccessMode?: boolean }
     ) => {
       const ingestStartTs = performance.now();
       const abortController = new AbortController();
@@ -826,6 +940,11 @@ export default function App() {
       const batchTextRaw: DiscoveredFile[] = [];
       const readErrors: string[] = [];
       const readErrorItems: ReportListItem[] = [];
+      const pathCollector =
+        ingestOptions?.pathCollector ??
+        createPathLengthCollector({ targetFormat: 'avif', maxExamples: 5 });
+      const checkDiskAccessMode =
+        ingestOptions?.diskAccessMode ?? diskAccessOnDropRef.current;
       let discoveredCount = 0;
       let inspectedCount = 0;
       let addedCount = 0;
@@ -1031,6 +1150,15 @@ export default function App() {
               (discovered) => {
                 if (abortController.signal.aborted) return;
                 discoveredCount++;
+                recordPathForLimitCheck(
+                  pathCollector,
+                  discovered.relativePath || discovered.file.name,
+                  {
+                    fileName: discovered.file.name,
+                    size: discovered.file.size,
+                    diskAccessMode: checkDiskAccessMode,
+                  }
+                );
                 pendingQueue.push(discovered);
                 if (!lastFileName) lastFileName = discovered.file.name;
                 pumpInspectors();
@@ -1296,6 +1424,7 @@ export default function App() {
           readErrors,
           readErrorItems,
           skippedUnsupported,
+          pathLengthSummary: finalizePathLengthCheck(pathCollector),
         };
       };
 
@@ -1522,23 +1651,76 @@ export default function App() {
     const combinedIssues = [...scanErrors, ...readErrorItems];
     registerDiskScanIssues(combinedIssues);
 
+    const grantPathCollector = createPathLengthCollector({
+      targetFormat: 'avif',
+      maxExamples: 5,
+    });
+    for (const err of scanErrors) {
+      if (isScanErrorPathTooLong(err.detail)) {
+        recordPathForLimitCheck(grantPathCollector, err.path, {
+          unreadableDuringScan: true,
+          diskAccessMode: true,
+        });
+      }
+    }
+    for (const it of upgradedItems) {
+      if (it.itemKind === 'passthrough') continue;
+      recordPathForLimitCheck(
+        grantPathCollector,
+        it.relativePath || it.name,
+        {
+          fileName: it.name,
+          size: it.sourceSize,
+          diskAccessMode: true,
+        }
+      );
+    }
+    const grantPathReport = buildPathLengthReport(
+      finalizePathLengthCheck(grantPathCollector),
+      { diskAccessMode: true }
+    );
+    setPathWarningReport(grantPathReport);
+
     if (combinedIssues.length > 0) {
       setDropNotice({
         title: `Linked "${granted[0].name}" with ${combinedIssues.length} unreadable path/lock issue${combinedIssues.length === 1 ? '' : 's'}`,
-        message:
-          'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will appear in the end-of-conversion report.',
+        message: grantPathReport
+          ? 'Long paths exceeded Windows MAX_PATH. Backup filenames in _converted/ will be shortened automatically; open the path examples for before/after names.'
+          : 'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will appear in the end-of-conversion report.',
         details: combinedIssues
           .slice(0, 3)
           .map((e) => `${e.path}: ${e.detail}`)
           .join(' | '),
+        showPathReportButton: Boolean(grantPathReport),
       });
+      if (grantPathReport) {
+        setReportModal(grantPathReport);
+      }
     } else if (remaining.length > 0) {
       setDropNotice({
         title: `Linked "${granted[0].name}", ${remaining.length} folder(s) still need permission`,
-        message:
-          'Click "Grant Disk Access" to authorize the remaining dropped folder(s).',
+        message: grantPathReport
+          ? 'Click "Grant Disk Access" to authorize the remaining dropped folder(s). Some paths are near Windows MAX_PATH — backup names in _converted/ will be shortened.'
+          : 'Click "Grant Disk Access" to authorize the remaining dropped folder(s).',
         showGrantDiskAccessButton: true,
+        showPathReportButton: Boolean(grantPathReport),
       });
+      if (grantPathReport) {
+        setReportModal(grantPathReport);
+      }
+    } else if (grantPathReport) {
+      const sample = grantPathReport.items[0];
+      setDropNotice({
+        title: grantPathReport.title,
+        message:
+          'Backup filenames inside _converted/ will be automatically shortened (mapped in _converted/_backup_names.txt). Click "View Examples" to see before/after names.',
+        details:
+          sample?.renameFrom && sample?.renameTo
+            ? `Example: ${sample.renameFrom} → ${sample.renameTo}`
+            : sample?.path,
+        showPathReportButton: true,
+      });
+      setReportModal(grantPathReport);
     } else {
       setDropNotice(null);
     }
@@ -1707,6 +1889,62 @@ export default function App() {
         ];
         registerDiskScanIssues(combinedDiskIssues);
 
+        const diskPathCollector = createPathLengthCollector({
+          targetFormat: 'avif',
+          maxExamples: 5,
+        });
+        for (const err of scanErrors) {
+          if (isScanErrorPathTooLong(err.detail)) {
+            recordPathForLimitCheck(diskPathCollector, err.path, {
+              unreadableDuringScan: true,
+              diskAccessMode: true,
+            });
+          }
+        }
+        for (const ex of ingestResult.pathLengthSummary.examples) {
+          recordPathForLimitCheck(diskPathCollector, ex.relativePath, {
+            fileName: ex.originalFileName,
+            size: ex.size,
+            diskAccessMode: true,
+          });
+        }
+        const mergedDiskPathSummary = finalizePathLengthCheck(diskPathCollector);
+        const totalFlagged =
+          ingestResult.pathLengthSummary.flaggedCount +
+          scanErrors.filter((e) => isScanErrorPathTooLong(e.detail)).length;
+        const diskPathReport = buildPathLengthReport(
+          {
+            ...mergedDiskPathSummary,
+            flaggedCount: Math.max(mergedDiskPathSummary.flaggedCount, totalFlagged),
+            unreadableCount: Math.max(
+              mergedDiskPathSummary.unreadableCount,
+              ingestResult.pathLengthSummary.unreadableCount
+            ),
+            exceedsBackupEvenAtRootCount: Math.max(
+              mergedDiskPathSummary.exceedsBackupEvenAtRootCount,
+              ingestResult.pathLengthSummary.exceedsBackupEvenAtRootCount
+            ),
+            exceedsOutputEvenAtRootCount: Math.max(
+              mergedDiskPathSummary.exceedsOutputEvenAtRootCount,
+              ingestResult.pathLengthSummary.exceedsOutputEvenAtRootCount
+            ),
+            maxRelativeLength: Math.max(
+              mergedDiskPathSummary.maxRelativeLength,
+              ingestResult.pathLengthSummary.maxRelativeLength
+            ),
+            minParentBudgetForOutput: Math.min(
+              mergedDiskPathSummary.minParentBudgetForOutput,
+              ingestResult.pathLengthSummary.minParentBudgetForOutput
+            ),
+            minParentBudgetForBackup: Math.min(
+              mergedDiskPathSummary.minParentBudgetForBackup,
+              ingestResult.pathLengthSummary.minParentBudgetForBackup
+            ),
+          },
+          { diskAccessMode: true }
+        );
+        setPathWarningReport(diskPathReport);
+
         if (ingestResult.skippedUnsupported.length > 0) {
           const count = ingestResult.skippedUnsupported.length;
           setReportModal({
@@ -1728,20 +1966,24 @@ export default function App() {
           if (combinedDiskIssues.length > 0) {
             setDropNotice({
               title: `Failed to read files in "${grantedDiskFolders[0].name}" (${combinedDiskIssues.length} error${combinedDiskIssues.length === 1 ? '' : 's'})`,
-              message:
-                'Windows path length (>260 chars), file locks, or permissions prevented reading the folder contents. See the error report for details.',
+              message: diskPathReport
+                ? 'Windows path length (>259 chars) prevented reading files. Click "View Examples" to see affected paths and shortened backup names.'
+                : 'Windows path length (>260 chars), file locks, or permissions prevented reading the folder contents. See the error report for details.',
               details: combinedDiskIssues
                 .slice(0, 3)
                 .map((e) => `${e.path}: ${e.detail}`)
                 .join(' | '),
+              showPathReportButton: Boolean(diskPathReport),
             });
-            setReportModal({
-              variant: 'verification-error',
-              title: `Disk Folder Scan Errors (${combinedDiskIssues.length})`,
-              subtitle:
-                'These folders or files could not be accessed (e.g. Windows MAX_PATH, locked files, or permissions).',
-              items: combinedDiskIssues,
-            });
+            setReportModal(
+              diskPathReport ?? {
+                variant: 'verification-error',
+                title: `Disk Folder Scan Errors (${combinedDiskIssues.length})`,
+                subtitle:
+                  'These folders or files could not be accessed (e.g. Windows MAX_PATH, locked files, or permissions).',
+                items: combinedDiskIssues,
+              }
+            );
           } else if (skippedAvifCount > 0) {
             setDropNotice({
               title: `Skipped ${skippedAvifCount} existing .avif file(s) in "${grantedDiskFolders[0].name}"`,
@@ -1760,15 +2002,40 @@ export default function App() {
             });
           }
         } else if (combinedDiskIssues.length > 0) {
+          const sample = diskPathReport?.items[0];
           setDropNotice({
             title: `Linked "${grantedDiskFolders[0].name}" (${totalLoaded} loaded, ${combinedDiskIssues.length} unreadable)`,
-            message:
-              'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will be included in the end-of-conversion error report.',
-            details: combinedDiskIssues
-              .slice(0, 3)
-              .map((e) => `${e.path}: ${e.detail}`)
-              .join(' | '),
+            message: diskPathReport
+              ? 'Paths exceeded Windows 259-char limit. Backup filenames in _converted/ will be automatically shortened — click "View Examples" for before/after names.'
+              : 'Some files or folders could not be read (Windows path limits, locked files, or permissions). They will be included in the end-of-conversion error report.',
+            details:
+              sample?.renameFrom && sample?.renameTo
+                ? `Example: ${sample.renameFrom} → ${sample.renameTo}`
+                : combinedDiskIssues
+                    .slice(0, 3)
+                    .map((e) => `${e.path}: ${e.detail}`)
+                    .join(' | '),
+            showPathReportButton: Boolean(diskPathReport),
           });
+          if (diskPathReport && ingestResult.skippedUnsupported.length === 0) {
+            setReportModal(diskPathReport);
+          }
+        } else if (diskPathReport) {
+          const sample = diskPathReport.items[0];
+          setDropNotice({
+            title: diskPathReport.title,
+            message:
+              'Backup filenames inside _converted/ will be automatically shortened (mapped in _converted/_backup_names.txt). Click "View Examples" to see before/after names.',
+            details:
+              sample?.renameFrom && sample?.renameTo
+                ? `Example: ${sample.renameFrom} → ${sample.renameTo}`
+                : sample?.path,
+            showGrantDiskAccessButton: ungrantedDiskFolders.length > 0,
+            showPathReportButton: true,
+          });
+          if (ingestResult.skippedUnsupported.length === 0) {
+            setReportModal(diskPathReport);
+          }
         } else if (ungrantedDiskFolders.length > 0) {
           setDropNotice({
             title: `Linked "${grantedDiskFolders[0].name}", ${ungrantedDiskFolders.length} folder(s) need permission`,
@@ -1821,6 +2088,12 @@ export default function App() {
         });
       }
 
+      const dropPathReport = buildPathLengthReport(
+        ingestResult.pathLengthSummary,
+        { diskAccessMode: diskAccessOnDropRef.current }
+      );
+      setPathWarningReport(dropPathReport);
+
       const totalLoaded =
         ingestResult.addedCount + ingestResult.passthroughAddedCount;
       const finalDiag = diagnostics as ScanDiagnostics | null;
@@ -1835,10 +2108,31 @@ export default function App() {
                 : `Grant Disk Access for ${ungrantedDiskFolders.length} Dropped Folders`,
             message: embedded
               ? 'Files were loaded in read-only mode because embedded preview iframes block folder write permission. Open in New Tab to enable Convert in Place (_converted).'
-              : 'Files were loaded in read-only mode. Click "Grant Disk Access" to let the browser prompt for write access on the dropped folder.',
+              : dropPathReport
+                ? 'Files loaded in read-only mode. Long paths were also detected — click "View Examples" to see shortened _converted/ backup names.'
+                : 'Files were loaded in read-only mode. Click "Grant Disk Access" to let the browser prompt for write access on the dropped folder.',
             showOpenNewTabLink: embedded,
             showGrantDiskAccessButton: !embedded,
+            showPathReportButton: Boolean(dropPathReport),
           });
+          if (dropPathReport && ingestResult.skippedUnsupported.length === 0) {
+            setReportModal(dropPathReport);
+          }
+        } else if (dropPathReport) {
+          const sample = dropPathReport.items[0];
+          setDropNotice({
+            title: dropPathReport.title,
+            message:
+              'Backup filenames inside _converted/ will be automatically shortened (mapped in _converted/_backup_names.txt). Click "View Examples" to see before/after names.',
+            details:
+              sample?.renameFrom && sample?.renameTo
+                ? `Example: ${sample.renameFrom} → ${sample.renameTo}`
+                : sample?.path,
+            showPathReportButton: true,
+          });
+          if (ingestResult.skippedUnsupported.length === 0) {
+            setReportModal(dropPathReport);
+          }
         } else if (ingestResult.readErrors.length > 0) {
           setDropNotice({
             title: `Loaded ${totalLoaded} file(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
@@ -1949,10 +2243,31 @@ export default function App() {
           });
         }
 
+        const pickPathReport = buildPathLengthReport(
+          ingestResult.pathLengthSummary,
+          { diskAccessMode: diskAccessOnDropRef.current }
+        );
+        setPathWarningReport(pickPathReport);
+
         const totalLoaded =
           ingestResult.addedCount + ingestResult.passthroughAddedCount;
         if (totalLoaded > 0) {
-          if (ingestResult.readErrors.length > 0) {
+          if (pickPathReport) {
+            const sample = pickPathReport.items[0];
+            setDropNotice({
+              title: pickPathReport.title,
+              message:
+                'Backup filenames inside _converted/ will be automatically shortened (mapped in _converted/_backup_names.txt). Click "View Examples" to see before/after names.',
+              details:
+                sample?.renameFrom && sample?.renameTo
+                  ? `Example: ${sample.renameFrom} → ${sample.renameTo}`
+                  : sample?.path,
+              showPathReportButton: true,
+            });
+            if (ingestResult.skippedUnsupported.length === 0) {
+              setReportModal(pickPathReport);
+            }
+          } else if (ingestResult.readErrors.length > 0) {
             setDropNotice({
               title: `Loaded ${totalLoaded} file(s), skipped ${ingestResult.readErrors.length} unreadable file(s)`,
               message:
@@ -2040,6 +2355,7 @@ export default function App() {
     setLinkedDiskFolderName(null);
     setDropNotice(null);
     setReportModal(null);
+    setPathWarningReport(null);
     for (const item of itemsRef.current) {
       revokeItemObjectUrls(item);
     }
@@ -4695,6 +5011,16 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0 mt-0.5">
+            {dropNotice.showPathReportButton && pathWarningReport && (
+              <button
+                type="button"
+                onClick={() => setReportModal(pathWarningReport)}
+                className="px-2.5 py-1 text-xs font-medium text-[#0C0E12] bg-[#F59E0B] hover:bg-[#FBBF24] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                View Examples
+              </button>
+            )}
             {dropNotice.showGrantDiskAccessButton && (
               <button
                 type="button"
