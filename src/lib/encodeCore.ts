@@ -913,6 +913,12 @@ async function encodeCanvasWithWebCodecsAv1(
     return null;
   }
 
+  // Hardware AV1 / 4:2:0 WebCodecs encoders frequently reject or stall in flush()
+  // on odd dimensions (e.g. 1477x1965). Fall back directly to libaom instead.
+  if (width % 2 !== 0 || height % 2 !== 0) {
+    return null;
+  }
+
   const pixels = width * height;
   const levelIdx = pixels <= 921_600 ? 4 : pixels <= 2_228_224 ? 8 : 12;
   const levelHex = levelIdx === 4 ? '04' : levelIdx === 8 ? '08' : '12';
@@ -1021,7 +1027,20 @@ async function encodeCanvasWithWebCodecsAv1(
         : { keyFrame: true };
 
     encoder.encode(frame, encodeOptions);
-    await encoder.flush();
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        encoder.flush(),
+        new Promise<never>((_, reject) => {
+          flushTimer = setTimeout(
+            () => reject(new Error('WebCodecs AV1 flush timed out')),
+            15_000
+          );
+        }),
+      ]);
+    } finally {
+      if (flushTimer !== undefined) clearTimeout(flushTimer);
+    }
 
     if (encodeError || !encodedBytes) {
       return null;
@@ -1162,7 +1181,10 @@ async function encodeViaCanvasFallback(
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-const MAX_AVIF_SPEED = 0; // Maximum encoder effort (10/10) for highest quality/compression
+// Default libaom effort: speed 6 matches @jsquash/avif's default and avoids the
+// severe RD-search cliff at speed <= 5 (on 1477x1965: speed 6 ~5s vs speed 4 ~57s,
+// speed 2 ~167s, speed 0 5-10+ min for <5% smaller output).
+const DEFAULT_AVIF_SPEED = 6;
 
 export async function encodeRawImageDataCore(
   imageData: ImageData,
@@ -1173,7 +1195,7 @@ export async function encodeRawImageDataCore(
   try {
     const buffer = await encodeAvif(imageData, {
       quality: mappedQuality,
-      speed: speedOverride ?? MAX_AVIF_SPEED,
+      speed: speedOverride ?? DEFAULT_AVIF_SPEED,
       subsample: settings.avif.subsample === '444' ? 3 : 1,
       lossless: false,
       bitDepth: 8,
@@ -1253,7 +1275,7 @@ async function encodeIsolatedCanvas(
     height,
     settings.avif.crf,
     settings.avif.subsample,
-    speedOverride ?? MAX_AVIF_SPEED
+    speedOverride ?? DEFAULT_AVIF_SPEED
   );
   if (webCodecsAvif) return webCodecsAvif;
   return null;
@@ -1342,7 +1364,7 @@ export async function convertComfyImageCore(
           crf,
         },
       };
-      const targetSpeed = useExactSpeed ? MAX_AVIF_SPEED : probeSpeed;
+      const targetSpeed = useExactSpeed ? DEFAULT_AVIF_SPEED : probeSpeed;
       let bytes: Uint8Array | null = null;
       if (gpuPrep) {
         bytes = await encodeIsolatedCanvas(
@@ -1369,7 +1391,7 @@ export async function convertComfyImageCore(
         bytes,
         ssim: metrics.ssim,
         psnr: metrics.psnr,
-        usedExactSpeed: useExactSpeed,
+        usedExactSpeed: useExactSpeed || targetSpeed === DEFAULT_AVIF_SPEED,
       };
     };
 
@@ -1381,7 +1403,7 @@ export async function convertComfyImageCore(
 
     while (low <= high && probes < 6) {
       const mid = Math.floor((low + high) / 2);
-      const res = await runProbe(mid, false);
+      const res = await runProbe(mid, probeSpeed === DEFAULT_AVIF_SPEED);
       probeCache.set(mid, res);
       probes++;
       if (res.ssim >= targetSsim) {
@@ -1569,8 +1591,8 @@ export async function measureSampleBytesPerPixelCore(
   }
 
   if (!sampleBytes) {
-    // Keep estimation sample snappy while real exports always encode at MAX_AVIF_SPEED (0)
-    sampleBytes = await encodeRawImageDataCore(sample, settings, 6);
+    // Match DEFAULT_AVIF_SPEED (6) so estimates reflect real output sizes accurately
+    sampleBytes = await encodeRawImageDataCore(sample, settings, DEFAULT_AVIF_SPEED);
   }
 
   const payloadBytes = Math.max(256, sampleBytes.length - 350);

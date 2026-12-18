@@ -437,7 +437,8 @@ function pumpThumbnailQueue(): void {
           const worker = getLeastBusyInspectWorker(2);
           const res = await worker.run(
             { type: 'thumbnail', file: job.file, maxDim: 224 },
-            nextRequestId++
+            nextRequestId++,
+            15_000
           );
           if (res.type !== 'thumbnail' || !res.ok) {
             throw new Error('Unexpected thumbnail worker response');
