@@ -4830,12 +4830,18 @@ export default function App() {
             });
           }
           doneCount++;
-          setOperation((prev) => ({
-            ...prev,
-            completed: doneCount,
-            currentFileName: latest.name,
-            elapsedSeconds: (Date.now() - startedAt) / 1000,
-          }));
+          if (!cancelBatchRef.current) {
+            setOperation((prev) =>
+              prev.active && prev.kind === 'converting'
+                ? {
+                    ...prev,
+                    completed: doneCount,
+                    currentFileName: latest.name,
+                    elapsedSeconds: (Date.now() - startedAt) / 1000,
+                  }
+                : prev
+            );
+          }
         }
       };
 
@@ -5283,7 +5289,7 @@ export default function App() {
           storageSummary={storageSummary}
           capabilities={capabilities}
           cacheBytes={liveWorkingCacheBytes}
-          isBusy={operation.active || isBatchZipActive || isBatchDiskActive}
+          isBusy={operation.active && operation.kind === 'converting'}
           isCollapsed={rightPanelCollapsed}
           onToggleCollapse={() =>
             setRightPanelCollapsed((prev) => {
