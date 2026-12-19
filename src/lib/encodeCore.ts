@@ -1344,15 +1344,18 @@ export async function convertComfyImageCore(
     if (gpuPrep) {
       width = gpuPrep.width;
       height = gpuPrep.height;
-      const ctx = gpuPrep.canvas.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        refImageData = ctx.getImageData(0, 0, width, height);
-      }
     }
   }
 
   const ensureRefImageData = async (): Promise<ImageData> => {
     if (refImageData) return refImageData;
+    if (gpuPrep) {
+      const ctx = gpuPrep.canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        refImageData = ctx.getImageData(0, 0, width, height);
+        return refImageData;
+      }
+    }
     const decoded = await decodeFileToImageDataWorkerSafe(
       sourceFile,
       expected

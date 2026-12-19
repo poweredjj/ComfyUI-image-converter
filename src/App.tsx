@@ -512,6 +512,11 @@ export default function App() {
   const scanWaitersRef = useRef<Set<() => void>>(new Set());
   const refreshedBackupSourceIdsRef = useRef<Set<string>>(new Set());
   const inFlightDiskHydrateIdsRef = useRef<Set<string>>(new Set());
+  const previewDispatchSeqRef = useRef<number>(0);
+  const activePreviewMetaRef = useRef<{
+    itemId: string;
+    sig: string;
+  } | null>(null);
 
   const notifyScanOrBatchWaiters = useCallback(() => {
     const waiters = Array.from(scanWaitersRef.current);
@@ -2842,6 +2847,12 @@ export default function App() {
         );
       }
 
+      const myPreviewToken =
+        channel === 'preview' ? ++previewDispatchSeqRef.current : 0;
+      if (channel === 'preview') {
+        activePreviewMetaRef.current = { itemId: item.id, sig };
+      }
+
       try {
         const expectedOutW = Math.max(1, item.width);
         const expectedOutH = Math.max(1, item.height);
@@ -3034,6 +3045,13 @@ export default function App() {
           );
         }
         return { blob: new Blob(), format: 'avif', errorMessage: msg };
+      } finally {
+        if (
+          channel === 'preview' &&
+          previewDispatchSeqRef.current === myPreviewToken
+        ) {
+          activePreviewMetaRef.current = null;
+        }
       }
     },
     [queueItemPatch]
@@ -3129,12 +3147,22 @@ export default function App() {
     if (!selectedId) return;
     const target = itemsByIdRef.current.get(selectedId);
     if (!target || target.itemKind === 'passthrough') return;
-    if (target.isPreviewing) return;
+    const activePreview = activePreviewMetaRef.current;
+    if (
+      target.isPreviewing &&
+      activePreview?.itemId === selectedId &&
+      activePreview?.sig === currentSettingsSig
+    ) {
+      return;
+    }
 
     const batchCtx = activeBatchSettingsRef.current;
     if (
       target.status === 'converting' &&
-      (!batchCtx || batchCtx.sig === currentSettingsSig)
+      (batchCtx
+        ? batchCtx.sig === currentSettingsSig
+        : activePreview?.itemId === selectedId &&
+          activePreview?.sig === currentSettingsSig)
     ) {
       return;
     }
@@ -3180,17 +3208,24 @@ export default function App() {
     const delay = hasExistingVisual ? 200 : 40;
     const timer = window.setTimeout(() => {
       const latest = itemsByIdRef.current.get(selectedId);
+      if (!latest || latest.itemKind === 'passthrough') {
+        return;
+      }
+      const latestPreview = activePreviewMetaRef.current;
       if (
-        !latest ||
-        latest.itemKind === 'passthrough' ||
-        latest.isPreviewing
+        latest.isPreviewing &&
+        latestPreview?.itemId === selectedId &&
+        latestPreview?.sig === currentSettingsSig
       ) {
         return;
       }
       const latestBatchCtx = activeBatchSettingsRef.current;
       if (
         latest.status === 'converting' &&
-        (!latestBatchCtx || latestBatchCtx.sig === currentSettingsSig)
+        (latestBatchCtx
+          ? latestBatchCtx.sig === currentSettingsSig
+          : latestPreview?.itemId === selectedId &&
+            latestPreview?.sig === currentSettingsSig)
       ) {
         return;
       }

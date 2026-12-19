@@ -212,6 +212,7 @@ const MAX_INSPECT_WORKERS = 6;
 
 // Priority gate: preview conversions, user interactions, and prioritized visible thumbnails take precedence over batch queue dispatch
 let activePreviewTasks = 0;
+let previewEpoch = 0;
 let activePriorityThumbnails = 0;
 let batchConversionPriorityActive = false;
 let interactivePriorityUntil = 0;
@@ -652,8 +653,20 @@ export async function convertImageInWorker(
   channel: 'preview' | 'batch',
   expectedIdentity?: ConvertExpectedIdentity
 ): Promise<BackgroundConvertResult> {
+  const isPreview = channel === 'preview';
   const myEpoch = batchAbortEpoch;
-  if (channel === 'preview') {
+  const myPreviewEpoch = isPreview ? ++previewEpoch : 0;
+  if (isPreview) {
+    // Supersede any in-flight or queued stale preview so switching images or settings
+    // never waits indefinitely behind an older slow/stalled preview encode.
+    if (
+      previewWorker &&
+      !previewWorker.dead &&
+      (previewWorker.activeCount > 0 || previewWorker.activeConvertCount > 0)
+    ) {
+      previewWorker.terminate('Preview superseded');
+      previewWorker = null;
+    }
     activePreviewTasks++;
   } else {
     await waitForBatchSlot(myEpoch);
@@ -719,10 +732,16 @@ export async function convertImageInWorker(
       try {
         payload = await dispatchConvert(settings, attemptTimeoutMs);
       } catch (err) {
-        if (err instanceof BatchCancelledError || myEpoch !== batchAbortEpoch) {
+        if (
+          err instanceof BatchCancelledError ||
+          myEpoch !== batchAbortEpoch ||
+          (isPreview && myPreviewEpoch !== previewEpoch)
+        ) {
           throw err instanceof BatchCancelledError
             ? err
-            : new BatchCancelledError('Batch conversion cancelled');
+            : new BatchCancelledError(
+                isPreview ? 'Preview superseded' : 'Batch conversion cancelled'
+              );
         }
         if (shouldRetryAtZero && err instanceof WorkerTimeoutError) {
           retriedAtEffortZero = true;
@@ -799,7 +818,8 @@ export async function estimateBppInWorker(
     return measureSampleBytesPerPixelCore(settings);
   }
 
-  const worker = getPreviewWorker();
+  // Keep calibration estimates off previewWorker so they never compete with or get killed by preview superseding
+  const worker = getLeastBusyInspectWorker(2);
   const res = await worker.run({ type: 'estimate', settings }, nextRequestId++);
   if (res.type !== 'estimate' || !res.ok) {
     throw new Error('Unexpected worker estimate response');
@@ -811,7 +831,8 @@ export async function detectComputeCapabilitiesInWorker(): Promise<ComputeCapabi
   if (!supportsWorkers()) {
     return detectComputeCapabilitiesCore();
   }
-  const worker = getPreviewWorker();
+  // Keep capability/WebGL2 context probing off previewWorker to avoid disrupting preview GPU state
+  const worker = getLeastBusyInspectWorker(1);
   const res = await worker.run({ type: 'capabilities' }, nextRequestId++);
   if (res.type !== 'capabilities' || !res.ok) {
     return detectComputeCapabilitiesCore();
