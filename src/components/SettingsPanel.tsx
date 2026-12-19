@@ -89,9 +89,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   return (
     <aside className="w-[300px] xl:w-[320px] shrink-0 border-l border-[#262C36] bg-[#13161C] flex flex-col min-h-0">
       <div className="px-4 py-3 border-b border-[#262C36] flex items-center justify-between shrink-0">
-        <h2 className="font-display text-sm font-semibold text-[#E6EAF0]">
-          Compression Settings
-        </h2>
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="font-display text-sm font-semibold text-[#E6EAF0] truncate">
+            Compression Settings
+          </h2>
+          {isBusy && (
+            <span className="text-[10px] font-mono uppercase tracking-wide text-[#F59E0B] shrink-0">
+              Locked
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -130,6 +137,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         </div>
 
         {/* Compute Engine Switcher (GPU vs CPU) */}
+        <fieldset
+          disabled={isBusy}
+          className="space-y-5 min-w-0 border-0 p-0 m-0 disabled:opacity-60"
+        >
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-[#8E97A4]">Compute Engine</span>
@@ -257,13 +268,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
                     <button
                       type="button"
+                      disabled={isBusy}
                       onClick={() =>
                         onChange({
                           ...settings,
                           avif: { ...settings.avif, qualityMode: 'manual' },
                         })
                       }
-                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed ${
                         settings.avif.qualityMode === 'manual'
                           ? 'bg-[#252C38] text-[#E6EAF0]'
                           : 'text-[#8E97A4] hover:text-[#E6EAF0]'
@@ -273,13 +285,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={isBusy}
                       onClick={() =>
                         onChange({
                           ...settings,
                           avif: { ...settings.avif, qualityMode: 'targetSsim' },
                         })
                       }
-                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                      className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed ${
                         settings.avif.qualityMode === 'targetSsim'
                           ? 'bg-[#252C38] text-[#93C5FD]'
                           : 'text-[#8E97A4] hover:text-[#E6EAF0]'
@@ -306,6 +319,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       min={0}
                       max={63}
                       step={1}
+                      disabled={isBusy}
                       value={settings.avif.crf}
                       onChange={(e) =>
                         onChange({
@@ -316,7 +330,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                           },
                         })
                       }
-                      className="w-full studio-slider"
+                      className="w-full studio-slider disabled:cursor-not-allowed"
                     />
                     <div className="flex justify-between text-[10px] text-[#6B7482]">
                       <span>0 (Max Quality)</span>
@@ -340,6 +354,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       min={0.95}
                       max={0.999}
                       step={0.001}
+                      disabled={isBusy}
                       value={settings.avif.targetSsim}
                       onChange={(e) =>
                         onChange({
@@ -350,7 +365,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                           },
                         })
                       }
-                      className="w-full studio-slider"
+                      className="w-full studio-slider disabled:cursor-not-allowed"
                     />
                     <div className="flex justify-between text-[10px] text-[#6B7482]">
                       <span>Smaller files</span>
@@ -371,13 +386,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#0C0E12] border border-[#242A33] rounded-lg">
                 <button
                   type="button"
+                  disabled={isBusy}
                   onClick={() =>
                     onChange({
                       ...settings,
                       avif: { ...settings.avif, subsample: '420' },
                     })
                   }
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     settings.avif.subsample === '420'
                       ? 'bg-[#252C38] text-[#E6EAF0]'
                       : 'text-[#8E97A4] hover:text-[#E6EAF0]'
@@ -387,13 +403,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={isBusy}
                   onClick={() =>
                     onChange({
                       ...settings,
                       avif: { ...settings.avif, subsample: '444' },
                     })
                   }
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  className={`py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     settings.avif.subsample === '444'
                       ? 'bg-[#252C38] text-[#E6EAF0]'
                       : 'text-[#8E97A4] hover:text-[#E6EAF0]'
@@ -424,6 +441,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 min={0}
                 max={10}
                 step={1}
+                disabled={isBusy}
                 value={settings.avif.effort}
                 onChange={(e) =>
                   onChange({
@@ -434,7 +452,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     },
                   })
                 }
-                className="w-full studio-slider"
+                className="w-full studio-slider disabled:cursor-not-allowed"
               />
               <div className="flex justify-between text-[10px] text-[#6B7482]">
                 <span>0 (Fastest)</span>
@@ -456,10 +474,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               )}
 
               <div className="pt-2 space-y-1.5">
-                <label className="flex items-center justify-between gap-2 text-xs text-[#E6EAF0] cursor-pointer">
+                <label
+                  className={`flex items-center justify-between gap-2 text-xs text-[#E6EAF0] ${
+                    isBusy ? 'cursor-not-allowed' : 'cursor-pointer'
+                  }`}
+                >
                   <span>Retry at 0 after timeout</span>
                   <input
                     type="checkbox"
+                    disabled={isBusy}
                     checked={settings.avif.retryAtEffortZeroOnTimeout}
                     onChange={(e) =>
                       onChange({
@@ -470,7 +493,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                         },
                       })
                     }
-                    className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer"
+                    className="accent-[#4A9EFF] w-4 h-4 rounded cursor-pointer disabled:cursor-not-allowed"
                   />
                 </label>
                 {settings.avif.retryAtEffortZeroOnTimeout && (
@@ -483,6 +506,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                         min={5}
                         max={300}
                         step={5}
+                        disabled={isBusy}
                         value={settings.avif.effortTimeoutSeconds}
                         onChange={(e) => {
                           const raw = Number(e.target.value);
@@ -497,7 +521,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                             },
                           });
                         }}
-                        className="w-16 px-2 py-0.5 text-right font-mono tabular-nums text-xs text-[#E6EAF0] bg-[#0C0E12] border border-[#242A33] rounded focus:outline-none focus:border-[#4A9EFF]"
+                        className="w-16 px-2 py-0.5 text-right font-mono tabular-nums text-xs text-[#E6EAF0] bg-[#0C0E12] border border-[#242A33] rounded focus:outline-none focus:border-[#4A9EFF] disabled:cursor-not-allowed"
                       />
                       <span className="font-mono text-[#6B7482]">s</span>
                     </div>
@@ -643,6 +667,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
         </div>
+        </fieldset>
 
         {/* Calibrated Storage Estimate Card */}
         <div className="pt-4 border-t border-[#222832] space-y-2">

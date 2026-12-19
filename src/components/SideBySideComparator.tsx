@@ -34,6 +34,7 @@ interface SideBySideComparatorProps {
   onSplitDirectionChange: (direction: SplitDirection) => void;
   onConvertSingle: (item: ImageQueueItem) => void;
   onDownloadOne?: (item: ImageQueueItem) => void;
+  onSourceImageError?: (item: ImageQueueItem) => void;
   onOpenMetadata: () => void;
 }
 
@@ -43,6 +44,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   onSplitDirectionChange,
   onConvertSingle,
   onDownloadOne,
+  onSourceImageError,
   onOpenMetadata,
 }) => {
   const containerRef = useRef<HTMLElement>(null);
@@ -54,6 +56,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const [checkerboard, setCheckerboard] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [holdingBefore, setHoldingBefore] = useState(false);
+  const [sourceLoadError, setSourceLoadError] = useState(false);
   const [wipePercent, setWipePercent] = useState(50);
   const [diffAmp, setDiffAmp] = useState<DiffAmplification>('off');
   const [diffCanvasDims, setDiffCanvasDims] = useState<{
@@ -120,6 +123,11 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   useEffect(() => {
     setHoldingBefore(false);
   }, [item?.id, splitDirection]);
+
+  // Reset source-image error flag whenever switching items or receiving a refreshed source URL
+  useEffect(() => {
+    setSourceLoadError(false);
+  }, [item?.id, item?.sourceUrl]);
 
   useEffect(() => {
     const resetHold = () => setHoldingBefore(false);
@@ -560,6 +568,16 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
   const usingPreview = Boolean(item.previewUrl);
   const hasConverted = Boolean(item.previewUrl || item.convertedUrl);
   const displayUrl = item.previewUrl || item.convertedUrl;
+  const effectiveSourceUrl =
+    sourceLoadError && displayUrl ? displayUrl : item.sourceUrl;
+  const showSourceFallbackNote = sourceLoadError && Boolean(displayUrl);
+  const showSourceLoadingPlaceholder = sourceLoadError && !displayUrl;
+  const handleSourceImgError = () => {
+    if (!sourceLoadError) {
+      setSourceLoadError(true);
+      onSourceImageError?.(item);
+    }
+  };
   const displaySize = usingPreview ? item.previewSize : item.convertedSize;
   const displayFormat = usingPreview ? item.previewFormat : item.convertedFormat;
   const displayWidth =
@@ -989,12 +1007,20 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
                 />
               </>
+            ) : showSourceLoadingPlaceholder ? (
+              <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
+                <span className="text-xs text-[#8E97A4]">
+                  Loading preview from disk...
+                </span>
+              </div>
             ) : (
               <img
-                src={item.sourceUrl}
+                src={effectiveSourceUrl}
                 alt={`Original ${item.name} (awaiting conversion)`}
                 draggable={false}
                 referrerPolicy="no-referrer"
+                onError={handleSourceImgError}
                 style={{
                   width: `${item.width}px`,
                   height: `${item.height}px`,
@@ -1011,20 +1037,23 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               className="absolute inset-0 pointer-events-none overflow-hidden"
               style={{ clipPath: `inset(0 ${100 - wipePercent}% 0 0)` }}
             >
-              <img
-                src={item.sourceUrl}
-                alt={`Original ${item.name}`}
-                draggable={false}
-                referrerPolicy="no-referrer"
-                style={{
-                  width: `${item.width}px`,
-                  height: `${item.height}px`,
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                  transformOrigin: '0 0',
-                  imageRendering: pixelated ? 'pixelated' : 'auto',
-                }}
-                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
-              />
+              {!showSourceLoadingPlaceholder && (
+                <img
+                  src={effectiveSourceUrl}
+                  alt={`Original ${item.name}`}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  onError={handleSourceImgError}
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: pixelated ? 'pixelated' : 'auto',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+              )}
             </div>
 
             {/* Wipe Curtain Divider Handle */}
@@ -1139,24 +1168,35 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             } ${checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'}`}
           >
             {/* Keep both Original and Converted decoded in DOM for instant zero-flicker Before/After toggle */}
-            <img
-              src={item.sourceUrl}
-              alt={`Original ${item.name}`}
-              draggable={false}
-              referrerPolicy="no-referrer"
-              style={{
-                width: `${item.width}px`,
-                height: `${item.height}px`,
-                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                transformOrigin: '0 0',
-                imageRendering: pixelated ? 'pixelated' : 'auto',
-                visibility:
-                  holdingBefore || (!hasConverted && !displayError)
-                    ? 'visible'
-                    : 'hidden',
-              }}
-              className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
-            />
+            {!showSourceLoadingPlaceholder && (
+              <img
+                src={effectiveSourceUrl}
+                alt={`Original ${item.name}`}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                onError={handleSourceImgError}
+                style={{
+                  width: `${item.width}px`,
+                  height: `${item.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transformOrigin: '0 0',
+                  imageRendering: pixelated ? 'pixelated' : 'auto',
+                  visibility:
+                    holdingBefore || (!hasConverted && !displayError)
+                      ? 'visible'
+                      : 'hidden',
+                }}
+                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+              />
+            )}
+            {showSourceLoadingPlaceholder && (holdingBefore || (!hasConverted && !displayError)) && (
+              <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
+                <span className="text-xs text-[#8E97A4]">
+                  Loading preview from disk...
+                </span>
+              </div>
+            )}
 
             {hasConverted ? (
               <>
@@ -1266,20 +1306,40 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
               }`}
             >
-              <img
-                src={item.sourceUrl}
-                alt={`Original ${item.name}`}
-                draggable={false}
-                referrerPolicy="no-referrer"
-                style={{
-                  width: `${item.width}px`,
-                  height: `${item.height}px`,
-                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                  transformOrigin: '0 0',
-                  imageRendering: pixelated ? 'pixelated' : 'auto',
-                }}
-                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
-              />
+              {showSourceLoadingPlaceholder ? (
+                <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                  <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
+                  <span className="text-xs text-[#8E97A4]">
+                    Loading preview from disk...
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <img
+                    src={effectiveSourceUrl}
+                    alt={`Original ${item.name}`}
+                    draggable={false}
+                    referrerPolicy="no-referrer"
+                    onError={handleSourceImgError}
+                    style={{
+                      width: `${item.width}px`,
+                      height: `${item.height}px`,
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                      transformOrigin: '0 0',
+                      imageRendering: pixelated ? 'pixelated' : 'auto',
+                    }}
+                    className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                  />
+                  {showSourceFallbackNote && (
+                    <div
+                      className="absolute top-3 left-3 px-2 py-0.5 rounded bg-[#13161C]/90 border border-[#2A303C] text-[10px] font-mono text-[#93C5FD] pointer-events-none"
+                      title="Original file was moved to _converted/; showing converted image"
+                    >
+                      MOVED → SHOWING CONVERTED
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
 
@@ -1407,20 +1467,30 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
                 }`}
               >
-                <img
-                  src={item.sourceUrl}
-                  alt={`Original ${item.name} (awaiting conversion)`}
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  style={{
-                    width: `${item.width}px`,
-                    height: `${item.height}px`,
-                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-                    transformOrigin: '0 0',
-                    imageRendering: pixelated ? 'pixelated' : 'auto',
-                  }}
-                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
-                />
+                {showSourceLoadingPlaceholder ? (
+                  <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                    <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
+                    <span className="text-xs text-[#8E97A4]">
+                      Loading preview from disk...
+                    </span>
+                  </div>
+                ) : (
+                  <img
+                    src={effectiveSourceUrl}
+                    alt={`Original ${item.name} (awaiting conversion)`}
+                    draggable={false}
+                    referrerPolicy="no-referrer"
+                    onError={handleSourceImgError}
+                    style={{
+                      width: `${item.width}px`,
+                      height: `${item.height}px`,
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                      transformOrigin: '0 0',
+                      imageRendering: pixelated ? 'pixelated' : 'auto',
+                    }}
+                    className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                  />
+                )}
                 <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#13161C]/90 border border-[#F59E0B]/50 text-[11px] font-mono font-semibold text-[#F59E0B] pointer-events-none inline-flex items-center gap-1.5">
                   {isUpdatingPreview && (
                     <Loader2 className="w-3 h-3 text-[#F59E0B] animate-spin shrink-0" />
@@ -1436,7 +1506,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
 
         {showNavigator && (
           <ImageNavigator
-            imageUrl={item.sourceUrl}
+            imageUrl={effectiveSourceUrl}
             imageName={item.name}
             imgWidth={imgWidth}
             imgHeight={imgHeight}

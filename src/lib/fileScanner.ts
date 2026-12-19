@@ -1964,6 +1964,58 @@ export async function writeConvertedItemInPlace(params: {
   return { backupPath, outputPath, backupShortened };
 }
 
+export async function readDiskBackupAndOutputFiles(params: {
+  parentDirHandle: DiskDirHandleRW;
+  backupPath?: string;
+  outputPath?: string;
+  readBackup?: boolean;
+  readOutput?: boolean;
+}): Promise<{ backupFile?: File; outputFile?: File }> {
+  const {
+    parentDirHandle,
+    backupPath,
+    outputPath,
+    readBackup = true,
+    readOutput = true,
+  } = params;
+  let backupFile: File | undefined;
+  let outputFile: File | undefined;
+
+  if (readBackup && backupPath) {
+    try {
+      const backupName = backupPath.split('/').filter(Boolean).pop();
+      if (backupName) {
+        const convertedDir = (await parentDirHandle.getDirectoryHandle(
+          '_converted',
+          { create: false }
+        )) as DiskDirHandleRW;
+        const backupHandle = await convertedDir.getFileHandle(backupName, {
+          create: false,
+        });
+        backupFile = await backupHandle.getFile();
+      }
+    } catch {
+      backupFile = undefined;
+    }
+  }
+
+  if (readOutput && outputPath) {
+    try {
+      const outputName = outputPath.split('/').filter(Boolean).pop();
+      if (outputName) {
+        const outputHandle = await parentDirHandle.getFileHandle(outputName, {
+          create: false,
+        });
+        outputFile = await outputHandle.getFile();
+      }
+    } catch {
+      outputFile = undefined;
+    }
+  }
+
+  return { backupFile, outputFile };
+}
+
 export async function exportBlobToFolderTree(
   rootDirHandle: DiskDirHandleRW,
   relativePath: string,

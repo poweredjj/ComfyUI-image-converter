@@ -48,6 +48,7 @@ import {
   type PathLengthSummary,
   pickDirectoryHandle,
   queryDirectoryPermissionState,
+  readDiskBackupAndOutputFiles,
   recordPathForLimitCheck,
   replaceExtension,
   scanCapturedDataTransfer,
@@ -509,6 +510,8 @@ export default function App() {
   } | null>(null);
   const activeScanPromiseRef = useRef<Promise<unknown> | null>(null);
   const scanWaitersRef = useRef<Set<() => void>>(new Set());
+  const refreshedBackupSourceIdsRef = useRef<Set<string>>(new Set());
+  const inFlightDiskHydrateIdsRef = useRef<Set<string>>(new Set());
 
   const notifyScanOrBatchWaiters = useCallback(() => {
     const waiters = Array.from(scanWaitersRef.current);
@@ -583,6 +586,13 @@ export default function App() {
         URL.revokeObjectURL(current.convertedUrl);
       }
       if (
+        'sourceUrl' in patch &&
+        current.sourceUrl &&
+        patch.sourceUrl !== current.sourceUrl
+      ) {
+        URL.revokeObjectURL(current.sourceUrl);
+      }
+      if (
         'previewUrl' in patch &&
         current.previewUrl &&
         patch.previewUrl !== current.previewUrl
@@ -619,6 +629,13 @@ export default function App() {
           patch.convertedUrl !== existingPatch.convertedUrl
         ) {
           URL.revokeObjectURL(existingPatch.convertedUrl);
+        }
+        if (
+          'sourceUrl' in patch &&
+          existingPatch.sourceUrl &&
+          patch.sourceUrl !== existingPatch.sourceUrl
+        ) {
+          URL.revokeObjectURL(existingPatch.sourceUrl);
         }
         if (
           'previewUrl' in patch &&
@@ -3036,6 +3053,76 @@ export default function App() {
     await convertItemWithSettings(item, effectiveSettings, sig, 'preview', true);
   };
 
+  const hydrateMovedDiskItem = useCallback(
+    async (item: ImageQueueItem, forceBackupRefresh = false) => {
+      if (
+        item.diskExportState !== 'moved_and_written' ||
+        !item.diskHandles?.parentDirHandle
+      ) {
+        return;
+      }
+      if (inFlightDiskHydrateIdsRef.current.has(item.id)) return;
+
+      const needBackup =
+        forceBackupRefresh || !refreshedBackupSourceIdsRef.current.has(item.id);
+      const needOutput = !item.convertedUrl;
+      if (!needBackup && !needOutput) return;
+
+      inFlightDiskHydrateIdsRef.current.add(item.id);
+      try {
+        const { backupFile, outputFile } = await readDiskBackupAndOutputFiles({
+          parentDirHandle: item.diskHandles.parentDirHandle,
+          backupPath: item.diskConvertedBackupPath,
+          outputPath: item.diskOutputPath,
+          readBackup: needBackup,
+          readOutput: needOutput,
+        });
+
+        const patch: Partial<ImageQueueItem> = {};
+        if (needBackup) {
+          refreshedBackupSourceIdsRef.current.add(item.id);
+        }
+        if (backupFile) {
+          patch.sourceFile = backupFile;
+          patch.sourceUrl = URL.createObjectURL(backupFile);
+        }
+        if (outputFile) {
+          const latest = itemsByIdRef.current.get(item.id);
+          if (!latest?.convertedUrl) {
+            patch.convertedBlob = outputFile;
+            patch.convertedUrl = URL.createObjectURL(outputFile);
+            patch.convertedSize = outputFile.size;
+            patch.convertedFormat = 'avif';
+            patch.convertedWidth = latest?.width ?? item.width;
+            patch.convertedHeight = latest?.height ?? item.height;
+          }
+        }
+        if (Object.keys(patch).length > 0) {
+          queueItemPatch(item.id, patch, true);
+        }
+      } finally {
+        inFlightDiskHydrateIdsRef.current.delete(item.id);
+      }
+    },
+    [queueItemPatch]
+  );
+
+  // Hydrate moved original backup (_converted/) and released converted output from disk when selecting an already-converted item
+  const selectedDiskExportState = selectedId
+    ? itemsByIdRef.current.get(selectedId)?.diskExportState
+    : undefined;
+  useEffect(() => {
+    if (!selectedId || selectedDiskExportState !== 'moved_and_written') return;
+    const target = itemsByIdRef.current.get(selectedId);
+    if (!target) return;
+    if (
+      !target.convertedUrl ||
+      !refreshedBackupSourceIdsRef.current.has(target.id)
+    ) {
+      void hydrateMovedDiskItem(target, false);
+    }
+  }, [selectedId, selectedDiskExportState, hydrateMovedDiskItem]);
+
   // Automatically compress selected image in background worker whenever selected image or settings change (including live during batch processing)
   const currentSettingsSig = getSettingsSignature(effectiveSettings);
   useEffect(() => {
@@ -3083,7 +3170,6 @@ export default function App() {
         target.status === 'error' &&
         target.settingsSignature === currentSettingsSig) ||
       (target.diskExportState === 'moved_and_written' &&
-        !target.convertedUrl &&
         !target.previewUrl &&
         target.settingsSignature === currentSettingsSig)
     ) {
@@ -4437,6 +4523,17 @@ export default function App() {
                         diskOutputPath: outputPath,
                       }
                 );
+                if (target.id === selectedIdRef.current) {
+                  void hydrateMovedDiskItem(
+                    {
+                      ...target,
+                      diskExportState: 'moved_and_written',
+                      diskConvertedBackupPath: backupPath,
+                      diskOutputPath: outputPath,
+                    },
+                    true
+                  );
+                }
               } catch (err) {
                 const msg =
                   err instanceof Error ? err.message : 'Disk write failed';
@@ -5174,6 +5271,9 @@ export default function App() {
           }}
           onConvertSingle={handleConvertSingle}
           onDownloadOne={handleDownloadOne}
+          onSourceImageError={(brokenItem) => {
+            void hydrateMovedDiskItem(brokenItem, true);
+          }}
           onOpenMetadata={() => setMetadataModalOpen(true)}
         />
 
@@ -5182,7 +5282,7 @@ export default function App() {
           storageSummary={storageSummary}
           capabilities={capabilities}
           cacheBytes={liveWorkingCacheBytes}
-          isBusy={operation.active}
+          isBusy={operation.active || isBatchZipActive || isBatchDiskActive}
           isCollapsed={rightPanelCollapsed}
           onToggleCollapse={() =>
             setRightPanelCollapsed((prev) => {
