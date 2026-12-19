@@ -1,10 +1,11 @@
 import React from 'react';
 import { Database, FolderPlus, ImagePlus, Info, Trash2, X } from 'lucide-react';
 import { formatBytes } from '../lib/fileScanner';
-import type { OperationState } from '../types/converter';
+import type { OperationState, StorageSummary } from '../types/converter';
 
 interface TopBarProps {
   operation: OperationState;
+  storageSummary: StorageSummary;
   totalItems: number;
   convertedCount: number;
   cacheBytes: number;
@@ -29,6 +30,7 @@ function formatDurationCompact(totalSec: number): string {
 
 export const TopBar: React.FC<TopBarProps> = ({
   operation,
+  storageSummary,
   totalItems,
   convertedCount,
   cacheBytes,
@@ -63,6 +65,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   const savedBytes = processedSourceBytes - processedOutputBytes;
   const spaceDeltaLabel = hasSpaceDelta
     ? `${savedBytes >= 0 ? '-' : '+'}${formatBytes(Math.abs(savedBytes))}`
+    : null;
+
+  const hasIdleSpaceDelta =
+    storageSummary.convertedCount > 0 &&
+    storageSummary.convertedSourceBytes > 0;
+  const idleSavedBytes = storageSummary.actualNetDeltaBytes;
+  const idleSpaceDeltaLabel = hasIdleSpaceDelta
+    ? `${idleSavedBytes >= 0 ? '-' : '+'}${formatBytes(Math.abs(idleSavedBytes))}`
     : null;
 
   return (
@@ -146,11 +156,29 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="w-full flex items-center gap-3">
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
-                <span className="text-[#8E97A4] truncate">
-                  {totalItems === 0
-                    ? 'Idle · Drop ComfyUI images or folders to begin'
-                    : `Ready · ${totalItems} ${totalItems === 1 ? 'file' : 'files'} queued · ${convertedCount} converted`}
-                </span>
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <span className="text-[#8E97A4] truncate min-w-0">
+                    {totalItems === 0
+                      ? 'Idle · Drop ComfyUI images or folders to begin'
+                      : `Ready · ${totalItems} ${totalItems === 1 ? 'file' : 'files'} queued · ${convertedCount} converted`}
+                  </span>
+                  {idleSpaceDeltaLabel ? (
+                    <span
+                      className={`font-mono font-semibold tabular-nums shrink-0 ${
+                        idleSavedBytes >= 0
+                          ? 'text-[#22C55E]'
+                          : 'text-[#EF4444]'
+                      }`}
+                      title={
+                        idleSavedBytes >= 0
+                          ? `Space saved: ${formatBytes(idleSavedBytes)} (${formatBytes(storageSummary.convertedSourceBytes)} → ${formatBytes(storageSummary.convertedOutputBytes)})`
+                          : `Disk usage increased: ${formatBytes(Math.abs(idleSavedBytes))} (${formatBytes(storageSummary.convertedSourceBytes)} → ${formatBytes(storageSummary.convertedOutputBytes)})`
+                      }
+                    >
+                      {idleSpaceDeltaLabel}
+                    </span>
+                  ) : null}
+                </div>
                 <span className="font-mono text-[#8E97A4] shrink-0">
                   {totalItems > 0
                     ? `${Math.round((convertedCount / totalItems) * 100)}%`

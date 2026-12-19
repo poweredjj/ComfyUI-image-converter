@@ -5105,6 +5105,7 @@ export default function App() {
       {/* Top Panel with Name & Progress Bar */}
       <TopBar
         operation={operation}
+        storageSummary={storageSummary}
         totalItems={items.length}
         convertedCount={totalProcessedCount}
         cacheBytes={liveWorkingCacheBytes}
