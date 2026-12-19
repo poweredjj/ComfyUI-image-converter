@@ -97,29 +97,29 @@ const THUMB_CONFIG: Record<
   },
   m: {
     rowHeight: 76,
-    gap: 8,
-    padY: 8,
-    padX: 8,
+    gap: 1,
+    padY: 0,
+    padX: 0,
     rowHeightClass: 'h-[76px]',
     thumbSizeClass: 'w-[76px] h-[76px]',
     iconSizeClass: 'w-5 h-5',
     titleClass: 'text-[13px]',
     metaClass: 'text-[11px]',
-    containerBgClass: '',
-    rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
+    containerBgClass: 'bg-[#1D222B]',
+    rowBorderClass: 'overflow-hidden',
   },
   l: {
     rowHeight: 108,
-    gap: 12,
-    padY: 10,
-    padX: 10,
+    gap: 1,
+    padY: 0,
+    padX: 0,
     rowHeightClass: 'h-[108px]',
     thumbSizeClass: 'w-[108px] h-[108px]',
     iconSizeClass: 'w-6 h-6',
     titleClass: 'text-[13px]',
     metaClass: 'text-xs',
-    containerBgClass: '',
-    rowBorderClass: 'rounded-md border border-[#1E242E] overflow-hidden',
+    containerBgClass: 'bg-[#1D222B]',
+    rowBorderClass: 'overflow-hidden',
   },
 };
 
@@ -612,20 +612,20 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                   }}
                   className={`group grid grid-cols-[minmax(0,1fr)_64px_64px] items-stretch pr-2.5 cursor-pointer transition-colors ${sizeCfg.rowHeightClass} ${sizeCfg.rowBorderClass} ${
                     isSelected
-                      ? 'bg-[#1B2432] border-[#4A9EFF]/50'
+                      ? 'bg-[#1B2432] ring-1 ring-inset ring-[#4A9EFF]/50'
                       : 'bg-[#141820] hover:bg-[#181D26]'
                   }`}
                 >
                   {/* Full-Height Thumbnail + Name Column */}
                   <div className="min-w-0 h-full min-h-0 pr-2 flex items-center gap-3">
                     <div
-                      className={`${sizeCfg.thumbSizeClass} shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center`}
+                      className={`${sizeCfg.thumbSizeClass} relative shrink-0 bg-[#0B0D11] border-r border-[#242A33] overflow-hidden flex items-center justify-center`}
                     >
                       {isPassthrough ? (
                         <div className="flex flex-col items-center justify-center gap-0.5 text-[#8E97A4]">
                           <FileIcon className={`${sizeCfg.iconSizeClass} text-[#60A5FA]`} />
                           {thumbnailSize !== 's' && (
-                            <span className="text-[9px] font-mono uppercase text-[#6B7482] max-w-[48px] truncate">
+                            <span className="text-[9px] font-mono uppercase text-[#6B7482] max-w-[60px] truncate">
                               {(item.name.includes('.')
                                 ? item.name.slice(item.name.lastIndexOf('.') + 1)
                                 : 'FILE'
@@ -639,7 +639,7 @@ export const QueuePanel: React.FC<QueuePanelProps> = ({
                           alt={item.name}
                           decoding="async"
                           referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover block"
+                          className="absolute inset-0 w-full h-full object-cover object-center block"
                         />
                       ) : (
                         <ImageIcon className={`${sizeCfg.iconSizeClass} text-[#2B3342]`} />
