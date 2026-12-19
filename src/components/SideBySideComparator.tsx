@@ -896,10 +896,21 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             <span className="font-medium text-[#E6EAF0] flex items-center gap-2 min-w-0 truncate">
               <span>Before · {item.sourceFormat.toUpperCase()}</span>
               <span className="text-[#4A5260]" aria-hidden="true">/</span>
-              <span className="text-[#93C5FD]">
+              <span
+                className={hasConverted ? 'text-[#93C5FD]' : 'text-[#F59E0B]'}
+                title={
+                  usingPreview && item.previewEngineFallback
+                    ? 'GPU busy converting queue — preview rendered on CPU'
+                    : undefined
+                }
+              >
                 {diffAmp !== 'off'
                   ? `Diff ${diffAmp}×`
-                  : `${usingPreview ? 'Preview' : 'After'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                  : hasConverted
+                    ? `${usingPreview ? (item.previewEngineFallback ? 'Preview (CPU)' : 'Preview') : 'After'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`
+                    : isUpdatingPreview
+                      ? 'Original (converting...)'
+                      : 'Original'}
               </span>
               {displayVerified && hasConverted && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -979,12 +990,20 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 />
               </>
             ) : (
-              <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
-                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-2" />
-                <span className="text-xs text-[#8E97A4]">
-                  Generating preview...
-                </span>
-              </div>
+              <img
+                src={item.sourceUrl}
+                alt={`Original ${item.name} (awaiting conversion)`}
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={{
+                  width: `${item.width}px`,
+                  height: `${item.height}px`,
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transformOrigin: '0 0',
+                  imageRendering: pixelated ? 'pixelated' : 'auto',
+                }}
+                className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+              />
             )}
 
             {/* Left / Clipped Layer: Original */}
@@ -1039,24 +1058,52 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
             <div className="absolute top-3 left-3 px-2 py-0.5 rounded bg-[#13161C]/85 border border-[#2A303C] text-[10px] font-mono text-[#E6EAF0] pointer-events-none">
               BEFORE
             </div>
-            <div className="absolute top-3 right-3 px-2 py-0.5 rounded bg-[#13161C]/85 border border-[#2A303C] text-[10px] font-mono text-[#93C5FD] pointer-events-none">
-              {diffAmp !== 'off' ? `DIFF ${diffAmp}×` : 'AFTER'}
+            <div
+              className={`absolute top-3 right-3 px-2 py-0.5 rounded bg-[#13161C]/90 border text-[10px] font-mono pointer-events-none inline-flex items-center gap-1.5 ${
+                hasConverted
+                  ? 'border-[#2A303C] text-[#93C5FD]'
+                  : 'border-[#F59E0B]/50 text-[#F59E0B] font-semibold'
+              }`}
+            >
+              {diffAmp !== 'off' && hasConverted ? (
+                `DIFF ${diffAmp}×`
+              ) : hasConverted ? (
+                'AFTER'
+              ) : (
+                <>
+                  {isUpdatingPreview && (
+                    <Loader2 className="w-3 h-3 text-[#F59E0B] animate-spin shrink-0" />
+                  )}
+                  ORIGINAL
+                </>
+              )}
             </div>
           </div>
         </div>
       ) : splitDirection === 'single' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
-            {holdingBefore ? (
+            {holdingBefore || (!hasConverted && !displayError) ? (
               <span className="font-medium text-[#F59E0B] flex items-center gap-1.5 min-w-0 truncate">
-                Before · Original · {item.sourceFormat.toUpperCase()}
+                {holdingBefore
+                  ? `Before · Original · ${item.sourceFormat.toUpperCase()}`
+                  : isUpdatingPreview
+                    ? `Original · ${item.sourceFormat.toUpperCase()} (converting...)`
+                    : `Original · ${item.sourceFormat.toUpperCase()}`}
               </span>
             ) : (
               <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
-                <span className="shrink-0">
+                <span
+                  className="shrink-0"
+                  title={
+                    usingPreview && item.previewEngineFallback
+                      ? 'GPU busy converting queue — preview rendered on CPU'
+                      : undefined
+                  }
+                >
                   {diffAmp !== 'off'
                     ? `Diff ${diffAmp}×`
-                    : `After · ${usingPreview ? 'Preview' : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                    : `After · ${usingPreview ? (item.previewEngineFallback ? 'Preview (CPU)' : 'Preview') : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -1071,7 +1118,7 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               </span>
             )}
             <span className="font-mono text-[#8E97A4] shrink-0">
-              {holdingBefore
+              {holdingBefore || (!hasConverted && !displayError)
                 ? `${item.width}×${item.height} · ${formatBytes(item.sourceSize)}`
                 : displaySize !== undefined
                   ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
@@ -1103,7 +1150,10 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
                 transformOrigin: '0 0',
                 imageRendering: pixelated ? 'pixelated' : 'auto',
-                visibility: holdingBefore ? 'visible' : 'hidden',
+                visibility:
+                  holdingBefore || (!hasConverted && !displayError)
+                    ? 'visible'
+                    : 'hidden',
               }}
               className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
             />
@@ -1141,42 +1191,40 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                   className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
                 />
               </>
-            ) : !holdingBefore ? (
-              displayError ? (
-                <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
-                  <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                    Preview generation failed
-                  </p>
-                  <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
-                    {displayError ||
-                      'Unable to encode this image with the selected settings.'}
-                  </p>
-                  <button
-                    type="button"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onClick={() => onConvertSingle(item)}
-                    className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    Retry Preview
-                  </button>
-                </div>
-              ) : (
-                <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center pointer-events-none">
-                  <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
-                  <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                    Generating preview...
-                  </p>
-                  <p className="text-xs text-[#8E97A4] max-w-[260px]">
-                    Encoding compressed image and verifying ComfyUI workflow metadata.
-                  </p>
-                </div>
-              )
+            ) : !holdingBefore && displayError ? (
+              <div className="absolute inset-0 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
+                <p className="text-sm font-medium text-[#E6EAF0] mb-1">
+                  Preview generation failed
+                </p>
+                <p className="text-xs text-[#8E97A4] max-w-[260px] mb-4">
+                  {displayError ||
+                    'Unable to encode this image with the selected settings.'}
+                </p>
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => onConvertSingle(item)}
+                  className="px-4 py-2 rounded-md bg-[#4A9EFF] hover:bg-[#3B8EEF] text-[#0B0E14] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  Retry Preview
+                </button>
+              </div>
             ) : null}
 
-            {holdingBefore && (
-              <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#13161C]/90 border border-[#F59E0B]/50 text-[11px] font-mono font-semibold text-[#F59E0B] pointer-events-none">
-                BEFORE · ORIGINAL
+            {(holdingBefore || (!hasConverted && !displayError)) && (
+              <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#13161C]/90 border border-[#F59E0B]/50 text-[11px] font-mono font-semibold text-[#F59E0B] pointer-events-none inline-flex items-center gap-1.5">
+                {holdingBefore ? (
+                  'BEFORE · ORIGINAL'
+                ) : (
+                  <>
+                    {isUpdatingPreview && (
+                      <Loader2 className="w-3 h-3 text-[#F59E0B] animate-spin shrink-0" />
+                    )}
+                    ORIGINAL
+                    {isUpdatingPreview ? ' · CONVERTING...' : ''}
+                  </>
+                )}
               </div>
             )}
 
@@ -1238,11 +1286,30 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
           {/* Right Pane: Converted / Preview / Diff */}
           <div className="relative flex flex-col min-h-0 overflow-hidden">
             <div className="h-8 shrink-0 px-3 border-b border-[#1E232C] bg-[#0F1217] flex items-center justify-between gap-2 text-xs whitespace-nowrap overflow-hidden">
-              <span className="font-medium text-[#E6EAF0] flex items-center gap-1.5 min-w-0 truncate">
-                <span className="shrink-0">
-                  {diffAmp !== 'off'
+              <span
+                className={`font-medium flex items-center gap-1.5 min-w-0 truncate ${
+                  !hasConverted && !displayError
+                    ? 'text-[#F59E0B]'
+                    : 'text-[#E6EAF0]'
+                }`}
+              >
+                <span
+                  className="shrink-0"
+                  title={
+                    usingPreview && item.previewEngineFallback
+                      ? 'GPU busy converting queue — preview rendered on CPU'
+                      : undefined
+                  }
+                >
+                  {diffAmp !== 'off' && hasConverted
                     ? `Diff ${diffAmp}×`
-                    : `${usingPreview ? 'Preview' : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`}
+                    : hasConverted
+                      ? `${usingPreview ? (item.previewEngineFallback ? 'Preview (CPU)' : 'Preview') : 'Converted'}${displayFormat ? ` · ${displayFormat.toUpperCase()}` : ''}`
+                      : !displayError
+                        ? isUpdatingPreview
+                          ? 'Original (converting...)'
+                          : 'Original'
+                        : 'Conversion failed'}
                 </span>
                 {displayVerified && hasConverted && (
                   <span className="inline-flex items-center gap-1 text-[11px] text-[#22C55E] shrink-0">
@@ -1258,7 +1325,9 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
               <span className="font-mono text-[#8E97A4] shrink-0">
                 {displaySize !== undefined
                   ? `${displayWidth}×${displayHeight} · ${formatBytes(displaySize)}`
-                  : 'Not generated'}
+                  : !displayError
+                    ? `${item.width}×${item.height} · ${formatBytes(item.sourceSize)}`
+                    : 'Failed'}
               </span>
             </div>
 
@@ -1327,14 +1396,38 @@ export const SideBySideComparator: React.FC<SideBySideComparatorProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="flex-1 bg-[#090B0E] flex flex-col items-center justify-center p-6 text-center">
-                <Loader2 className="w-6 h-6 text-[#4A9EFF] animate-spin mb-3" />
-                <p className="text-sm font-medium text-[#E6EAF0] mb-1">
-                  Generating preview...
-                </p>
-                <p className="text-xs text-[#8E97A4] max-w-[260px]">
-                  Encoding compressed image and verifying ComfyUI workflow metadata.
-                </p>
+              <div
+                onWheel={handleWheel}
+                onDoubleClick={handleDoubleClick}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
+                className={`flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${
+                  checkerboard ? 'checkerboard-bg' : 'bg-[#090B0E]'
+                }`}
+              >
+                <img
+                  src={item.sourceUrl}
+                  alt={`Original ${item.name} (awaiting conversion)`}
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                    transformOrigin: '0 0',
+                    imageRendering: pixelated ? 'pixelated' : 'auto',
+                  }}
+                  className="absolute top-0 left-0 max-w-none pointer-events-none select-none"
+                />
+                <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#13161C]/90 border border-[#F59E0B]/50 text-[11px] font-mono font-semibold text-[#F59E0B] pointer-events-none inline-flex items-center gap-1.5">
+                  {isUpdatingPreview && (
+                    <Loader2 className="w-3 h-3 text-[#F59E0B] animate-spin shrink-0" />
+                  )}
+                  ORIGINAL
+                  {isUpdatingPreview ? ' · CONVERTING...' : ''}
+                </div>
               </div>
             )}
           </div>

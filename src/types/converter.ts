@@ -175,6 +175,7 @@ export interface ImageQueueItem {
   previewQualityMetrics?: QualityMetrics;
   previewSettingsSignature?: string;
   previewError?: string;
+  previewEngineFallback?: boolean;
 }
 
 export interface OperationState {

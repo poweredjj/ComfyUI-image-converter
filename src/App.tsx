@@ -2793,8 +2793,15 @@ export default function App() {
         }
       }
 
-      const isolatePreview =
-        channel === 'preview' && activeBatchSettingsRef.current !== null;
+      const batchCtx = activeBatchSettingsRef.current;
+      const isolatePreview = channel === 'preview' && batchCtx !== null;
+      const previewOffloadedToCpu =
+        isolatePreview &&
+        batchCtx.settings.engine === 'gpu' &&
+        activeSettings.engine === 'gpu';
+      const dispatchSettings: CompressionSettings = previewOffloadedToCpu
+        ? { ...activeSettings, engine: 'cpu' }
+        : activeSettings;
 
       if (isolatePreview) {
         queueItemPatch(
@@ -2827,7 +2834,7 @@ export default function App() {
         const result = await convertImageInWorker(
           item.sourceFile,
           item.metadata,
-          activeSettings,
+          dispatchSettings,
           channel,
           {
             expectedName: item.name,
@@ -2882,6 +2889,7 @@ export default function App() {
               previewVerified: result.metadataVerified,
               previewSettingsSignature: sig,
               previewError: undefined,
+              previewEngineFallback: previewOffloadedToCpu,
             },
             true
           );
@@ -2923,6 +2931,7 @@ export default function App() {
                     previewQualityMetrics: undefined,
                     previewSettingsSignature: undefined,
                     previewError: undefined,
+                    previewEngineFallback: undefined,
                   }),
             },
             channel === 'preview'
@@ -3057,6 +3066,7 @@ export default function App() {
             previewQualityMetrics: undefined,
             previewSettingsSignature: undefined,
             previewError: undefined,
+            previewEngineFallback: undefined,
           },
           true
         );
