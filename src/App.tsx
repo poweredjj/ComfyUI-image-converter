@@ -88,6 +88,10 @@ import {
   measureSampleBytesPerPixel,
 } from './lib/storageEstimator';
 import {
+  ProgressiveEtaEstimator,
+  recordMeasuredThroughput,
+} from './lib/etaEstimator';
+import {
   auditAddDiskWriteDuration,
   auditBeginBatch,
   auditFinishBatch,
@@ -2859,6 +2863,7 @@ export default function App() {
         const expectedSrcPath =
           normalizeRelativePath(item.relativePath || item.name) || item.name;
 
+        const convertStartMs = performance.now();
         const result = await convertImageInWorker(
           item.sourceFile,
           item.metadata,
@@ -2871,6 +2876,13 @@ export default function App() {
             expectedHeight: item.height,
           }
         );
+        if (channel === 'preview') {
+          recordMeasuredThroughput(
+            dispatchSettings,
+            Math.max(1, item.width * item.height),
+            performance.now() - convertStartMs
+          );
+        }
 
         if (result.width !== expectedOutW || result.height !== expectedOutH) {
           throw new Error(
@@ -3306,20 +3318,22 @@ export default function App() {
     let processedSourceBytes = 0;
     let processedOutputBytes = 0;
     const startedAt = Date.now();
+    const workerCount = Math.min(batchSettings.concurrency, targets.length);
+    const etaEstimator = new ProgressiveEtaEstimator(
+      batchSettings,
+      workerCount,
+      startedAt
+    );
     let currentFileName = targets[0]?.name || '';
 
-    const computeTiming = () => {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const elapsedSeconds = elapsedMs / 1000;
-      let etaSeconds: number | null = null;
-      if (completed > 0 && completedPixels > 0) {
-        const remainingPixels = Math.max(0, totalPixels - completedPixels);
-        const msPerPixel = elapsedMs / completedPixels;
-        etaSeconds = (remainingPixels * msPerPixel) / 1000;
-      }
-      return { elapsedSeconds, etaSeconds };
-    };
+    const computeTiming = () =>
+      etaEstimator.estimate(
+        totalPixels,
+        completedPixels,
+        Math.max(0, total - completed)
+      );
 
+    const initialTiming = computeTiming();
     setOperation({
       active: true,
       kind: 'converting',
@@ -3328,8 +3342,8 @@ export default function App() {
       total,
       currentFileName,
       startedAt,
-      elapsedSeconds: 0,
-      etaSeconds: null,
+      elapsedSeconds: initialTiming.elapsedSeconds,
+      etaSeconds: initialTiming.etaSeconds,
     });
 
     const etaTimer = window.setInterval(() => {
@@ -3375,7 +3389,6 @@ export default function App() {
     };
 
     let lastOpUiUpdateTs = 0;
-    const workerCount = Math.min(batchSettings.concurrency, targets.length);
 
     const pushBatchProgressUi = (force = false) => {
       if (cancelBatchRef.current) return;
@@ -3407,17 +3420,23 @@ export default function App() {
         currentFileName = target.name;
         pushBatchProgressUi(false);
 
+        const itemStartMs = performance.now();
         const res = await convertItemWithSettings(
           target,
           batchSettings,
           sig,
           'batch'
         );
+        const itemDurationMs = performance.now() - itemStartMs;
         if (res && !res.errorMessage && (res.passthrough || res.blob.size > 0)) {
           verifiedSuccessIds.add(target.id);
           if (!res.passthrough && res.blob.size > 0) {
             processedSourceBytes += target.sourceSize;
             processedOutputBytes += res.blob.size;
+            etaEstimator.recordImageComplete(
+              Math.max(1, target.width * target.height),
+              itemDurationMs
+            );
           }
         } else if (res?.errorMessage) {
           batchErrors.set(target.id, res.errorMessage);
@@ -3747,17 +3766,19 @@ export default function App() {
 
     collectNewItems();
 
-    const computeTiming = () => {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const elapsedSeconds = elapsedMs / 1000;
-      let etaSeconds: number | null = null;
-      if (completed > 0 && completedPixels > 0 && !isScanningRef.current) {
-        const remainingPixels = Math.max(0, totalPixels - completedPixels);
-        const msPerPixel = elapsedMs / completedPixels;
-        etaSeconds = (remainingPixels * msPerPixel) / 1000;
-      }
-      return { elapsedSeconds, etaSeconds };
-    };
+    const workerCount = Math.max(1, batchSettings.concurrency);
+    const etaEstimator = new ProgressiveEtaEstimator(
+      batchSettings,
+      workerCount,
+      startedAt
+    );
+
+    const computeTiming = () =>
+      etaEstimator.estimate(
+        totalPixels,
+        completedPixels,
+        Math.max(0, discoveredTargetCount - completed)
+      );
 
     let lastZipOpUiUpdateTs = 0;
     const updateConvertingOperation = (waitingForScan = false, force = false) => {
@@ -3965,8 +3986,6 @@ export default function App() {
         scanWaitersRef.current.add(resolve);
       });
 
-    const workerCount = Math.max(1, batchSettings.concurrency);
-
     const runWorker = async () => {
       while (!cancelBatchRef.current) {
         collectNewItems();
@@ -3979,12 +3998,14 @@ export default function App() {
           updateConvertingOperation(false);
 
           try {
+            const itemStartMs = performance.now();
             const res = await convertItemWithSettings(
               target,
               batchSettings,
               sig,
               'batch'
             );
+            const itemDurationMs = performance.now() - itemStartMs;
             if (
               res &&
               !res.errorMessage &&
@@ -3995,6 +4016,10 @@ export default function App() {
               if (!res.passthrough && res.blob.size > 0) {
                 processedSourceBytes += target.sourceSize;
                 processedOutputBytes += res.blob.size;
+                etaEstimator.recordImageComplete(
+                  Math.max(1, target.width * target.height),
+                  itemDurationMs
+                );
               }
               queueZipEntry(
                 target,
@@ -4009,7 +4034,9 @@ export default function App() {
             }
           } finally {
             completed++;
-            completedPixels += Math.max(1, target.width * target.height);
+            if (target.itemKind !== 'passthrough') {
+              completedPixels += Math.max(1, target.width * target.height);
+            }
             activeConvertWorkers--;
             currentFileName = target.name;
             updateConvertingOperation(false);
@@ -4406,17 +4433,19 @@ export default function App() {
       return;
     }
 
-    const computeTiming = () => {
-      const elapsedMs = Math.max(0, Date.now() - startedAt);
-      const elapsedSeconds = elapsedMs / 1000;
-      let etaSeconds: number | null = null;
-      if (completed > 0 && completedPixels > 0 && !isScanningRef.current) {
-        const remainingPixels = Math.max(0, totalPixels - completedPixels);
-        const msPerPixel = elapsedMs / completedPixels;
-        etaSeconds = (remainingPixels * msPerPixel) / 1000;
-      }
-      return { elapsedSeconds, etaSeconds };
-    };
+    const workerCount = Math.max(1, batchSettings.concurrency);
+    const etaEstimator = new ProgressiveEtaEstimator(
+      batchSettings,
+      workerCount,
+      startedAt
+    );
+
+    const computeTiming = () =>
+      etaEstimator.estimate(
+        totalPixels,
+        completedPixels,
+        Math.max(0, discoveredTargetCount - completed)
+      );
 
     let lastDiskOpUiUpdateTs = 0;
     const updateDiskOperation = (waitingForScan = false, force = false) => {
@@ -4467,8 +4496,6 @@ export default function App() {
         scanWaitersRef.current.add(resolve);
       });
 
-    const workerCount = Math.max(1, batchSettings.concurrency);
-
     const runWorker = async () => {
       while (!cancelBatchRef.current) {
         collectNewDiskItems();
@@ -4494,17 +4521,23 @@ export default function App() {
               outBlob = target.convertedBlob;
               outFormat = target.convertedFormat;
             } else {
+              const itemStartMs = performance.now();
               const res = await convertItemWithSettings(
                 target,
                 batchSettings,
                 sig,
                 'batch'
               );
+              const itemDurationMs = performance.now() - itemStartMs;
               if (res?.errorMessage) {
                 diskErrors.set(target.id, res.errorMessage);
               } else if (res && res.blob.size > 0) {
                 outBlob = res.blob;
                 outFormat = res.format;
+                etaEstimator.recordImageComplete(
+                  Math.max(1, target.width * target.height),
+                  itemDurationMs
+                );
               } else if (!cancelBatchRef.current) {
                 diskErrors.set(target.id, 'Conversion returned empty output');
               }
@@ -4805,18 +4838,60 @@ export default function App() {
       commitItemsArray(nextQueued);
 
       let doneCount = 0;
+      const totalPending = pendingConvert.length;
+      const totalPendingPixels = pendingConvert.reduce(
+        (sum, it) => sum + Math.max(1, it.width * it.height),
+        0
+      );
+      let completedPendingPixels = 0;
       const startedAt = Date.now();
+      const workerCount = Math.min(
+        batchSettings.concurrency,
+        pendingConvert.length
+      );
+      const etaEstimator = new ProgressiveEtaEstimator(
+        batchSettings,
+        workerCount,
+        startedAt
+      );
+      let currentFileName = pendingConvert[0]?.name || '';
+      const initialTiming = etaEstimator.estimate(
+        totalPendingPixels,
+        0,
+        totalPending,
+        startedAt
+      );
       setOperation({
         active: true,
         kind: 'converting',
         label: `Converting before saving to "${destRoot.name}"`,
         completed: 0,
-        total: pendingConvert.length,
-        currentFileName: pendingConvert[0]?.name || '',
+        total: totalPending,
+        currentFileName,
         startedAt,
-        elapsedSeconds: 0,
-        etaSeconds: null,
+        elapsedSeconds: initialTiming.elapsedSeconds,
+        etaSeconds: initialTiming.etaSeconds,
       });
+
+      const etaTimer = window.setInterval(() => {
+        if (cancelBatchRef.current) return;
+        const { elapsedSeconds, etaSeconds } = etaEstimator.estimate(
+          totalPendingPixels,
+          completedPendingPixels,
+          Math.max(0, totalPending - doneCount)
+        );
+        setOperation((prev) =>
+          prev.active && prev.kind === 'converting'
+            ? {
+                ...prev,
+                completed: doneCount,
+                currentFileName,
+                elapsedSeconds,
+                etaSeconds,
+              }
+            : prev
+        );
+      }, 500);
 
       let cursor = 0;
       const startedIds = new Set<string>();
@@ -4842,37 +4917,49 @@ export default function App() {
         return undefined;
       };
 
-      const workerCount = Math.min(
-        batchSettings.concurrency,
-        pendingConvert.length
-      );
       const runConvert = async () => {
         while (!cancelBatchRef.current) {
           const item = takeNextPending();
           if (!item) break;
           const latest = itemsByIdRef.current.get(item.id) ?? item;
+          currentFileName = latest.name;
+          const itemStartMs = performance.now();
           const res = await convertItemWithSettings(
             latest,
             batchSettings,
             sig,
             'batch'
           );
+          const itemDurationMs = performance.now() - itemStartMs;
           if (res) {
             freshConverted.set(latest.id, {
               blob: res.blob,
               format: res.format,
               errorMessage: res.errorMessage,
             });
+            if (!res.errorMessage && !res.passthrough && res.blob.size > 0) {
+              etaEstimator.recordImageComplete(
+                Math.max(1, latest.width * latest.height),
+                itemDurationMs
+              );
+            }
           }
           doneCount++;
+          completedPendingPixels += Math.max(1, latest.width * latest.height);
           if (!cancelBatchRef.current) {
+            const { elapsedSeconds, etaSeconds } = etaEstimator.estimate(
+              totalPendingPixels,
+              completedPendingPixels,
+              Math.max(0, totalPending - doneCount)
+            );
             setOperation((prev) =>
               prev.active && prev.kind === 'converting'
                 ? {
                     ...prev,
                     completed: doneCount,
                     currentFileName: latest.name,
-                    elapsedSeconds: (Date.now() - startedAt) / 1000,
+                    elapsedSeconds,
+                    etaSeconds,
                   }
                 : prev
             );
@@ -4887,6 +4974,7 @@ export default function App() {
           Array.from({ length: workerCount }, () => runConvert())
         );
       } finally {
+        window.clearInterval(etaTimer);
         activeBatchSettingsRef.current = null;
         setBatchConversionPriority(false);
       }
